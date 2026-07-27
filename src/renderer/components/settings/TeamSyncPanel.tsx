@@ -20,6 +20,7 @@ import {
 import {
   getTeamSyncStats,
   enqueueTeamSyncAll,
+  retryFailedTeamSync,
   runTeamSyncOnce,
   type TeamSyncStats,
 } from '../../lib/api';
@@ -32,6 +33,7 @@ export function TeamSyncPanel({ flash }: TeamSyncPanelProps) {
   const [stats, setStats] = useState<TeamSyncStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [enqueueing, setEnqueueing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncResult, setLastSyncResult] = useState<string | null>(null);
 
@@ -84,6 +86,7 @@ export function TeamSyncPanel({ flash }: TeamSyncPanelProps) {
         totalDuplicates += r.duplicates || 0;
         totalRejected += r.rejected || 0;
         totalCount += r.count || 0;
+        if ((r.requeued || 0) > 0) continue;
         if ((r.count || 0) < 100) break;
       }
       setLastSyncResult(
@@ -95,6 +98,19 @@ export function TeamSyncPanel({ flash }: TeamSyncPanelProps) {
       flash?.('error', `同步异常: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    setRetrying(true);
+    try {
+      const result = await retryFailedTeamSync();
+      flash?.('success', `已将 ${result.retried} 条失败项重新加入待同步队列`);
+      await refresh();
+    } catch (err) {
+      flash?.('error', `重试失败项失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRetrying(false);
     }
   };
 
@@ -208,6 +224,19 @@ export function TeamSyncPanel({ flash }: TeamSyncPanelProps) {
           )}
           扫描新文件入队
         </button>
+
+        {total > 0 && (
+          <button
+            type="button"
+            onClick={() => void handleRetryFailed()}
+            disabled={retrying || syncing}
+            title="按当前组织、沙箱和云实例重新排队，并绑定来源的当前生命周期版本"
+            className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-rose-50/60 px-3 py-1.5 text-[12px] font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={retrying ? 'animate-spin' : ''} strokeWidth={2} />
+            检查并重新排队
+          </button>
+        )}
 
         {lastSyncResult && (
           <p className="ml-3 text-[11px] text-gray-400">{lastSyncResult}</p>

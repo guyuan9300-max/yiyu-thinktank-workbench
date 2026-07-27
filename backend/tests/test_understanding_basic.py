@@ -86,6 +86,19 @@ class _FakeBadBriefAi:
         }
 
 
+class _FakePptBriefWithoutPageConstraintAi:
+    def _qwen_generate(self, **kwargs):
+        return {
+            "humanBrief": "这份 PPT 需要先明确目标受众和核心结论。当前已有初步材料，建议先拆出章节框架，再决定附录内容。",
+            "whatIsThis": "PPT 交付任务",
+            "whyItMatters": "需要支持内部判断",
+            "progressNow": "已有任务说明",
+            "unknowns": "还缺目标受众",
+            "knownFacts": ["需要生成 PPT"],
+            "confidence": 60,
+        }
+
+
 class TestBasicModeMinimalInput:
     """只有最小输入时也能得到 basic 结果。"""
 
@@ -156,6 +169,20 @@ class TestBasicModeMinimalInput:
         assert "35" in result.humanBrief or "页数上限" in result.humanBrief
         assert "章节框架" in result.humanBrief
 
+    def test_human_brief_preserves_general_page_limit_when_model_omits_it(self):
+        snapshot = _make_snapshot(
+            title="完成董事会汇报PPT",
+            desc="请控制在24页以内，并先形成章节框架",
+        )
+        entry = _make_entry(snapshot=snapshot)
+        result = build_understanding_basic(
+            ai=_FakePptBriefWithoutPageConstraintAi(),
+            task_entry=entry,
+            org_dna_modules=[],
+        )
+        _assert_human_brief_quality(result.humanBrief)
+        assert "24" in result.humanBrief
+
     def test_content_hash_changes_with_prompt_version(self):
         args = {
             "title": "完成研究报告的新报告的PPT",
@@ -166,7 +193,7 @@ class TestBasicModeMinimalInput:
         }
         legacy = build_understanding_content_hash(**args, prompt_version="v1")
         current = build_understanding_content_hash(**args)
-        explicit = build_understanding_content_hash(**args, prompt_version="v2-human-brief")
+        explicit = build_understanding_content_hash(**args, prompt_version="v3-user-constraints")
         assert current == explicit
         assert legacy != current
 

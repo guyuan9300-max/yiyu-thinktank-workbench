@@ -84,6 +84,11 @@ def draft_report_blueprint(
     max_tokens: int = 3200,
     glossary_pack: str = "",
 ) -> ReportBlueprint:
+    if _ai_is_mock_mode(ai):
+        return ReportBlueprint.model_validate(
+            _normalize_blueprint_payload(_mock_blueprint_payload(context), context)
+        )
+
     user_prompt = _build_user_prompt(context, glossary_pack=glossary_pack)
     errors: list[str] = []
     last_payload: Any = None
@@ -137,6 +142,40 @@ def draft_report_blueprint(
     raise BlueprintDraftError(
         f"豆包 blueprint 草拟连续 {max_retries} 次失败：" + "；".join(errors[-3:])
     )
+
+
+def _ai_is_mock_mode(ai: AiService) -> bool:
+    """Mock is a supported local flow-integration mode, not an HTTP provider."""
+
+    try:
+        return str(ai.get_health().provider or "").strip() == "mock"
+    except Exception:
+        return False
+
+
+def _mock_blueprint_payload(context: ReportPromptContext) -> dict[str, Any]:
+    """Build a deterministic, source-conservative blueprint for local labs."""
+
+    subject = context.event_line_name or context.client_name or "事件线"
+    audience = context.audience_hint or "产品与工程联合验收组"
+    tone = context.tone_hint or "事实优先、清晰、明确风险和后续动作"
+    return {
+        "title": f"{subject} · 本地联调报告",
+        "subtitle": "仅用于验证报告生成、持久化与导出链路",
+        "report_kind": "本地流程联调报告",
+        "audience": audience,
+        "tone": tone,
+        "period_start": context.period_start,
+        "period_end": context.period_end,
+        "inferred_theme": (
+            f"围绕“{subject}”验证报告骨架、章节、图表和文件导出的完整链路。"
+        ),
+        "confidence": 0.6,
+        "open_questions_for_human": [
+            "当前为本地 Mock 联调内容，接入组织模型后需重新生成正式文本。"
+        ],
+        "sections": _fallback_sections(),
+    }
 
 
 def _build_user_prompt(context: ReportPromptContext, *, glossary_pack: str = "") -> str:

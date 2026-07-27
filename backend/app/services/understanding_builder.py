@@ -31,10 +31,11 @@ from app.models import (
 import json
 import hashlib
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
-UNDERSTANDING_PROMPT_VERSION = "v2-human-brief"
+UNDERSTANDING_PROMPT_VERSION = "v3-user-constraints"
 
 
 def build_understanding_content_hash(
@@ -97,6 +98,22 @@ def _contains_forbidden_human_brief_template(text: str) -> bool:
     )
 
 
+def _page_limit_from_text(text: str) -> int | None:
+    """提取用户明确给出的页数硬约束，不猜测没有写出的上限。"""
+    patterns = (
+        r"(?:不超过|不得超过|最多|上限(?:为|是)?)[^。；，,]{0,12}?(\d{1,3})\s*页",
+        r"(?:控制|限制|压缩)[^。；，,]{0,12}?(\d{1,3})\s*页\s*(?:以内|内|以下|之内)",
+        r"(\d{1,3})\s*页\s*(?:以内|内|以下|之内|上限)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            page_limit = int(match.group(1))
+            if 1 <= page_limit <= 999:
+                return page_limit
+    return None
+
+
 def _build_human_brief_with_rules(
     *,
     snapshot: WeeklyReviewTaskSnapshotRecord,
@@ -109,6 +126,7 @@ def _build_human_brief_with_rules(
     event_line = _compact_text(_event_line_name(snapshot), 18)
     combined = _combined_task_text(snapshot, note=note, structured_note_reflection=structured_note_reflection)
     lower = combined.lower()
+    page_limit = _page_limit_from_text(combined)
 
     if "ppt" in lower or "报告" in combined:
         subject = "这份 PPT" if "ppt" in lower else f"「{title}」"
@@ -116,8 +134,8 @@ def _build_human_brief_with_rules(
         known_bits: list[str] = []
         if client_name:
             known_bits.append(f"服务对象指向「{client_name}」")
-        if "35" in combined:
-            known_bits.append("页数上限已明确")
+        if page_limit is not None:
+            known_bits.append(f"页数上限为{page_limit}页")
         if "gpt" in lower or "生成" in combined:
             known_bits.append("生成方式已有方向")
         if note.strip() or getattr(snapshot, "desc", "").strip():
@@ -155,7 +173,17 @@ def _human_brief_from_raw(
     structured_note_reflection: str = "",
 ) -> str:
     brief = _compact_text(raw.get("humanBrief", ""), 260).strip()
-    if not brief or _contains_forbidden_human_brief_template(brief):
+    combined = _combined_task_text(
+        snapshot,
+        note=note,
+        structured_note_reflection=structured_note_reflection,
+    )
+    page_limit = _page_limit_from_text(combined)
+    if (
+        not brief
+        or _contains_forbidden_human_brief_template(brief)
+        or (page_limit is not None and not re.search(rf"{page_limit}\s*页", brief))
+    ):
         return _build_human_brief_with_rules(
             snapshot=snapshot,
             note=note,
@@ -190,6 +218,7 @@ confidence 用 0-100 整数表示你对判断的把握程度。
 
 重要：
 - 不要编造信息
+- 用户明确写出的页数、时间、对象等硬约束必须原样保留在 humanBrief 中
 - 缺信息时直接判断缺口和最小补齐动作，不要说“系统尚未看到”
 - humanBrief 禁用这些句式：这是一条...状态任务 / 与客户...相关 / 系统尚未看到 / 这不是...而是...
 - humanBrief 不要生成泛泛的建议，要说当前最小下一步

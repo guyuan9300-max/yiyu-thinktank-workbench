@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { X, GripVertical, Plus, Trash2, ChevronDown, ArrowUp, ArrowDown, ClipboardPaste, User, UploadCloud, Paperclip } from 'lucide-react';
 
 export interface TemplateTask {
@@ -35,6 +35,15 @@ interface Props {
   onSave: (data: TemplateData) => void;
 }
 
+const MODAL_FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'textarea:not([disabled])',
+  'select:not([disabled])',
+  '[href]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
 /* ── Parse pasted text into tasks ── */
 function parseBulkText(raw: string): TemplateTask[] {
   const tasks: TemplateTask[] = [];
@@ -65,6 +74,14 @@ function parseBulkText(raw: string): TemplateTask[] {
 export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], onClose, onSave }: Props) {
   const dragItem = useRef<number | null>(null);
   const dragOverItem = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const templateNameInputRef = useRef<HTMLInputElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const pasteDialogRef = useRef<HTMLDivElement | null>(null);
+  const pasteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const titleId = useId();
+  const pasteTitleId = useId();
+  const pasteDescriptionId = useId();
 
   const [templateName, setTemplateName] = useState(initialData?.name || '');
   const [scenarioDesc, setScenarioDesc] = useState(initialData?.scenarioDesc || '');
@@ -81,6 +98,90 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [assigningTaskId, setAssigningTaskId] = useState<string | null>(null);
+
+  useEffect(() => {
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = window.requestAnimationFrame(() => templateNameInputRef.current?.focus());
+    return () => {
+      window.cancelAnimationFrame(frame);
+      const previousFocus = previousFocusRef.current;
+      window.setTimeout(() => {
+        if (previousFocus?.isConnected) previousFocus.focus();
+      }, 0);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (showPasteModal) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR))
+        .filter((element) => element.offsetParent !== null);
+      if (!focusable.length) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => document.removeEventListener('keydown', handleKeyDown, true);
+  }, [onClose, showPasteModal]);
+
+  useEffect(() => {
+    if (!showPasteModal) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setPasteText('');
+        setShowPasteModal(false);
+        window.setTimeout(() => pasteTriggerRef.current?.focus(), 0);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = pasteDialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR))
+        .filter((element) => element.offsetParent !== null);
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => document.removeEventListener('keydown', handleKeyDown, true);
+  }, [showPasteModal]);
 
   const handleAddTask = () => {
     setTasks([...tasks, {
@@ -151,14 +252,21 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-      <div className="bg-white w-full max-w-2xl rounded-xl shadow-2xl flex flex-col max-h-[90vh]">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className="bg-white w-full max-w-2xl rounded-xl shadow-2xl flex flex-col max-h-[90vh]"
+      >
 
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100">
-          <h2 className="text-lg font-semibold text-gray-800">
+          <h2 id={titleId} className="text-lg font-semibold text-gray-800">
             {mode === 'edit' ? '编辑任务模板' : '新建任务模板'}
           </h2>
-          <button onClick={onClose} className="p-1 hover:bg-gray-100 rounded-full text-gray-500 transition-colors">
+          <button type="button" onClick={onClose} aria-label="关闭任务模板编辑器" className="p-1 hover:bg-gray-100 rounded-full text-gray-500 transition-colors">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -171,6 +279,7 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">模板名称 <span className="text-red-500">*</span></label>
               <input
+                ref={templateNameInputRef}
                 type="text"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                 value={templateName}
@@ -214,8 +323,8 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
                       <div className="cursor-grab text-gray-400 hover:text-gray-600 active:cursor-grabbing pb-1">
                         <GripVertical className="w-5 h-5" />
                       </div>
-                      <button onClick={() => moveTask(index, 'up')} disabled={index === 0} className="p-0.5 text-gray-300 hover:text-blue-600 disabled:opacity-0"><ArrowUp className="w-3.5 h-3.5" /></button>
-                      <button onClick={() => moveTask(index, 'down')} disabled={index === tasks.length - 1} className="p-0.5 text-gray-300 hover:text-blue-600 disabled:opacity-0"><ArrowDown className="w-3.5 h-3.5" /></button>
+                      <button type="button" aria-label={`上移任务 ${index + 1}`} onClick={() => moveTask(index, 'up')} disabled={index === 0} className="p-0.5 text-gray-300 hover:text-blue-600 disabled:opacity-0"><ArrowUp className="w-3.5 h-3.5" /></button>
+                      <button type="button" aria-label={`下移任务 ${index + 1}`} onClick={() => moveTask(index, 'down')} disabled={index === tasks.length - 1} className="p-0.5 text-gray-300 hover:text-blue-600 disabled:opacity-0"><ArrowDown className="w-3.5 h-3.5" /></button>
                     </div>
 
                     {/* Task form */}
@@ -342,6 +451,8 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
 
                     {/* Delete */}
                     <button
+                      type="button"
+                      aria-label={`删除任务 ${index + 1}`}
                       onClick={() => handleDeleteTask(task.id)}
                       className="text-gray-400 hover:text-red-500 p-2 h-fit rounded-md transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100"
                     >
@@ -362,6 +473,8 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
                 添加一条预设任务
               </button>
               <button
+                type="button"
+                ref={pasteTriggerRef}
                 onClick={() => setShowPasteModal(true)}
                 className="py-2.5 px-4 border-2 border-dashed border-gray-300 rounded-lg text-sm font-medium text-gray-500 hover:border-blue-500 hover:text-blue-600 transition-colors flex items-center justify-center"
               >
@@ -424,9 +537,17 @@ export function TaskTemplateEditorModal({ mode, initialData, memberNames = [], o
       {/* Paste modal */}
       {showPasteModal && (
         <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/30 p-4">
-          <div className="bg-white w-full max-w-lg rounded-xl shadow-2xl p-6">
-            <h3 className="text-[16px] font-bold text-gray-800 mb-3">粘贴批量任务</h3>
-            <p className="text-[12px] text-gray-500 mb-3">
+          <div
+            ref={pasteDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={pasteTitleId}
+            aria-describedby={pasteDescriptionId}
+            tabIndex={-1}
+            className="bg-white w-full max-w-lg rounded-xl shadow-2xl p-6"
+          >
+            <h3 id={pasteTitleId} className="text-[16px] font-bold text-gray-800 mb-3">粘贴批量任务</h3>
+            <p id={pasteDescriptionId} className="text-[12px] text-gray-500 mb-3">
               粘贴包含多个步骤的文本，系统会自动按"第X步："拆分成多个任务。
             </p>
             <textarea

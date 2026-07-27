@@ -6,6 +6,7 @@ from app.models import (
     ActionSuggestionRecord,
     AnswerMaterialRecord,
     DataCenterProposalDraftRecord,
+    EvidenceItem,
     WorkspaceAnswerActionCardRecord,
     WorkspaceAnswerEvidenceChipRecord,
     WorkspaceAnswerExperienceRecord,
@@ -90,11 +91,24 @@ def _chip_quality_label(source_type: str, excerpt: str) -> str:
     return "medium"
 
 
-def _build_evidence_chips(answer_material: AnswerMaterialRecord | None) -> list[WorkspaceAnswerEvidenceChipRecord]:
-    if answer_material is None:
+def _build_evidence_chips(
+    answer_material: AnswerMaterialRecord | None,
+    *,
+    evidence_items: list[EvidenceItem] | None = None,
+) -> list[WorkspaceAnswerEvidenceChipRecord]:
+    # The final normalized evidence list is the publication authority.  It is
+    # also what is persisted in evidence_json.  Falling back to answerMaterial
+    # is kept only for non-persisting callers/tests; filesystem paths are never
+    # exposed through either branch.
+    source_items = (
+        list(evidence_items)
+        if evidence_items is not None
+        else list(answer_material.evidenceHighlights) if answer_material is not None else []
+    )
+    if not source_items:
         return []
     chips: list[WorkspaceAnswerEvidenceChipRecord] = []
-    for item in answer_material.evidenceHighlights[:5]:
+    for item in source_items[:5]:
         title = _clean_text(item.title or "", limit=120) or "资料片段"
         excerpt = _clean_text(item.excerpt or "", limit=180)
         source_kind = _clean_text(item.sectionLabel or item.retrievalStage or item.sourceType or "", limit=64)
@@ -107,7 +121,12 @@ def _build_evidence_chips(answer_material: AnswerMaterialRecord | None) -> list[
                 excerpt=excerpt,
                 qualityLabel=_chip_quality_label(str(item.sourceType or ""), excerpt),  # type: ignore[arg-type]
                 documentId=item.documentId,
-                path=item.path,
+                knowledgeDocumentId=item.knowledgeDocumentId,
+                v2DocumentId=item.v2DocumentId,
+                chunkId=item.chunkId,
+                sourceEntityType=item.sourceEntityType,
+                sourceEntityId=item.sourceEntityId,
+                path=None,
             )
         )
     return chips
@@ -187,6 +206,7 @@ def build_workspace_answer_experience(
     content: str,
     finalization: WorkspaceAnswerFinalizationRecord,
     answer_material: AnswerMaterialRecord | None,
+    evidence_items: list[EvidenceItem] | None = None,
     answer_quality: dict[str, object] | None,
     proposal_drafts: list[DataCenterProposalDraftRecord] | None = None,
     action_suggestions: list[ActionSuggestionRecord] | None = None,
@@ -216,7 +236,10 @@ def build_workspace_answer_experience(
         answer_presentation=answer_presentation,
     )
     direct_answer_template_like = is_template_like_direct_answer(direct_answer)
-    evidence_chips = _build_evidence_chips(answer_material)
+    evidence_chips = _build_evidence_chips(
+        answer_material,
+        evidence_items=evidence_items,
+    )
     key_points = []
     if answer_material is not None:
         key_points = [

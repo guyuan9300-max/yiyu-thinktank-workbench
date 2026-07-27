@@ -67,9 +67,37 @@ def _resolve_knowledge_document_id(db: Database, v2_document_row: dict) -> str:
     return str(row["id"]) if row else ""
 
 
+def document_uses_batch_fact_derivation(
+    db: Database, v2_document_id: str
+) -> bool:
+    """Return true when the activation outbox assigns facts to batch runner.
+
+    Imported documents must have exactly one fact-extraction highway.  The
+    per-document local-model task is retained only for legacy/non-import
+    documents which have no activation outbox import receipt.
+    """
+
+    table = db.fetchone(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='document_activation_outbox'"
+    )
+    if table is None:
+        return False
+    row = db.fetchone(
+        """
+        SELECT 1 FROM document_activation_outbox
+         WHERE v2_document_id=? AND import_id<>''
+         LIMIT 1
+        """,
+        (str(v2_document_id or ""),),
+    )
+    return row is not None
+
+
 def _enqueue_visual_ocr(
     db: Database,
     *,
+    sandbox_id: str,
     v2_document_id: str,
     knowledge_document_id: str,
     client_id: str,
@@ -96,14 +124,14 @@ def _enqueue_visual_ocr(
         db.conn.execute(
             """
             INSERT INTO local_model_tasks (
-                id, task_type, client_id, knowledge_document_id,
+                id, sandbox_id, task_type, client_id, knowledge_document_id,
                 model_profile_id, model_name, status, priority,
                 input_hash, payload_json, result_json,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, '', 'queued', ?, ?, ?, '{}', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, '', 'queued', ?, ?, ?, '{}', ?, ?)
             """,
             (
-                task_id, TASK_TYPE_VISUAL_OCR, client_id, knowledge_document_id,
+                task_id, sandbox_id, TASK_TYPE_VISUAL_OCR, client_id, knowledge_document_id,
                 "local_vision_ocr", priority, input_hash,
                 json.dumps(payload, ensure_ascii=False), now, now,
             ),
@@ -120,6 +148,7 @@ def _enqueue_visual_ocr(
 def _enqueue_fact_extract(
     db: Database,
     *,
+    sandbox_id: str,
     v2_document_id: str,
     knowledge_document_id: str,
     client_id: str,
@@ -142,14 +171,14 @@ def _enqueue_fact_extract(
         db.conn.execute(
             """
             INSERT INTO local_model_tasks (
-                id, task_type, client_id, knowledge_document_id,
+                id, sandbox_id, task_type, client_id, knowledge_document_id,
                 model_profile_id, model_name, status, priority,
                 input_hash, payload_json, result_json,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, '', 'queued', ?, ?, ?, '{}', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, '', 'queued', ?, ?, ?, '{}', ?, ?)
             """,
             (
-                task_id, TASK_TYPE_FACT_EXTRACT, client_id, knowledge_document_id,
+                task_id, sandbox_id, TASK_TYPE_FACT_EXTRACT, client_id, knowledge_document_id,
                 "deep_read_fact", priority, input_hash,
                 json.dumps(payload, ensure_ascii=False), now, now,
             ),
@@ -186,6 +215,7 @@ def _route_pptx(db: Database, doc_row: dict, source_path: Path) -> int:
     for slide_no in range(1, n_slides + 1):
         if _enqueue_visual_ocr(
             db,
+            sandbox_id=str(doc_row.get("sandbox_id") or ""),
             v2_document_id=str(doc_row["id"]),
             knowledge_document_id=knowledge_doc_id,
             client_id=str(doc_row.get("client_id") or ""),
@@ -215,7 +245,10 @@ def _enqueue_deep_read(db: Database, doc_row: dict) -> int:
         get_local_model_optimization_settings,
     )
 
-    settings = get_local_model_optimization_settings(db)
+    sandbox_id = str(doc_row.get("sandbox_id") or "").strip()
+    if not sandbox_id:
+        return 0
+    settings = get_local_model_optimization_settings(db, sandbox_id)
     task_types: list[str] = []
     if bool(settings.get("autoEnqueueDocumentCards", True)):
         task_types.append(TASK_TYPE_DOCUMENT_CARD)
@@ -230,6 +263,7 @@ def _enqueue_deep_read(db: Database, doc_row: dict) -> int:
 
     result = enqueue_local_model_optimization_tasks(
         db,
+        sandbox_id=sandbox_id,
         document_ids=[knowledge_doc_id],
         task_types=task_types,
     )
@@ -257,8 +291,11 @@ def route_document_for_local_inference(
 
     row = db.fetchone(
         """
-        SELECT id, client_id, document_id, kind, file_name, managed_path, original_path
-        FROM v2_documents WHERE id = ?
+        SELECT vd.id, vd.client_id, vd.document_id, vd.kind, vd.file_name,
+               vd.managed_path, vd.original_path, c.sandbox_id
+          FROM v2_documents vd
+          JOIN clients c ON c.id = vd.client_id
+         WHERE vd.id = ?
         """,
         (v2_document_id,),
     )
@@ -266,6 +303,8 @@ def route_document_for_local_inference(
         return {"enqueued": 0, "skipped_reason": "v2_document not found"}
 
     doc_dict = dict(row)
+    if not str(doc_dict.get("sandbox_id") or "").strip():
+        return {"enqueued": 0, "skipped_reason": "client sandbox missing"}
     kind = str(row["kind"] or "").lower()
 
     # W3a：所有 kind 统一入深读（document_card）。任何异常吞掉，不拖累导入主流程。
@@ -280,9 +319,20 @@ def route_document_for_local_inference(
     fact_enqueued = 0
     try:
         from app.services.local_model_optimizer import get_local_model_optimization_settings
-        if bool(get_local_model_optimization_settings(db).get("autoEnqueueFactExtract", True)):
+        if (
+            not document_uses_batch_fact_derivation(db, v2_document_id)
+            and bool(
+                get_local_model_optimization_settings(
+                    db,
+                    str(doc_dict.get("sandbox_id") or ""),
+                ).get(
+                    "autoEnqueueFactExtract", True
+                )
+            )
+        ):
             if _enqueue_fact_extract(
                 db,
+                sandbox_id=str(doc_dict.get("sandbox_id") or ""),
                 v2_document_id=v2_document_id,
                 knowledge_document_id=_resolve_knowledge_document_id(db, doc_dict) or "",
                 client_id=str(doc_dict.get("client_id") or ""),
@@ -305,7 +355,7 @@ def route_document_for_local_inference(
     # 深读入队走 db.execute（已逐条在锁内提交）。pptx 的 _enqueue_visual_ocr 走 db.conn.execute
     # 原始写（未提交），仅当它真入了队才需在此 commit；加锁避免与其它共享 conn 的后台线程
     # （knowledge/analysis/deep-read worker）的提交竞争（HIGH 修复：原来裸 db.conn.commit() 绕过锁）。
-    if ocr_enqueued or fact_enqueued:
+    if (ocr_enqueued or fact_enqueued) and not bool(getattr(db, "_in_transaction", False)):
         with db._lock:
             db.conn.commit()
     return {
@@ -317,4 +367,7 @@ def route_document_for_local_inference(
     }
 
 
-__all__ = ["route_document_for_local_inference"]
+__all__ = [
+    "document_uses_batch_fact_derivation",
+    "route_document_for_local_inference",
+]

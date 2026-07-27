@@ -1,3 +1,17 @@
+"""模型调用运行策略状态；它不是资料权威，也不是回答质量证明。
+
+中文维护卡：
+1. 架构位置：第三层生成链的运行保障支路，只决定超时后是否压缩、使用本地回退或重试。
+2. 读取权威：读取按客户、回答意图、模型提供方和模型划分的运行统计；不读取业务事实。
+3. 写入结果：只写可重建的运行状态和冷却时间，不写客户故事、正式事实或来源生命周期。
+4. 身份与范围：client_id 仅用于隔离运行统计，不能证明当前查看者有权读取该客户资料。
+5. 事务与幂等：旧表向 v2 的迁移是兼容性 best-effort；运行结果按同一四元组累积。
+6. 禁止绕行：不得把“模型调用成功”解释为回答正确；不得用本地回退掩盖资料为空、
+   来源失效或组织串线。data_center_primary 主回答当前明确冻结旧 compact/local/probe 回退。
+7. 验收入口：backend/tests/test_f03_failure_preservation_opposition.py 与
+   backend/tests/test_f03_adversarial_recheck.py；仍需真实豆包超时/恢复复验。
+8. 遗留出口：generation_runtime_state 是旧兼容表；确认所有调用只读写 v2 后方可退出。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict
 from typing import Any
 
@@ -1070,6 +1071,66 @@ def _stub_dim(dim: str, reason: str) -> dict[str, Any]:
     }
 
 
+def _deterministic_mock_dimensions(
+    bundle: ClientFactBundle,
+) -> dict[str, dict[str, Any]]:
+    """Build an explicit test-only narrative without making an HTTP model call.
+
+    This path is deliberately gated by ``YIYU_DETERMINISTIC_MOCK_NARRATIVE``.
+    It exists so an isolated synthetic organization can exercise the complete
+    narrative persistence and collaboration chain while the default Mock
+    provider continues to fail closed and protect any existing real narrative.
+    """
+    client_name = str(getattr(bundle, "client_name", "") or "当前客户").strip()
+    pending = list(getattr(bundle, "pending_clarifications", []) or [])
+    applied = list(getattr(bundle, "applied_clarifications", []) or [])
+    answers = [
+        str(getattr(item, "answer", "") or "").strip()
+        for item in [*applied, *pending]
+    ]
+    answers = [answer[:240] for answer in answers if answer]
+    clarification_note = (
+        f"本次已读取 {len(answers)} 条测试澄清：{'；'.join(answers)}"
+        if answers
+        else "本次尚无待吸收的测试澄清。"
+    )
+    descriptions = {
+        "essence": f"{client_name} 的组织介绍测试投影。{clarification_note}",
+        "cooperation": (
+            f"{client_name} 的合作关系测试投影；仅验证叙事保存、共享与版本推进。"
+            f"{clarification_note}"
+        ),
+        "business_intro": (
+            f"{client_name} 的业务介绍测试投影；不补写资料中不存在的业务事实。"
+            f"{clarification_note}"
+        ),
+        "people": (
+            f"{client_name} 的关键人物测试投影；不推断未被资料证明的身份。"
+            f"{clarification_note}"
+        ),
+        "timeline": (
+            f"{client_name} 的时间线测试投影；不虚构日期或合作里程碑。"
+            f"{clarification_note}"
+        ),
+        "next_steps": (
+            f"{client_name} 的下一步测试投影；不生成可被误认成正式承诺的事项。"
+            f"{clarification_note}"
+        ),
+    }
+    return {
+        dimension: {
+            "narrative": descriptions[dimension],
+            "confidence": "low",
+            "confidenceReason": "隔离环境确定性 Mock，仅用于功能链验证",
+            "references": [],
+            "dataLayerGap": "测试模式：未调用真实模型，不构成业务事实或质量结论",
+            "openClarifications": [],
+            "structuredTodos": [],
+        }
+        for dimension in DIMENSIONS
+    }
+
+
 def generate_narrative_dimensions(
     ai: AiService,
     bundle: ClientFactBundle,
@@ -1086,6 +1147,15 @@ def generate_narrative_dimensions(
     只把真正"只有用户能答"的问题留在 openClarifications. 这一步需要 db (落库字典).
     """
     health = ai.get_health()
+    if (
+        str(getattr(health, "provider", "") or "").strip().lower() == "mock"
+        and os.environ.get("YIYU_DETERMINISTIC_MOCK_NARRATIVE", "").strip() == "1"
+    ):
+        return (
+            _deterministic_mock_dimensions(bundle),
+            0.0,
+            "mock-deterministic-test-only",
+        )
     if not health.ready:
         return _all_stub("AI 未就绪 / 没配 API key"), 0.0, "stub"
 
@@ -1095,21 +1165,33 @@ def generate_narrative_dimensions(
     # 连锁克制注入: 客户上传战略文档 + 方法论文档时, 让 LLM 基于真文档写;
     # 没上传时, 强制 LLM 在 next_steps 维度声明"未配置, 判断可能不准".
     # 防止 LLM 在没有真战略基线时编造结论误导下游决策.
-    if db is not None:
-        try:
-            from app.services.strategic_context import get_strategic_context_for_prompt
-            _strat_ctx = get_strategic_context_for_prompt(db.conn if hasattr(db, "conn") else db, bundle.client_id)
-            prompt = _strat_ctx["prompt_prefix"] + prompt
-        except Exception:
-            pass  # helper 失败不阻塞 narrative 生成
+    from app.services.strategic_context import build_strategic_context_for_prompt
+
+    _strat_ctx = build_strategic_context_for_prompt(
+        bundle.strategic_documents
+    )
+    prompt = _strat_ctx["prompt_prefix"] + prompt
     try:
-        result = ai._qwen_generate(  # noqa: SLF001 — intentional reuse
-            prompt,
-            system_prompt,
-            NARRATIVE_OUTPUT_SCHEMA,
+        # 六维叙事是长结构化输出。非流式调用要等完整响应一次性返回，代理或
+        # 提供方在长时间没有响应体时更容易主动断开；同时客户端无法区分“尚在
+        # 生成”和“连接已死”。这里改为一次严格 SSE 接收：只有 JSON Schema
+        # 校验通过、finish_reason=stop 且收到 [DONE] 后才返回，任何半截响应都
+        # fail-closed，由上层保留旧版 narrative，不做第二次模型调用。
+        result = ai._qwen_generate_structured_streaming(  # noqa: SLF001
+            prompt=prompt,
+            system_instruction=system_prompt,
+            response_schema=NARRATIVE_OUTPUT_SCHEMA,
             timeout_seconds=420.0,   # 字典段大 + 6 层叙事 + chunks 原文, 给 7 分钟
             max_tokens=14000,        # 防 LLM 输出 JSON 截断 (多 chunks 后输出更长)
             temperature=0.3,
+            top_p=0.9,
+            enable_thinking=False,
+            task_kind="default",
+            # 火山方舟当前这个组织模型的 chat/completions 在
+            # stream=true + response_format=json_schema 时返回 400。
+            # Schema 仍完整写入 prompt，接收端仍要求 stop + [DONE] +
+            # 可解析 JSON，再由下方逐维校验；仅不发送不兼容的原生字段。
+            use_native_json_schema=False,
         )
     except AiInvocationError as exc:
         return _all_stub(f"AI 调用失败: {getattr(exc, 'detail', str(exc))[:200]}"), 0.0, "stub"
@@ -1194,17 +1276,36 @@ def upsert_commitments_from_narrative(
     *,
     sandbox_id: str = "",
     organization_id: str = "",
+    confirmed_by_user: bool = False,
+    confirmation_receipt_id: str = "",
 ) -> dict[str, int]:
-    """机制化 P0: 把 narrative 输出的 structuredTodos 写入 commitments 表.
+    """兼容旧调用的正式承诺提升入口。
 
-    保证:
-      1. 每次 narrative 重生, 待办自动结构化 (不依赖手动操作).
-      2. 严格幂等: 同 (client+committer+content) 完全一致 → 跳过.
-      3. 模糊查重 (机制化): 与现有 tasks (任意状态) / commitments (任意状态, 含已 dismiss)
+    `structuredTodos` 是 AI 派生候选，不是业务事实。本函数默认 fail-closed：
+    只有上层已经取得用户确认，并且传入可追溯的确认回执编号时，
+    才能继续执行历史兼容写入。
+
+    确认后的兼容保证:
+      1. 严格幂等: 同 (client+committer+content) 完全一致 → 跳过.
+      2. 模糊查重: 与现有 tasks (任意状态) / commitments (任意状态, 含已 dismiss)
          做宽松相似度比对 (阈值 50%), 命中则 skip — 已分配/已完成/已删除的待办不会
          因 narrative 重生而复活, 类似新待办也会被识别为重复.
          原则: 宁可多提醒少漏提醒, dedup 失误率高一点也接受.
     """
+    candidate_count = sum(
+        len(items)
+        for dim_data in dims.values()
+        if isinstance(dim_data, dict)
+        for items in [dim_data.get("structuredTodos")]
+        if isinstance(items, list)
+    )
+    if not confirmed_by_user or not str(confirmation_receipt_id or "").strip():
+        return {
+            "inserted": 0,
+            "skipped": 0,
+            "skipped_duplicate": 0,
+            "blocked_unconfirmed": candidate_count,
+        }
     import uuid
     from datetime import datetime, timezone
     from app.services.todo_aggregator import _title_similar
@@ -1239,7 +1340,9 @@ def upsert_commitments_from_narrative(
         existing_commit_contents = [
             (str(r["committer"] or ""), str(r["content"] or ""), str(r["status"] or ""))
             for r in db.fetchall(
-                "SELECT committer, content, status FROM commitments WHERE client_id=?",
+                "SELECT committer, content, status FROM commitments WHERE client_id=? "
+                "AND status != 'candidate' "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'",
                 (client_id,),
             )
         ]
@@ -1272,7 +1375,9 @@ def upsert_commitments_from_narrative(
 
             existing = db.fetchone(
                 """SELECT id, status FROM commitments
-                   WHERE client_id=? AND committer=? AND content=?""",
+                   WHERE client_id=? AND committer=? AND content=?
+                     AND status != 'candidate'
+                     AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'""",
                 (client_id, committer, title),
             )
             if existing:
@@ -1309,10 +1414,11 @@ def upsert_commitments_from_narrative(
                         content, deadline, status, related_term_ids_json,
                         source_type, source_id, fulfilled_at, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]',
-                              ?, '', ?, ?, ?)""",
+                              ?, ?, ?, ?, ?)""",
                     (cid, client_id, committer, recipient, commit_type,
                      title, deadline, status,
-                     "narrative_generator",
+                     "narrative_user_confirmed",
+                     str(confirmation_receipt_id).strip(),
                      now if status == "fulfilled" else None,
                      now, now),
                 )
@@ -1321,7 +1427,12 @@ def upsert_commitments_from_narrative(
             except Exception:
                 skipped += 1
 
-    return {"inserted": inserted, "skipped": skipped, "skipped_duplicate": skipped_duplicate}
+    return {
+        "inserted": inserted,
+        "skipped": skipped,
+        "skipped_duplicate": skipped_duplicate,
+        "blocked_unconfirmed": 0,
+    }
 
 
 def compute_data_layer_gaps(bundle: ClientFactBundle) -> list[str]:

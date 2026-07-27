@@ -45,26 +45,6 @@ function stableKey(value: unknown): string {
   return cleanText(value).toLowerCase() || 'unknown';
 }
 
-function isMarkdownPath(value: unknown): boolean {
-  return cleanText(value).toLowerCase().endsWith('.md');
-}
-
-function firstPath(...values: Array<unknown>): string {
-  for (const value of values) {
-    const path = cleanText(value);
-    if (path) return path;
-  }
-  return '';
-}
-
-function firstNonMarkdownPath(...values: Array<unknown>): string {
-  for (const value of values) {
-    const path = cleanText(value);
-    if (path && !isMarkdownPath(path)) return path;
-  }
-  return '';
-}
-
 function excerptLength(hit: DataCenterSearchHit): number {
   return cleanText(hit.excerpt).length;
 }
@@ -81,10 +61,10 @@ export function normalizeSearchSupportLevel(score?: number | null): FileSearchSu
 }
 
 export function isOriginalFileSearchHit(hit: DataCenterSearchHit): boolean {
+  if (!cleanText(hit.documentId)) return false;
   if (hit.openableKind !== 'original_file') return false;
   if (hit.sourceAvailability !== 'original_available') return false;
-  if (hit.originalAvailable !== true) return false;
-  return Boolean(firstNonMarkdownPath(hit.originalPath, hit.managedPath, hit.path));
+  return hit.originalAvailable === true;
 }
 
 function sourceAvailabilityLabel(hit: DataCenterSearchHit): string | null {
@@ -96,10 +76,9 @@ function sourceAvailabilityLabel(hit: DataCenterSearchHit): string | null {
 
 export function buildSearchGroupKey(hit: DataCenterSearchHit): string {
   const sectionKey = stableKey(hit.sectionLabel);
-  if (cleanText(hit.documentId)) return `document:${stableKey(hit.documentId)}:${sectionKey}`;
-  const path = firstPath(hit.originalPath, hit.path, hit.managedPath, hit.markdownPath);
-  if (path) return `path:${stableKey(path)}:${sectionKey}`;
-  return `title:${stableKey(hit.title)}:${sectionKey}`;
+  const documentId = cleanText(hit.documentId);
+  if (!documentId) return `invalid:missing-document-id:${sectionKey}`;
+  return `document:${stableKey(documentId)}:${sectionKey}`;
 }
 
 export function pickPrimarySearchHit(hits: DataCenterSearchHit[]): DataCenterSearchHit {

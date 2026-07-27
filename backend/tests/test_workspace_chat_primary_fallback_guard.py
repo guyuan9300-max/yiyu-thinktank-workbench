@@ -57,6 +57,18 @@ def _make_client(tmp_path: Path) -> TestClient:
     return client
 
 
+class _RecordingExecutor:
+    def __init__(self) -> None:
+        self.submissions: list[tuple[object, tuple[object, ...]]] = []
+
+    def submit(self, fn, *args):  # type: ignore[no-untyped-def]
+        self.submissions.append((fn, args))
+        return object()
+
+    def shutdown(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        return None
+
+
 def _create_client_record(client: TestClient) -> str:
     response = client.post(
         "/api/v1/clients",
@@ -144,7 +156,7 @@ def test_primary_llm_failure_with_evidence_returns_system_failure_without_templa
     client = _make_client(tmp_path)
     client_id = _create_client_record(client)
 
-    def fake_kernel(db, *, data_dir, request, ai_service):  # type: ignore[no-untyped-def]
+    def fake_kernel(db, *, data_dir, request, trusted_access_context, ai_service):  # type: ignore[no-untyped-def]
         return _kernel_result(client_id, request.prompt)
 
     def fake_route_page_query(*args, **kwargs):  # type: ignore[no-untyped-def]
@@ -190,3 +202,75 @@ def test_primary_llm_failure_with_evidence_returns_system_failure_without_templa
     assert summary["followupGenerationMode"] == "skipped_system_failure"
     assert summary["suggestedFollowups"] == []
     assert summary["answerMaterialSummary"]["evidenceHighlightCount"] == 1
+
+
+def test_async_analysis_keeps_evidence_summary_when_generation_fails(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """模型失败只能影响答案，不得抹掉已经完成的数据中心证据读取结果。"""
+
+    client = _make_client(tmp_path)
+    client_id = _create_client_record(client)
+    executor = _RecordingExecutor()
+    client.app.state.app_state.chat_answer_executor = executor
+
+    monkeypatch.setattr(
+        app_main,
+        "resolve_data_center_kernel",
+        lambda db, *, data_dir, request, trusted_access_context, ai_service: _kernel_result(
+            client_id, request.prompt
+        ),
+    )
+    monkeypatch.setattr(
+        app_main,
+        "route_page_query",
+        lambda *args, **kwargs: RouteDecisionRecord(
+            intent="general",
+            routeMode="state_first",
+            dataSources=["raw_docs"],
+            retrievalMode="hybrid",
+            shouldUseRawEvidence=True,
+            confidence=0.9,
+            routeReason="test_route",
+        ),
+    )
+
+    def fail_generation(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AiInvocationError("doubao", "read timeout")
+
+    monkeypatch.setattr(
+        client.app.state.app_state.ai,
+        "generate_raw_evidence_response",
+        fail_generation,
+    )
+    monkeypatch.setattr(
+        client.app.state.app_state.ai,
+        "generate_chat_response",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("followup generation should be skipped after system failure")
+        ),
+    )
+
+    started = client.post(
+        f"/api/v1/clients/{client_id}/workspace/chat/start",
+        json={"prompt": "请介绍这个客户"},
+    )
+    assert started.status_code == 200
+    payload = started.json()
+    assert len(executor.submissions) == 1
+    fn, args = executor.submissions[0]
+    fn(*args)
+
+    run = client.get(
+        f"/api/v1/clients/{client_id}/analysis-runs/{payload['analysisRun']['id']}"
+    )
+    assert run.status_code == 200
+    run_payload = run.json()
+    # 请求生命周期已经结束，因此状态为 completed；但答案质量明确标为系统失败。
+    assert run_payload["status"] == "completed"
+    assert run_payload["answerMode"] == "system_failure"
+    assert run_payload["failureReason"] == "llm_generation_failed"
+    assert run_payload["evidenceSummary"]["rawChunkHitCount"] == 1
+    assert len(run_payload["evidenceSummary"]["evidenceList"]) == 1
+    assert run_payload["evidenceSummary"]["evidenceList"][0]["title"] == "客户战略资料.docx"

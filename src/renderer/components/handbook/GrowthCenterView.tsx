@@ -38,11 +38,12 @@ import {
 import {
   getGrowthOverview,
   getGrowthExperienceWall,
-  getGrowthBadges,
+  reconcileGrowthBadges,
   likeGrowthExperienceWallQuote,
   markHandbookEntryReused,
 } from '../../lib/api';
 import { useGrowthOverviewState } from '../growth/GrowthContext';
+import { GrowthHandbookView } from './GrowthHandbookView';
 import { ActivityCalendar } from 'react-activity-calendar';
 import {
   LineChart,
@@ -76,11 +77,16 @@ import type {
   GrowthOverview,
   XpLedgerEntry,
   GrowthExperienceWallItem,
+  HandbookSettings,
   BadgeBoard,
   BadgeProgress,
   BadgeState,
   BadgeCategory,
   BadgeBoardOverview,
+  GrowthContextLink,
+  HandbookEntry,
+  HandbookEntryPayload,
+  Task,
 } from '../../../shared/types';
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -1311,7 +1317,13 @@ function AbilityRadar({ abilities, gaps }: { abilities: GrowthAbilityScore[]; ga
 /* ══════════════════════════════════════════════════════════════════════
    Tab 1: Quote Wall
    ══════════════════════════════════════════════════════════════════ */
-function ExperienceWallTab() {
+type ExperienceWallTabProps = {
+  visibilityBoundary: HandbookSettings['visibilityBoundary'];
+};
+
+function ExperienceWallTab({
+  visibilityBoundary,
+}: ExperienceWallTabProps) {
   const [items, setItems] = useState<GrowthExperienceWallItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
@@ -1366,6 +1378,16 @@ function ExperienceWallTab() {
     }
     return filtered.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }, [items, filter]);
+  const orderedEntries = useMemo(() => {
+    if (visibilityBoundary === 'organization_and_personal') return sortedEntries;
+    return [...sortedEntries].sort((left, right) => {
+      const leftPersonal = Boolean(left.currentUserOwned);
+      const rightPersonal = Boolean(right.currentUserOwned);
+      if (leftPersonal === rightPersonal) return 0;
+      if (visibilityBoundary === 'personal_first') return leftPersonal ? -1 : 1;
+      return leftPersonal ? 1 : -1;
+    });
+  }, [sortedEntries, visibilityBoundary]);
 
   if (isLoading) {
     return (
@@ -1409,7 +1431,7 @@ function ExperienceWallTab() {
 
       {sortedEntries.length > 0 ? (
         <div className="gc-insight-grid">
-          {sortedEntries.map((entry) => {
+          {orderedEntries.map((entry) => {
             const isAI = entry.authorUserName?.includes('大周') || entry.authorUserName?.includes('庆华') || entry.authorUserName?.includes('花花') || entry.authorUserName?.includes('罗茜茜') || entry.sourceType?.includes('ai');
             const metricCount = entry.source === 'handbook' ? entry.reuseCount : entry.likeCount;
             const isLikedByCurrentUser = entry.source === 'exp_wall' ? Boolean(entry.currentUserLiked) : metricCount > 0;
@@ -1679,18 +1701,24 @@ function BadgesAndRankTab({ overview }: { overview: GrowthOverview | null }) {
   const [badgeBoard, setBadgeBoard] = useState<BadgeBoard | null>(null);
   const [selectedBadge, setSelectedBadge] = useState<BadgeProgress | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     setSelectedBadge(null);
     setBadgeBoard(null);
+    setLoadError(null);
     setIsLoading(true);
-    getGrowthBadges()
+    reconcileGrowthBadges()
       .then((nextBoard) => {
         if (!cancelled) setBadgeBoard(nextBoard);
       })
-      .catch(() => {
-        if (!cancelled) setBadgeBoard(null);
+      .catch((error) => {
+        if (!cancelled) {
+          setBadgeBoard(null);
+          setLoadError(error instanceof Error ? error.message : '徽章数据加载失败');
+        }
       })
       .finally(() => {
         if (!cancelled) setIsLoading(false);
@@ -1698,7 +1726,7 @@ function BadgesAndRankTab({ overview }: { overview: GrowthOverview | null }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadToken]);
 
   const rank = overview?.rank;
   const totalXp = overview?.totalXp ?? 0;
@@ -1745,6 +1773,35 @@ function BadgesAndRankTab({ overview }: { overview: GrowthOverview | null }) {
           <div className="gc-loading-icon"><Trophy size={20} color="#335CFE" /></div>
           <div className="gc-loading-text">加载徽章数据...</div>
         </div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="gc-empty" role="alert">
+        <div className="gc-loading-icon" style={{ margin: '0 auto 12px', animation: 'none' }}>
+          <ShieldAlert size={20} color="#dc2626" />
+        </div>
+        <div className="gc-empty-title">徽章数据暂时无法加载</div>
+        <div className="gc-empty-desc">这不是“没有徽章”，现有徽章数量和进度不会被改写。请在服务恢复后重试。</div>
+        <button
+          type="button"
+          onClick={() => setReloadToken((current) => current + 1)}
+          style={{
+            marginTop: 16,
+            border: 'none',
+            borderRadius: 10,
+            background: '#335CFE',
+            color: '#fff',
+            padding: '9px 16px',
+            fontSize: 12,
+            fontWeight: 700,
+            cursor: 'pointer',
+          }}
+        >
+          重新加载徽章
+        </button>
       </div>
     );
   }
@@ -1920,32 +1977,84 @@ function BadgesAndRankTab({ overview }: { overview: GrowthOverview | null }) {
 /* ══════════════════════════════════════════════════════════════════════
    Main Export — GrowthCenterView
    ══════════════════════════════════════════════════════════════════ */
-type GrowthTab = 'experience' | 'ability' | 'badges';
+type GrowthTab = 'experience' | 'ability' | 'badges' | 'learning';
 
 const TABS: { key: GrowthTab; label: string }[] = [
   { key: 'experience', label: '经验墙' },
   { key: 'ability', label: '能力成长' },
   { key: 'badges', label: '徽章与排行' },
+  { key: 'learning', label: '学习与沉淀' },
 ];
 
-export function GrowthCenterView() {
+type GrowthCenterViewProps = {
+  handbookSettings: HandbookSettings;
+  handbookEntries: HandbookEntry[];
+  currentClientId?: string | null;
+  tasks?: Task[];
+  onCreateEntry: (payload: HandbookEntryPayload) => Promise<HandbookEntry | void>;
+  onTasksReload?: () => Promise<unknown> | void;
+  onNavigate?: (tab: string) => void;
+  onOpenContext?: (context: GrowthContextLink) => void;
+  onAppendChecklistToTask?: (
+    taskId: string,
+    phase: string,
+    checklistItems: string[],
+  ) => Promise<{ applied: boolean }>;
+  flash: (level: 'success' | 'error', message: string) => void;
+};
+
+export function GrowthCenterView({
+  handbookSettings,
+  handbookEntries,
+  currentClientId,
+  tasks,
+  onCreateEntry,
+  onTasksReload,
+  onNavigate,
+  onOpenContext,
+  onAppendChecklistToTask,
+  flash,
+}: GrowthCenterViewProps) {
   const [activeTab, setActiveTab] = useState<GrowthTab>('experience');
   const growthState = useGrowthOverviewState();
   const [headerOverview, setHeaderOverview] = useState<GrowthOverview | null>(null);
+  const [headerError, setHeaderError] = useState<string | null>(null);
+  const [isHeaderLoading, setIsHeaderLoading] = useState(false);
 
   // Inject CSS on mount
   useEffect(() => { injectGrowthCSS(); }, []);
 
-  // Load overview
-  useEffect(() => {
-    if (growthState?.growthOverview) return;
-    getGrowthOverview().then(setHeaderOverview).catch(() => undefined);
+  const loadStandaloneHeader = useCallback(async () => {
+    setIsHeaderLoading(true);
+    setHeaderError(null);
+    try {
+      setHeaderOverview(await getGrowthOverview());
+    } catch (error) {
+      setHeaderError(error instanceof Error ? error.message : '成长总览加载失败');
+    } finally {
+      setIsHeaderLoading(false);
+    }
   }, []);
 
+  // App normally supplies GrowthProvider. Keep a standalone fallback for
+  // isolated component rendering, but never duplicate the provider request.
+  useEffect(() => {
+    if (growthState) return;
+    void loadStandaloneHeader();
+  }, [growthState, loadStandaloneHeader]);
+
   const overview = growthState?.growthOverview ?? headerOverview;
-  const rankLabel = overview?.rank?.fullLabel || '加载中';
-  const totalXp = overview?.totalXp ?? 0;
+  const overviewError = growthState?.growthError ?? headerError;
+  const overviewLoading = growthState?.isGrowthLoading ?? isHeaderLoading;
+  const rankLabel = overview?.rank?.fullLabel || (overviewLoading ? '加载中' : overviewError ? '暂不可用' : '暂无数据');
   const weeklyXp = overview?.weeklyXp ?? 0;
+  const retryOverview = () => {
+    if (growthState) {
+      void growthState.refreshGrowthOverview();
+      return;
+    }
+    void loadStandaloneHeader();
+  };
 
   return (
     <div className="gc-root">
@@ -1964,7 +2073,9 @@ export function GrowthCenterView() {
                 {rankLabel}
               </div>
               <div>
-                <div className="gc-xp-num">{totalXp.toLocaleString()} <span className="gc-xp-label">XP</span></div>
+                <div className="gc-xp-num">
+                  {overview ? overview.totalXp.toLocaleString() : '—'} <span className="gc-xp-label">XP</span>
+                </div>
                 {weeklyXp > 0 && <div className="gc-xp-week">+{weeklyXp}</div>}
               </div>
             </div>
@@ -1986,9 +2097,50 @@ export function GrowthCenterView() {
       {/* Content */}
       <div className="gc-content">
         <div className="gc-content-inner">
-          {activeTab === 'experience' && <ExperienceWallTab />}
+          {!overview && overviewError && (
+            <div className="gc-empty" role="alert" style={{ marginBottom: 16 }}>
+              <div className="gc-empty-title">成长总览暂时无法加载</div>
+              <div className="gc-empty-desc">这不是成长值归零；现有 XP、段位和能力记录不会被改写。</div>
+              <button
+                type="button"
+                onClick={retryOverview}
+                style={{
+                  marginTop: 14,
+                  border: 'none',
+                  borderRadius: 10,
+                  background: '#335CFE',
+                  color: '#fff',
+                  padding: '9px 16px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                重新加载成长总览
+              </button>
+            </div>
+          )}
+          {activeTab === 'experience' && (
+            <ExperienceWallTab
+              visibilityBoundary={handbookSettings.visibilityBoundary}
+            />
+          )}
           {activeTab === 'ability' && <AbilityGrowthTab overview={overview} />}
           {activeTab === 'badges' && <BadgesAndRankTab overview={overview} />}
+          {activeTab === 'learning' && (
+            <GrowthHandbookView
+              entries={handbookEntries}
+              settings={handbookSettings}
+              currentClientId={currentClientId}
+              tasks={tasks}
+              onCreateEntry={onCreateEntry}
+              onTasksReload={onTasksReload}
+              onNavigate={onNavigate}
+              onOpenContext={onOpenContext}
+              onAppendChecklistToTask={onAppendChecklistToTask}
+              flash={flash}
+            />
+          )}
         </div>
       </div>
     </div>

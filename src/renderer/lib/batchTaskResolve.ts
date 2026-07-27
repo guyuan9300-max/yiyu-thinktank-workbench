@@ -9,7 +9,7 @@
 //   · 全部本地匹配, 不依赖云(离线可用)。
 // ============================================================
 
-import type { ParsedBatchTask } from '../../shared/batchTaskParse';
+import type { ParsedBatchTask } from '../../shared/batchTaskParse.js';
 
 export interface NamedRef {
   id: string;
@@ -36,6 +36,24 @@ export interface ResolvedBatchTask {
   collaborators: NamedRef[];
   /** 匹配不到的人名(负责人/协作者), 落库时并进背景。 */
   unmatchedPeople: string[];
+}
+
+export interface BatchAuthorityBlocker {
+  kind: 'owner' | 'client';
+  name: string;
+}
+
+/**
+ * 负责人和客户是任务权威归属，不能像普通协作者备注那样降级为背景文本。
+ * 用户明确写了名字却没有精确命中时，整批必须先停在预检页。
+ */
+export function getBatchAuthorityBlockers(resolved: ResolvedBatchTask): BatchAuthorityBlocker[] {
+  const blockers: BatchAuthorityBlocker[] = [];
+  const ownerName = resolved.parsed.ownerName?.trim();
+  const clientName = resolved.parsed.clientName?.trim();
+  if (ownerName && !resolved.ownerId) blockers.push({ kind: 'owner', name: ownerName });
+  if (clientName && !resolved.clientId) blockers.push({ kind: 'client', name: clientName });
+  return blockers;
 }
 
 function normalizePersonName(s: string): string {

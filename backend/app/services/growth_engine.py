@@ -1,3 +1,11 @@
+"""个人成长体系的证据投影卫星。
+
+成长分、能力证据和推荐是任务、复盘、正式记忆等业务主线的派生结果，不拥有任务或
+事实真值。只允许使用当前沙箱中的有效业务证据；早期由助手回答直接生成的
+``chat_extraction`` 行没有用户采纳回执，统一由 ``memory_fact_authority`` 排除。新增
+成长信号必须先说明其稳定业务身份和权威来源，禁止为单一徽章或图表新建孤立写入支线。
+"""
+
 from __future__ import annotations
 
 import re
@@ -60,6 +68,7 @@ from app.models import (
     XpLedgerEntryRecord,
 )
 from app.services.sandbox_registry import DEFAULT_LOCAL_SANDBOX_ID, get_active_sandbox_id
+from app.services.memory_fact_authority import formal_memory_fact_source_predicate
 
 ABILITY_ORDER = ("exec", "collab", "analyze", "insight", "risk", "write")
 
@@ -1332,6 +1341,7 @@ def _count_source_events(db: Database, user_id: str, *, sandbox_id: str | None =
                 SELECT id, content, fulfilled_at
                 FROM commitments
                 WHERE committer IN ({placeholders}) AND status = 'fulfilled'
+                  AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
                 ORDER BY fulfilled_at DESC
                 """,
                 aliases,
@@ -1348,11 +1358,14 @@ def _count_source_events(db: Database, user_id: str, *, sandbox_id: str | None =
             SELECT DISTINCT r.id, r.title, r.severity
             FROM risk_signals r
             WHERE r.status = 'active'
+              AND LOWER(TRIM(COALESCE(r.source_type, ''))) != 'ai_inferred'
               AND r.client_id IN (
                 SELECT DISTINCT d.client_id
                 FROM v2_documents d
                 LEFT JOIN clients c ON c.id = d.client_id
                 WHERE d.owner_user_id = ?
+                  AND COALESCE(d.lifecycle_status, 'active') = 'active'
+                  AND COALESCE(d.is_searchable, 1) = 1
                   AND (? IS NULL OR COALESCE(c.sandbox_id, '') = ?)
                 UNION
                 SELECT DISTINCT client_id FROM tasks
@@ -1374,6 +1387,8 @@ def _count_source_events(db: Database, user_id: str, *, sandbox_id: str | None =
             """
             SELECT COUNT(*) AS cnt FROM v2_documents
             WHERE owner_user_id = ?
+              AND COALESCE(lifecycle_status, 'active') = 'active'
+              AND COALESCE(is_searchable, 1) = 1
               AND kind NOT IN ('task_doc', 'event_line_update_doc', 'review_entry_doc')
               AND visible_category NOT IN ('任务资料', '待处理', '归档')
               AND (
@@ -1391,9 +1406,10 @@ def _count_source_events(db: Database, user_id: str, *, sandbox_id: str | None =
     # F3 · 客户范围的记忆（弱信号，仅 client scope + 高置信度）
     try:
         row = db.fetchone(
-            """
+            f"""
             SELECT COUNT(*) AS cnt FROM memory_facts
             WHERE owner_user_id = ? AND scope_type = 'client' AND confidence >= 0.5
+              AND {formal_memory_fact_source_predicate()}
               AND (
                 ? IS NULL
                 OR COALESCE(scope_id, '') IN (SELECT id FROM clients WHERE COALESCE(sandbox_id, '') = ?)
@@ -1548,10 +1564,11 @@ def _fetch_exp_wall_evidence(db: Database, user_id: str, *, sandbox_id: str | No
 def _fetch_memory_evidence(db: Database, user_id: str, *, sandbox_id: str | None = None, limit: int = 30) -> list[_ObjectiveEvidence]:
     try:
         rows = db.fetchall(
-            """
+            f"""
             SELECT id, scope_type, scope_id, fact_key, fact_value, source_type, confidence, updated_at
             FROM memory_facts
             WHERE owner_user_id = ?
+              AND {formal_memory_fact_source_predicate()}
               AND (? IS NULL OR COALESCE(sandbox_id, '') = ?)
             ORDER BY updated_at DESC
             LIMIT ?
@@ -1590,6 +1607,8 @@ def _fetch_document_evidence(db: Database, user_id: str, *, sandbox_id: str | No
             FROM v2_documents d
             LEFT JOIN clients c ON c.id = d.client_id
             WHERE d.owner_user_id = ?
+              AND COALESCE(d.lifecycle_status, 'active') = 'active'
+              AND COALESCE(d.is_searchable, 1) = 1
               AND (? IS NULL OR COALESCE(c.sandbox_id, '') = ?)
             ORDER BY d.updated_at DESC
             LIMIT ?
@@ -1812,6 +1831,8 @@ def _build_commitment_summary(db: Database, user_id: str) -> GrowthCommitmentSum
             SELECT id, content, recipient, deadline, status, fulfilled_at
             FROM commitments
             WHERE committer IN ({placeholders}) AND created_at >= ?
+              AND status != 'candidate'
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
             """,
             tuple(list(aliases) + [cutoff_30]),
         )
@@ -1842,6 +1863,8 @@ def _build_commitment_summary(db: Database, user_id: str) -> GrowthCommitmentSum
             SELECT id, status, created_at, fulfilled_at, deadline
             FROM commitments
             WHERE committer IN ({placeholders})
+              AND status != 'candidate'
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
             ORDER BY created_at DESC
             LIMIT 200
             """,
@@ -1885,6 +1908,7 @@ def _build_commitment_summary(db: Database, user_id: str) -> GrowthCommitmentSum
             SELECT id, content, recipient, deadline, status
             FROM commitments
             WHERE committer IN ({placeholders}) AND status='pending'
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
             ORDER BY COALESCE(deadline, '9999-12-31') ASC
             LIMIT 5
             """,
@@ -1920,6 +1944,8 @@ def _build_commitment_summary(db: Database, user_id: str) -> GrowthCommitmentSum
             SELECT id, status, deadline, fulfilled_at
             FROM commitments
             WHERE committer IN ({placeholders})
+              AND status != 'candidate'
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
               AND deadline IS NOT NULL AND deadline != ''
             ORDER BY deadline ASC
             """,
@@ -2004,6 +2030,7 @@ def _build_commitment_summary(db: Database, user_id: str) -> GrowthCommitmentSum
             FROM commitments
             WHERE committer IN ({placeholders})
               AND status='fulfilled' AND fulfilled_at >= ?
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
             """,
             tuple(list(aliases) + [cutoff_60]),
         )
@@ -2065,25 +2092,62 @@ def _build_commitment_summary(db: Database, user_id: str) -> GrowthCommitmentSum
     return summary
 
 
-def _build_business_coverage(db: Database, user_id: str) -> GrowthBusinessCoverageRecord:
+def _build_business_coverage(
+    db: Database,
+    user_id: str,
+    *,
+    sandbox_id: str | None = None,
+) -> GrowthBusinessCoverageRecord:
     """M1：业务覆盖热力图 = 按客户聚合的任务/文档/字典积累。"""
     record = GrowthBusinessCoverageRecord()
     try:
         rows = db.fetchall(
             """
             SELECT c.id AS client_id, c.name AS client_name,
-                (SELECT COUNT(*) FROM tasks WHERE owner_id=? AND client_id=c.id) AS task_cnt,
-                (SELECT COUNT(*) FROM v2_documents WHERE owner_user_id=? AND client_id=c.id
-                     AND kind NOT IN ('task_doc','event_line_update_doc','review_entry_doc')) AS doc_cnt,
+                (SELECT COUNT(*) FROM tasks t
+                 WHERE t.owner_id=? AND t.client_id=c.id
+                   AND (? IS NULL OR COALESCE(t.sandbox_id, '') = ?)) AS task_cnt,
+                (SELECT COUNT(*) FROM v2_documents d
+                 WHERE d.owner_user_id=? AND d.client_id=c.id
+                   AND COALESCE(d.lifecycle_status, 'active') = 'active'
+                   AND COALESCE(d.is_searchable, 1) = 1
+                   AND (? IS NULL OR COALESCE(d.client_id, '') IN (
+                       SELECT id FROM clients WHERE COALESCE(sandbox_id, '') = ?
+                   ))
+                   AND d.kind NOT IN ('task_doc','event_line_update_doc','review_entry_doc')) AS doc_cnt,
                 (SELECT COUNT(*) FROM client_glossary WHERE client_id=c.id) AS term_cnt
             FROM clients c
-            WHERE c.id IN (
-                SELECT DISTINCT client_id FROM tasks WHERE owner_id=? AND client_id IS NOT NULL
+            WHERE (? IS NULL OR COALESCE(c.sandbox_id, '') = ?)
+              AND c.id IN (
+                SELECT DISTINCT client_id FROM tasks
+                WHERE owner_id=? AND client_id IS NOT NULL
+                  AND (? IS NULL OR COALESCE(sandbox_id, '') = ?)
                 UNION
-                SELECT DISTINCT client_id FROM v2_documents WHERE owner_user_id=? AND client_id IS NOT NULL
+                SELECT DISTINCT client_id FROM v2_documents
+                WHERE owner_user_id=? AND client_id IS NOT NULL
+                  AND COALESCE(lifecycle_status, 'active') = 'active'
+                  AND COALESCE(is_searchable, 1) = 1
+                  AND (? IS NULL OR COALESCE(client_id, '') IN (
+                      SELECT id FROM clients WHERE COALESCE(sandbox_id, '') = ?
+                  ))
             )
             """,
-            (user_id, user_id, user_id, user_id),
+            (
+                user_id,
+                sandbox_id,
+                sandbox_id or "",
+                user_id,
+                sandbox_id,
+                sandbox_id or "",
+                sandbox_id,
+                sandbox_id or "",
+                user_id,
+                sandbox_id,
+                sandbox_id or "",
+                user_id,
+                sandbox_id,
+                sandbox_id or "",
+            ),
         )
     except Exception:
         rows = []
@@ -2675,7 +2739,7 @@ def _build_daily_activity(
     if aliases:
         placeholders = ",".join("?" * len(aliases))
         _collect(
-            f"SELECT fulfilled_at AS d FROM commitments WHERE committer IN ({placeholders}) AND status='fulfilled' AND fulfilled_at >= ?",
+            f"SELECT fulfilled_at AS d FROM commitments WHERE committer IN ({placeholders}) AND status='fulfilled' AND fulfilled_at >= ? AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'",
             tuple(list(aliases) + [cutoff]),
             3,
         )
@@ -3032,7 +3096,7 @@ def ingest_meeting_growth_candidate(
     meeting: MeetingDetail,
     event_line_ids: list[str] | None = None,
     created_at: str | None = None,
-) -> None:
+) -> str | None:
     ensure_growth_catalog(db, created_at)
     timestamp = created_at or _now_iso()
     context = _build_meeting_signal_context(db, client_id=client_id, meeting=meeting, event_line_ids=event_line_ids)
@@ -3049,7 +3113,7 @@ def ingest_meeting_growth_candidate(
         )
     )
     if not raw_text:
-        return
+        return None
     signal_id = _upsert_signal(
         db,
         user_id=user_id,
@@ -3089,6 +3153,7 @@ def ingest_meeting_growth_candidate(
             context=context,
             created_at=timestamp,
         )
+    return signal_id
 
 
 def ingest_strategic_growth_candidate(
@@ -3493,7 +3558,7 @@ def _task_is_personal_only(task: TaskRecord) -> bool:
     return task.scopeMode == "PERSONAL_ONLY" or any(tag.scope == "self" for tag in task.tags)
 
 
-def ingest_review_growth(
+def _ingest_review_growth_unwrapped(
     db: Database,
     *,
     user_id: str,
@@ -3681,6 +3746,34 @@ def ingest_review_growth(
             )
 
     rebuild_learning_recommendations(db, user_id=user_id, user_name=user_name, week_label=review.weekLabel, created_at=timestamp)
+
+
+def ingest_review_growth(
+    db: Database,
+    *,
+    user_id: str,
+    user_name: str,
+    review: WeeklyReviewRecord,
+    task_entries: list[WeeklyReviewTaskEntryRecord],
+    created_at: str | None = None,
+) -> None:
+    """Replace one review's complete growth projection atomically.
+
+    The reset, signals, evidence, XP and recommendations form one derived
+    projection.  Serializing that whole rebuild prevents two submissions for
+    the same review from interleaving a delete/read/insert sequence, while any
+    non-duplicate database error still rolls every derived write back.
+    """
+    db.run_in_transaction(
+        lambda _conn: _ingest_review_growth_unwrapped(
+            db,
+            user_id=user_id,
+            user_name=user_name,
+            review=review,
+            task_entries=task_entries,
+            created_at=created_at,
+        )
+    )
 
 
 def ingest_handbook_codification(
@@ -5223,7 +5316,11 @@ def build_growth_overview(db: Database, user_id: str, user_name: str, *, week_la
         abilityTrends=_get_or_build_ability_trends_lazy(db, user_id, ability_scores, profile_map),
         dailyActivity=_build_daily_activity(db, user_id, days=84),
         commitmentSummary=_build_commitment_summary(db, user_id),
-        businessCoverage=_build_business_coverage(db, user_id),
+        businessCoverage=_build_business_coverage(
+            db,
+            user_id,
+            sandbox_id=sandbox_id,
+        ),
         reviewStreak=_build_review_streak(db, user_id),
         workTypeDistribution=_build_work_type_distribution(db, user_id),
         impactCurve=_build_impact_curve(db, user_id),

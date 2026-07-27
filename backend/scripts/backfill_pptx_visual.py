@@ -134,6 +134,7 @@ def _resolve_knowledge_document_id(db: Database, v2_document_id: str) -> str:
 def _enqueue_one(
     db: Database,
     *,
+    sandbox_id: str,
     v2_document_id: str,
     knowledge_document_id: str,
     client_id: str,
@@ -156,14 +157,15 @@ def _enqueue_one(
         db.conn.execute(
             """
             INSERT INTO local_model_tasks (
-                id, task_type, client_id, knowledge_document_id,
+                id, sandbox_id, task_type, client_id, knowledge_document_id,
                 model_profile_id, model_name, status, priority,
                 input_hash, payload_json, result_json,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, '', 'queued', ?, ?, ?, '{}', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, '', 'queued', ?, ?, ?, '{}', ?, ?)
             """,
             (
                 task_id,
+                sandbox_id,
                 TASK_TYPE_VISUAL_OCR,
                 client_id,
                 knowledge_document_id,  # FK 指向 knowledge_documents
@@ -208,10 +210,13 @@ def main() -> int:
 
     rows = db.fetchall(
         """
-        SELECT id, client_id, file_name, managed_path, original_path, chunk_count
-        FROM v2_documents
-        WHERE kind = 'pptx'
-        ORDER BY imported_at DESC
+        SELECT vd.id, vd.client_id, vd.file_name, vd.managed_path,
+               vd.original_path, vd.chunk_count, c.sandbox_id
+          FROM v2_documents vd
+          JOIN clients c ON c.id = vd.client_id
+         WHERE vd.kind = 'pptx'
+           AND COALESCE(c.sandbox_id, '') != ''
+         ORDER BY vd.imported_at DESC
         """
     )
     print(f"[INFO] pptx 总数: {len(rows)}")
@@ -227,6 +232,7 @@ def main() -> int:
             break
 
         v2_id = str(row["id"])
+        sandbox_id = str(row["sandbox_id"] or "")
         client_id = str(row["client_id"] or "")
         file_name = str(row["file_name"] or "")
         managed = str(row["managed_path"] or "")
@@ -271,6 +277,7 @@ def main() -> int:
         for slide_no in range(1, n_slides + 1):
             ok = _enqueue_one(
                 db,
+                sandbox_id=sandbox_id,
                 v2_document_id=v2_id,
                 knowledge_document_id=kd_id,
                 client_id=client_id,

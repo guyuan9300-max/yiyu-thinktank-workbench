@@ -1,4 +1,5 @@
 import type { Task } from '../../../shared/types';
+import { canDisplayTaskOnSurface } from '../../../shared/taskCalendarPresentation';
 import type { MiniDay, MiniEvent, MiniTask } from './MiniPanel';
 
 // 把主软件现有的 tasks(getTaskBoard 加载、存在 App state)纯客户端派生成迷你面板数据。
@@ -38,6 +39,8 @@ function toMiniTask(t: Task, todayIso: string): MiniTask {
     id: t.id,
     title: t.title,
     done,
+    canToggle: t.viewerCapabilities?.includes('updateProgress') === true,
+    canReschedule: t.viewerCapabilities?.includes('edit') === true,
     dueLabel: dueLabel || undefined,
     clientName: t.clientName || undefined,
     overdue,
@@ -53,7 +56,9 @@ export interface MiniData {
 export function buildMiniData(tasks: Task[], todayIso: string): MiniData {
   const byDate = new Map<string, Task[]>();
   const marked = new Set<string>();
-  for (const t of tasks) {
+  // 迷你面板是任务日历的紧凑投影，必须复用服务器签发的 calendar
+  // surface，不能因为 App state 里有一条任务就绕过参与关系在挂件中展示。
+  for (const t of tasks.filter((task) => canDisplayTaskOnSurface(task, 'calendar'))) {
     const d = taskDate(t);
     if (!d) continue;
     marked.add(d);
@@ -77,6 +82,7 @@ export function buildMiniData(tasks: Task[], todayIso: string): MiniData {
   // 今天视图并入"逾期未完成"(去重)
   const seen = new Set(todayDay.tasks.map((x) => x.id));
   const overdue = tasks
+    .filter((task) => canDisplayTaskOnSurface(task, 'calendar'))
     .filter((t) => !isDone(t) && taskDate(t) && taskDate(t) < todayIso && !seen.has(t.id))
     .map((t) => toMiniTask(t, todayIso));
   const today: MiniDay = { date: todayIso, events: todayDay.events, tasks: [...overdue, ...todayDay.tasks] };

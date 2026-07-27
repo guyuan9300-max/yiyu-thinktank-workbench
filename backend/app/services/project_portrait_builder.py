@@ -1,17 +1,18 @@
-"""项目画像构建器 — 从现有数据回填 3 张新表 (glossary_relations / risk_signals / commitments).
+"""项目画像构建器 — 从公开客户材料生成 3 类可撤销派生候选。
 
 设计原则:
-  · 一次性 LLM 调用 (输入: 现有字典 + atomic_facts + tasks + event_lines, 输出: 3 类结构化数据)
+  · 一次性 LLM 调用 (输入: 现有字典 + atomic_facts + event_lines, 输出: 3 类结构化数据)
   · 不重新抽 atomic_facts (那是 ingest 的工作), 只在已有事实上推关联
-  · tasks.glossary_term_ids 用 regex 匹配 (不调 LLM, 字典 canonical/alias 出现在 task title 就挂)
+  · viewer 无关的客户画像不读取或写回 tasks；任务域合同冻结前保持隔离
 """
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 
 from app.db import Database
 from app.services.ai import AiInvocationError, AiService
@@ -22,56 +23,18 @@ from app.services.ai import AiInvocationError, AiService
 # ============================================================
 
 
-def backfill_task_glossary_links(db: Database, client_id: str) -> dict[str, int]:
-    """扫现有 tasks, 把 title/description 含字典 canonical/alias 的 task 自动挂载 term."""
-    glossary_rows = db.fetchall(
-        "SELECT id, term, aliases_json, category FROM client_glossary WHERE client_id = ?",
-        (client_id,),
-    )
-    # 构造 (匹配 phrase, term_id, category) 列表; 按 phrase 长度倒序避免短覆盖长
-    phrases: list[tuple[str, str, str]] = []
-    for r in glossary_rows:
-        term_id = str(r["id"])
-        canonical = str(r["term"] or "").strip()
-        category = str(r["category"] or "")
-        try:
-            aliases = json.loads(r["aliases_json"] or "[]")
-        except Exception:
-            aliases = []
-        phrases.append((canonical, term_id, category))
-        for a in aliases:
-            if isinstance(a, str) and a.strip():
-                phrases.append((a.strip(), term_id, category))
-    phrases.sort(key=lambda x: -len(x[0]))
+def backfill_task_glossary_links_in_transaction(conn: Any, client_id: str) -> dict[str, int]:
+    """Deprecated safety shim: portrait no longer mutates task authority."""
 
-    task_rows = db.fetchall(
-        "SELECT id, title, COALESCE(description, '') AS description FROM tasks WHERE client_id = ?",
-        (client_id,),
-    )
-    task_count = 0
-    total_links = 0
-    for r in task_rows:
-        task_id = str(r["id"])
-        text = (r["title"] or "") + " " + (r["description"] or "")
-        matched_term_ids: list[str] = []
-        for phrase, term_id, cat in phrases:
-            # 时间类 (关键节点/数字) 用精确匹配; 其它用 substring
-            if cat == "关键节点/数字":
-                if phrase in text:
-                    if term_id not in matched_term_ids:
-                        matched_term_ids.append(term_id)
-            else:
-                if phrase in text:
-                    if term_id not in matched_term_ids:
-                        matched_term_ids.append(term_id)
-        if matched_term_ids:
-            db.execute(
-                "UPDATE tasks SET glossary_term_ids = ? WHERE id = ?",
-                (json.dumps(matched_term_ids, ensure_ascii=False), task_id),
-            )
-            task_count += 1
-            total_links += len(matched_term_ids)
-    return {"task_with_links": task_count, "total_links": total_links}
+    del conn, client_id
+    return {"task_with_links": 0, "total_links": 0}
+
+
+def backfill_task_glossary_links(db: Database, client_id: str) -> dict[str, int]:
+    """Deprecated no-op retained only for a short caller compatibility window."""
+
+    del db, client_id
+    return {"task_with_links": 0, "total_links": 0}
 
 
 # ============================================================
@@ -208,90 +171,630 @@ def _build_portrait_prompt(
     return "\n".join(lines)
 
 
-def _collect_inputs(db: Database, client_id: str) -> dict[str, Any]:
-    client_row = db.fetchone("SELECT name FROM clients WHERE id = ?", (client_id,))
-    client_name = str(client_row["name"]) if client_row else client_id
+class _TransactionView:
+    """Expose the Database read protocol on the caller's SQLite transaction."""
 
-    glossary_rows = db.fetchall(
-        "SELECT id, term, aliases_json, category FROM client_glossary WHERE client_id = ?",
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    def execute(self, query: str, params: tuple = ()) -> Any:
+        return self._conn.execute(query, params)
+
+    def fetchone(self, query: str, params: tuple = ()) -> Any:
+        return self._conn.execute(query, params).fetchone()
+
+    def fetchall(self, query: str, params: tuple = ()) -> list[Any]:
+        return self._conn.execute(query, params).fetchall()
+
+
+def _scope_value(scope: Any, name: str) -> str:
+    if isinstance(scope, Mapping):
+        value = scope.get(name)
+    else:
+        value = getattr(scope, name, "")
+    return str(value or "").strip()
+
+
+def _normalized_scope(scope: Any, *, client_id: str) -> dict[str, str]:
+    normalized = {
+        "scope_type": "client",
+        "client_id": str(client_id or "").strip(),
+        "sandbox_id": _scope_value(scope, "sandbox_id"),
+        "organization_id": _scope_value(scope, "organization_id"),
+        # A project may trigger a client portrait, but never narrows its inputs.
+        "trigger_project_id": _scope_value(scope, "project_id"),
+    }
+    if not normalized["client_id"] or not normalized["sandbox_id"]:
+        raise ValueError("portrait client workspace scope is incomplete")
+    scoped_client = _scope_value(scope, "client_id")
+    if scoped_client and scoped_client != normalized["client_id"]:
+        raise ValueError("portrait frozen scope belongs to another client")
+    return normalized
+
+
+def _task_glossary_links(
+    glossary: list[dict[str, Any]], tasks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    phrases: list[tuple[str, str, str]] = []
+    for row in glossary:
+        term_id = str(row.get("id") or "")
+        category = str(row.get("category") or "")
+        for phrase in [row.get("term"), *(row.get("aliases") or [])]:
+            normalized = str(phrase or "").strip()
+            if normalized and term_id:
+                phrases.append((normalized, term_id, category))
+    phrases.sort(key=lambda item: (-len(item[0]), item[0], item[1]))
+    frozen: list[dict[str, Any]] = []
+    for task in tasks:
+        text = f"{task.get('title') or ''} {task.get('description') or ''}"
+        matched: list[str] = []
+        for phrase, term_id, _category in phrases:
+            if phrase in text and term_id not in matched:
+                matched.append(term_id)
+        frozen.append({"task_id": str(task.get("id") or ""), "term_ids": matched})
+    return frozen
+
+
+def _verified_glossary_pack(
+    tx: _TransactionView,
+    *,
+    client_id: str,
+    sandbox_id: str,
+    organization_id: str,
+) -> tuple[str, list[dict[str, str]], set[str]]:
+    """Build the verified pack only from attributes with exact living lineage."""
+
+    rows = tx.fetchall(
+        """
+        SELECT ga.id, ga.updated_at, cg.term, ga.attribute_name, ga.value_text,
+               ga.value_unit, ga.scope, ga.as_of_date, ga.source_evidence,
+               ga.source_type, ga.source_doc_id, ga.verified_by
+          FROM glossary_attributes ga
+          JOIN client_glossary cg ON cg.id = ga.term_id
+         WHERE ga.client_id = ? AND cg.client_id = ?
+           AND ga.verification_status = 'verified'
+         ORDER BY cg.term, ga.attribute_name, ga.id
+        """,
+        (client_id, client_id),
+    )
+    included: list[Any] = []
+    entity_dependencies: list[dict[str, str]] = []
+    source_ids: set[str] = set()
+    governed_types = {
+        "ai_inferred", "document", "document_ingest", "file_import", "v2_document",
+    }
+    for row in rows:
+        source_type = str(row["source_type"] or "").strip().lower()
+        source_doc_id = str(row["source_doc_id"] or "").strip()
+        verifier = str(row["verified_by"] or "").strip().lower()
+        governed = source_type in governed_types or verifier in {"auto_verify_rule", "ai", "system"}
+        matched_sources: list[Any] = []
+        if source_doc_id:
+            matched_sources = tx.fetchall(
+                """
+                SELECT DISTINCT sr.source_id, sr.status, sr.sandbox_id,
+                       COALESCE(sr.org_id, '') AS org_id,
+                       sr.visibility_scope
+                  FROM source_registry sr
+                 WHERE sr.client_id = ?
+                   AND (
+                        sr.source_id = ? OR sr.raw_reference = ?
+                        OR sr.raw_reference IN (
+                            SELECT vd.id FROM v2_documents vd
+                             WHERE vd.client_id = ?
+                               AND (vd.id = ? OR vd.document_id = ?)
+                        )
+                        OR sr.raw_reference IN (
+                            SELECT vd.id
+                              FROM knowledge_documents kd
+                              JOIN v2_documents vd
+                                ON vd.document_id = kd.document_id
+                               AND vd.client_id = kd.client_id
+                             WHERE kd.id = ? AND kd.client_id = ?
+                        )
+                   )
+                 ORDER BY sr.source_id
+                """,
+                (
+                    client_id, source_doc_id, source_doc_id, client_id,
+                    source_doc_id, source_doc_id, source_doc_id, client_id,
+                ),
+            )
+        if governed and (
+            not matched_sources
+            or any(
+                str(source["status"] or "") != "active"
+                or str(source["sandbox_id"] or "") != sandbox_id
+                or str(source["org_id"] or "") != organization_id
+                or (
+                    bool(organization_id)
+                    and str(source["visibility_scope"] or "") != "project_public"
+                )
+                for source in matched_sources
+            )
+        ):
+            continue
+        if source_doc_id and matched_sources:
+            matched_ids = {
+                str(source["source_id"] or "").strip()
+                for source in matched_sources
+                if str(source["source_id"] or "").strip()
+            }
+            if governed:
+                from app.services.derived_projection_access import (
+                    eligible_client_project_portrait_source_ids,
+                )
+
+                eligible_ids = eligible_client_project_portrait_source_ids(
+                    tx,
+                    source_registry_ids=matched_ids,
+                    client_id=client_id,
+                    sandbox_id=sandbox_id,
+                    organization_id=organization_id,
+                    raise_on_error=True,
+                )
+                if eligible_ids != matched_ids:
+                    continue
+            source_ids.update(matched_ids)
+        included.append(row)
+        entity_dependencies.append(
+            {
+                "type": "glossary_attribute",
+                "id": str(row["id"] or ""),
+                "version": str(row["updated_at"] or ""),
+            }
+        )
+    if not included:
+        return "", entity_dependencies, source_ids
+    lines = [
+        "# ⭐⭐ 字典权威数据档案（人工审核 verified，最高引用优先级）",
+        "以下值必须按术语、口径和日期分别引用，不得合并或臆测。",
+    ]
+    current_term = ""
+    for row in included:
+        term = str(row["term"] or "")
+        if term != current_term:
+            lines.append(f"## {term}")
+            current_term = term
+        scope_part = f" [scope={row['scope']}]" if row["scope"] else ""
+        as_of = f" @{row['as_of_date']}" if row["as_of_date"] else ""
+        unit = str(row["value_unit"] or "")
+        lines.append(
+            f"- **{row['attribute_name']}** = {row['value_text']}{unit}{scope_part}{as_of}"
+            f" [📚 {term}.{row['attribute_name']}]"
+        )
+        if row["source_evidence"]:
+            lines.append(f"  · 依据: {row['source_evidence']}")
+    return "\n".join(lines), entity_dependencies, source_ids
+
+
+def _collect_inputs_in_transaction(
+    conn: Any,
+    *,
+    client_id: str,
+    frozen_scope: Any,
+) -> dict[str, Any]:
+    from app.services.company_brain_context_builder import atomic_fact_authority_clause
+    from app.services.derived_projection_access import (
+        eligible_client_project_portrait_source_ids,
+    )
+
+    scope = _normalized_scope(frozen_scope, client_id=client_id)
+    tx = _TransactionView(conn)
+    owner = tx.fetchone(
+        """
+        SELECT c.id, c.name, c.updated_at, s.kind AS sandbox_kind
+          FROM clients c
+          JOIN sandboxes s ON s.id = c.sandbox_id
+         WHERE c.id = ? AND c.sandbox_id = ?
+           AND COALESCE(s.organization_id, '') = ? AND s.status = 'active'
+           AND ((s.kind='local' AND COALESCE(s.organization_id, '')='')
+             OR (s.kind='organization' AND COALESCE(s.organization_id, '')!=''))
+        """,
+        (client_id, scope["sandbox_id"], scope["organization_id"]),
+    )
+    if owner is None:
+        raise PermissionError("portrait client workspace is no longer authorized")
+
+    glossary_rows = tx.fetchall(
+        """SELECT id, term, aliases_json, category, updated_at
+             FROM client_glossary WHERE client_id = ? ORDER BY id""",
         (client_id,),
     )
-    glossary = []
+    glossary: list[dict[str, Any]] = []
     term_name_to_id: dict[str, str] = {}
-    for r in glossary_rows:
+    entity_dependencies: list[dict[str, str]] = [
+        {"type": "client", "id": client_id, "version": str(owner["updated_at"] or "")}
+    ]
+    for row in glossary_rows:
         try:
-            aliases = json.loads(r["aliases_json"] or "[]")
+            aliases = json.loads(row["aliases_json"] or "[]")
         except Exception:
             aliases = []
-        canonical = str(r["term"])
-        term_name_to_id[canonical] = str(r["id"])
-        for a in aliases:
-            if isinstance(a, str):
-                term_name_to_id[a] = str(r["id"])
-        glossary.append({
-            "id": str(r["id"]),
-            "term": canonical,
-            "aliases": aliases,
-            "category": str(r["category"] or ""),
-        })
+        canonical = str(row["term"] or "")
+        term_id = str(row["id"] or "")
+        term_name_to_id[canonical] = term_id
+        for alias in aliases:
+            if isinstance(alias, str) and alias.strip():
+                term_name_to_id[alias.strip()] = term_id
+        glossary.append(
+            {
+                "id": term_id, "term": canonical, "aliases": aliases,
+                "category": str(row["category"] or ""),
+            }
+        )
+        entity_dependencies.append(
+            {"type": "glossary_term", "id": term_id, "version": str(row["updated_at"] or "")}
+        )
 
-    atomic_rows = db.fetchall(
-        """
-        SELECT id, subject_text AS subject, attribute, value_text AS value, confidence
-        FROM atomic_facts WHERE client_id=? AND status='active' AND confidence>=0.65
-        ORDER BY confidence DESC LIMIT 100
-        """,
-        (client_id,),
+    authority_sql, authority_params = atomic_fact_authority_clause(
+        tx,
+        source_scope_requested=False,
+        normalized_source_ids=[],
+        project_id=None,
+        organization_id=scope["organization_id"] or None,
+        sandbox_id=scope["sandbox_id"],
+        fact_alias="af",
     )
-    atomic_facts = [dict(r) for r in atomic_rows]
-
-    task_rows = db.fetchall(
-        """
-        SELECT id, title, owner_name AS owner, substr(deadline_at, 1, 10) AS deadline, progress_status AS status
-        FROM tasks WHERE client_id=? ORDER BY updated_at DESC LIMIT 50
-        """,
-        (client_id,),
+    atomic_fact_columns = {
+        str(row["name"] or "")
+        for row in tx.fetchall("PRAGMA table_info(atomic_facts)")
+    }
+    source_registry_select = (
+        "COALESCE(af.source_registry_id, '') AS source_registry_id"
+        if "source_registry_id" in atomic_fact_columns
+        else "'' AS source_registry_id"
     )
-    tasks = [dict(r) for r in task_rows]
-
-    el_rows = db.fetchall(
-        """
-        SELECT name, COALESCE(intent,'') AS intent, COALESCE(next_step,'') AS next_step
-        FROM event_lines WHERE primary_client_id=?
-        """,
-        (client_id,),
+    source_v2_select = (
+        "COALESCE(af.source_v2_document_id, '') AS source_v2_document_id"
+        if "source_v2_document_id" in atomic_fact_columns
+        else "'' AS source_v2_document_id"
     )
-    event_lines = [dict(r) for r in el_rows]
+    superseded_filter = (
+        "AND COALESCE(af.superseded_by_id, '') = ''"
+        if "superseded_by_id" in atomic_fact_columns
+        else ""
+    )
+    public_fact_filter = ""
+    public_fact_params: tuple[Any, ...] = ()
+    if scope["organization_id"]:
+        if "source_registry_id" not in atomic_fact_columns:
+            # Legacy rows without stable source lineage cannot be proven public.
+            public_fact_filter = "AND 0 = 1"
+        else:
+            public_fact_filter = """
+           AND EXISTS (
+                SELECT 1 FROM source_registry portrait_public_source
+                 WHERE portrait_public_source.source_id = af.source_registry_id
+                   AND portrait_public_source.client_id = af.client_id
+                   AND portrait_public_source.sandbox_id = ?
+                   AND COALESCE(portrait_public_source.org_id, '') = ?
+                   AND portrait_public_source.status = 'active'
+                   AND portrait_public_source.visibility_scope = 'project_public'
+           )
+            """
+            public_fact_params = (scope["sandbox_id"], scope["organization_id"])
+    atomic_rows = tx.fetchall(
+        f"""
+        SELECT af.id, af.subject_text AS subject, af.attribute,
+               af.value_text AS value, af.confidence, af.updated_at,
+               {source_registry_select},
+               {source_v2_select}
+          FROM atomic_facts af
+         WHERE af.client_id=? AND af.status='active' AND af.confidence>=0.65
+           {superseded_filter}
+           {authority_sql}
+           {public_fact_filter}
+         ORDER BY af.confidence DESC, af.updated_at DESC, af.id LIMIT 100
+        """,
+        (client_id, *authority_params, *public_fact_params),
+    )
+    atomic_facts = [dict(row) for row in atomic_rows]
+    for row in atomic_rows:
+        entity_dependencies.append(
+            {"type": "atomic_fact", "id": str(row["id"]), "version": str(row["updated_at"] or "")}
+        )
 
+    # COLLAB_SHARED is participant-scoped, not public.  Until Task Domain
+    # Contract v1 defines an explicit public authority, tasks are excluded.
+    tasks: list[dict[str, Any]] = []
+
+    event_rows = tx.fetchall(
+        """
+        SELECT id, name, COALESCE(intent,'') AS intent,
+               COALESCE(next_step,'') AS next_step, updated_at
+          FROM event_lines
+         WHERE primary_client_id = ?
+           AND COALESCE(sandbox_id, '') = ?
+           AND COALESCE(organization_id, '') = ?
+           AND visibility_scope = 'project_public'
+         ORDER BY updated_at DESC, id
+        """,
+        (client_id, scope["sandbox_id"], scope["organization_id"]),
+    )
+    event_lines = [dict(row) for row in event_rows]
+    for row in event_rows:
+        entity_dependencies.append(
+            {"type": "event_line", "id": str(row["id"]), "version": str(row["updated_at"] or "")}
+        )
+
+    glossary_pack, attribute_dependencies, attribute_sources = _verified_glossary_pack(
+        tx,
+        client_id=client_id,
+        sandbox_id=scope["sandbox_id"],
+        organization_id=scope["organization_id"],
+    )
+    entity_dependencies.extend(attribute_dependencies)
+
+    source_ids = {
+        str(row["source_registry_id"] or "").strip()
+        for row in atomic_rows
+        if str(row["source_registry_id"] or "").strip()
+    }
+    source_ids.update(attribute_sources)
+    v2_ids = sorted(
+        {
+            str(row["source_v2_document_id"] or "").strip()
+            for row in atomic_rows
+            if str(row["source_v2_document_id"] or "").strip()
+        }
+    )
+    if v2_ids:
+        placeholders = ",".join("?" for _ in v2_ids)
+        source_ids.update(
+            str(row["source_id"] or "")
+            for row in tx.fetchall(
+                f"""
+                SELECT source_id FROM source_registry
+                 WHERE raw_reference IN ({placeholders})
+                   AND client_id = ? AND sandbox_id = ?
+                   AND COALESCE(org_id, '') = ? AND status = 'active'
+                """,
+                (*v2_ids, client_id, scope["sandbox_id"], scope["organization_id"]),
+            )
+        )
+    source_ids.discard("")
+    if eligible_client_project_portrait_source_ids(
+        tx,
+        source_registry_ids=source_ids,
+        client_id=client_id,
+        sandbox_id=scope["sandbox_id"],
+        organization_id=scope["organization_id"],
+        raise_on_error=True,
+    ) != source_ids:
+        raise PermissionError("portrait input contains unauthorized source lineage")
+    source_dependencies: list[dict[str, Any]] = []
+    if source_ids:
+        placeholders = ",".join("?" for _ in sorted(source_ids))
+        source_rows = tx.fetchall(
+            f"""
+            SELECT source_id, lifecycle_version, content_hash,
+                   COALESCE(version_id, '') AS version_id,
+                   COALESCE(raw_reference, '') AS raw_reference
+              FROM source_registry
+             WHERE source_id IN ({placeholders})
+               AND client_id = ? AND sandbox_id = ?
+               AND COALESCE(org_id, '') = ? AND status = 'active'
+             ORDER BY source_id
+            """,
+            (*sorted(source_ids), client_id, scope["sandbox_id"], scope["organization_id"]),
+        )
+        if len(source_rows) != len(source_ids):
+            raise PermissionError("portrait source lineage changed during snapshot")
+        source_dependencies = [
+            {
+                "id": str(row["source_id"]),
+                "lifecycle_version": int(row["lifecycle_version"]),
+                "content_hash": str(row["content_hash"] or ""),
+                "version_id": str(row["version_id"] or ""),
+                "raw_reference": str(row["raw_reference"] or ""),
+            }
+            for row in source_rows
+        ]
+
+    dependencies = {
+        "sources": source_dependencies,
+        "entities": sorted(
+            entity_dependencies,
+            key=lambda item: (item["type"], item["id"]),
+        ),
+    }
+    sandbox_kind = str(owner["sandbox_kind"] or "")
+    audience = {
+        "kind": (
+            "organization_public"
+            if sandbox_kind == "organization"
+            else "local_single_user"
+        ),
+        "materialVisibility": (
+            "project_public" if sandbox_kind == "organization" else "local_single_user"
+        ),
+        "taskPolicy": "excluded_until_task_domain_contract_v1",
+    }
+    selection = {
+        "contractVersion": "yiyu.client-project-portrait-selection.v1",
+        "promptContractVersion": "yiyu.client-project-portrait-prompt.v1",
+        "atomicFacts": {
+            "limit": 100,
+            "minimumConfidence": 0.65,
+            "order": ["confidence_desc", "updated_at_desc", "id_asc"],
+            "authority": "active_current_public_source_for_organization",
+        },
+        "eventLines": {
+            "limit": None,
+            "order": ["updated_at_desc", "id_asc"],
+            "visibility": "project_public",
+        },
+        "glossary": {"order": ["id_asc"]},
+        "verifiedGlossaryAttributes": {
+            "verification": "verified_with_living_lineage"
+        },
+        "tasks": {"policy": "excluded"},
+    }
+    normalized_input = {
+        "clientName": str(owner["name"] or client_id),
+        "glossary": glossary,
+        "termNameToId": term_name_to_id,
+        "atomicFacts": atomic_facts,
+        "eventLines": event_lines,
+        "verifiedGlossaryPack": glossary_pack,
+    }
+    from app.services.projection_input_manifest import build_projection_input_manifest
+
+    input_manifest = build_projection_input_manifest(
+        projection_type="client_project_portrait",
+        projection_id=client_id,
+        scope={
+            "clientId": client_id,
+            "sandboxId": scope["sandbox_id"],
+            "organizationId": scope["organization_id"],
+        },
+        audience_contract=audience,
+        selection_contract=selection,
+        normalized_input=normalized_input,
+        dependencies=dependencies,
+    )
     return {
-        "client_name": client_name,
+        "scope": scope,
+        "audience": audience,
+        "selection": selection,
+        "client_name": str(owner["name"] or client_id),
         "glossary": glossary,
         "term_name_to_id": term_name_to_id,
         "atomic_facts": atomic_facts,
         "tasks": tasks,
         "event_lines": event_lines,
+        "glossary_pack": glossary_pack,
+        "dependencies": dependencies,
+        "input_manifest": input_manifest,
     }
 
 
-def build_portrait(db: Database, ai: AiService, client_id: str) -> dict[str, Any]:
-    inputs = _collect_inputs(db, client_id)
+def _canonical_hash(value: Any) -> str:
+    raw = json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def collect_portrait_input_snapshot(
+    db: Database,
+    client_id: str,
+    frozen_scope: Any,
+) -> dict[str, Any]:
+    """Freeze all portrait inputs and lineage in one consistent read tx."""
+
+    return db.run_in_transaction(
+        lambda conn: _collect_inputs_in_transaction(
+            conn,
+            client_id=str(client_id or "").strip(),
+            frozen_scope=frozen_scope,
+        ),
+        mode="DEFERRED",
+    )
+
+
+def portrait_input_fingerprint(snapshot: Any) -> str:
+    if not isinstance(snapshot, dict):
+        raise ValueError("portrait input snapshot must be an object")
+    manifest = snapshot.get("input_manifest")
+    if not isinstance(manifest, dict):
+        raise ValueError("portrait input snapshot has no manifest")
+    from app.services.projection_input_manifest import (
+        projection_input_manifest_fingerprint,
+    )
+
+    return projection_input_manifest_fingerprint(manifest)
+
+
+def current_portrait_input_manifest_versions(
+    db: Database,
+    *,
+    client_id: str,
+    dependency_ids: Any,
+) -> dict[str, str]:
+    """Resolve the live generic manifest version at a public read boundary."""
+
+    client = str(client_id or "").strip()
+    identifiers = {
+        str(value or "").strip()
+        for value in dependency_ids
+        if str(value or "").strip()
+    }
+    if not client or identifiers != {client}:
+        return {}
+    owner = db.fetchone(
+        """
+        SELECT c.sandbox_id, COALESCE(s.organization_id, '') AS organization_id
+          FROM clients c
+          JOIN sandboxes s ON s.id = c.sandbox_id
+         WHERE c.id = ? AND s.status = 'active'
+           AND ((s.kind='local' AND COALESCE(s.organization_id, '')='')
+             OR (s.kind='organization' AND COALESCE(s.organization_id, '')!=''))
+        """,
+        (client,),
+    )
+    if owner is None:
+        return {}
+    snapshot = collect_portrait_input_snapshot(
+        db,
+        client,
+        {
+            "client_id": client,
+            "sandbox_id": str(owner["sandbox_id"] or ""),
+            "organization_id": str(owner["organization_id"] or ""),
+            "project_id": "",
+        },
+    )
+    return {client: portrait_input_fingerprint(snapshot)}
+
+
+def assert_portrait_input_snapshot_current_in_transaction(
+    conn: Any,
+    *,
+    client_id: str,
+    frozen_scope: Any,
+    expected_snapshot: Any,
+) -> dict[str, Any]:
+    """Recompute the complete collector manifest in the caller transaction."""
+
+    if not isinstance(expected_snapshot, Mapping):
+        raise ValueError("portrait expected snapshot is invalid")
+    expected_manifest = expected_snapshot.get("input_manifest")
+    if not isinstance(expected_manifest, Mapping):
+        raise ValueError("portrait expected snapshot has no input manifest")
+    current = _collect_inputs_in_transaction(
+        conn,
+        client_id=str(client_id or "").strip(),
+        frozen_scope=frozen_scope,
+    )
+    from app.services.projection_input_manifest import (
+        assert_projection_input_manifest_matches,
+    )
+
+    assert_projection_input_manifest_matches(
+        expected=expected_manifest,
+        current=current["input_manifest"],
+    )
+    return current
+
+
+def generate_prepared_portrait(ai: AiService, snapshot: Any) -> dict[str, Any]:
+    """只从冻结快照调用一次模型，不读取或写入数据库。"""
+    if not isinstance(snapshot, dict):
+        return {"status": "bad_input", "error": "portrait snapshot is invalid"}
     health = ai.get_health()
     if not health.ready:
         return {"status": "ai_not_ready", "error": health.detail}
 
-    # P-E.6: 注入字典权威包，让 portrait 的关键数字基于 verified 事实
-    glossary_pack = ""
-    try:
-        from app.services.glossary_attributes_pack import build_verified_attributes_pack
-        glossary_pack = build_verified_attributes_pack(db, client_id) or ""
-    except Exception:
-        glossary_pack = ""
-
     prompt = _build_portrait_prompt(
-        inputs["glossary"], inputs["atomic_facts"],
-        inputs["tasks"], inputs["event_lines"],
-        inputs["client_name"],
-        glossary_pack=glossary_pack,
+        snapshot.get("glossary") or [], snapshot.get("atomic_facts") or [],
+        [], snapshot.get("event_lines") or [],
+        str(snapshot.get("client_name") or ""),
+        glossary_pack=str(snapshot.get("glossary_pack") or ""),
     )
 
     try:
@@ -307,106 +810,395 @@ def build_portrait(db: Database, ai: AiService, client_id: str) -> dict[str, Any
     if not isinstance(result, dict):
         return {"status": "bad_output", "error": "LLM returned non-dict"}
 
-    term_name_to_id = inputs["term_name_to_id"]
+    return {
+        "status": "ok",
+        "prepared_payload": {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "scope": snapshot.get("scope") or {},
+            "term_name_to_id": snapshot.get("term_name_to_id") or {},
+            "dependencies": snapshot.get("dependencies") or {},
+            "input_manifest": snapshot.get("input_manifest") or {},
+            "result": result,
+        },
+    }
+
+
+def prepare_portrait(
+    db: Database,
+    ai: AiService,
+    client_id: str,
+    frozen_scope: Any,
+) -> dict[str, Any]:
+    """兼容组合入口：冻结输入并生成效果，但不写画像业务表。"""
+    snapshot = collect_portrait_input_snapshot(db, client_id, frozen_scope)
+    prepared = generate_prepared_portrait(ai, snapshot)
+    if str(prepared.get("status") or "") != "ok":
+        return prepared
+    return {
+        **prepared,
+        "input_fingerprint": portrait_input_fingerprint(snapshot),
+    }
+
+
+def _stable_effect_id(effect_namespace: str, kind: str, index: int) -> str:
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"yiyu:data-center:{effect_namespace}:{kind}:{index}",
+        )
+    )
+
+
+def _assert_frozen_source_dependencies(
+    conn: Any,
+    *,
+    client_id: str,
+    scope: Mapping[str, Any],
+    source_dependencies: list[Any],
+) -> tuple[str, ...]:
+    """Recheck authorization and immutable source identity in the final tx."""
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw in source_dependencies:
+        if not isinstance(raw, Mapping):
+            raise ValueError("portrait source dependency is invalid")
+        source_id = str(raw.get("id") or "").strip()
+        if not source_id or source_id in normalized:
+            raise ValueError("portrait source dependency identity is invalid")
+        normalized[source_id] = dict(raw)
+    if not normalized:
+        return ()
+    source_ids = tuple(sorted(normalized))
+    placeholders = ",".join("?" for _ in source_ids)
+    rows = conn.execute(
+        f"""
+        SELECT source_id, lifecycle_version, content_hash,
+               COALESCE(version_id, '') AS version_id,
+               COALESCE(raw_reference, '') AS raw_reference,
+               status, client_id, sandbox_id, COALESCE(org_id, '') AS org_id
+          FROM source_registry
+         WHERE source_id IN ({placeholders})
+         ORDER BY source_id
+        """,
+        source_ids,
+    ).fetchall()
+    if len(rows) != len(source_ids):
+        raise ValueError("portrait source dependency is missing")
+    for row in rows:
+        expected = normalized[str(row["source_id"])]
+        actual_identity = (
+            int(row["lifecycle_version"]),
+            str(row["content_hash"] or ""),
+            str(row["version_id"] or ""),
+            str(row["raw_reference"] or ""),
+        )
+        expected_identity = (
+            int(expected.get("lifecycle_version") or 0),
+            str(expected.get("content_hash") or ""),
+            str(expected.get("version_id") or ""),
+            str(expected.get("raw_reference") or ""),
+        )
+        if actual_identity != expected_identity:
+            raise ValueError("portrait source version changed after generation")
+        if (
+            str(row["status"] or "") != "active"
+            or str(row["client_id"] or "") != client_id
+            or str(row["sandbox_id"] or "") != str(scope.get("sandbox_id") or "")
+            or str(row["org_id"] or "") != str(scope.get("organization_id") or "")
+        ):
+            raise ValueError("portrait source authority changed after generation")
+    return source_ids
+
+
+def assert_prepared_portrait_dependencies_in_transaction(
+    conn: Any,
+    *,
+    client_id: str,
+    frozen_scope: Any,
+    prepared_payload: Any,
+) -> tuple[dict[str, str], list[str], list[Any]]:
+    """Revalidate the exact frozen source and entity inputs of one portrait.
+
+    This gate is used both immediately before the first business write and
+    before an ``applied`` receipt may be returned on replay.  Exactly-once
+    means "do not write twice"; it never means that an old success may bypass
+    current source authorization or entity-version checks.
+    """
+
+    if not isinstance(prepared_payload, Mapping):
+        raise ValueError("portrait prepared payload must be an object")
+    prepared_manifest = prepared_payload.get("input_manifest")
+    if not isinstance(prepared_manifest, Mapping):
+        raise ValueError("portrait prepared payload has no input manifest")
+    current_snapshot = _collect_inputs_in_transaction(
+        conn,
+        client_id=str(client_id or "").strip(),
+        frozen_scope=frozen_scope,
+    )
+    from app.services.projection_input_manifest import (
+        assert_projection_input_manifest_matches,
+    )
+
+    assert_projection_input_manifest_matches(
+        expected=prepared_manifest,
+        current=current_snapshot["input_manifest"],
+    )
+    prepared_scope = prepared_payload.get("scope")
+    dependencies = prepared_payload.get("dependencies")
+    if not isinstance(prepared_scope, Mapping) or not isinstance(dependencies, Mapping):
+        raise ValueError("portrait prepared dependency snapshot is invalid")
+    actual_scope = _normalized_scope(frozen_scope, client_id=client_id)
+    if dict(prepared_scope) != actual_scope:
+        raise ValueError("portrait prepared payload scope conflicts with durable job")
+    source_dependencies = dependencies.get("sources")
+    entity_dependencies = dependencies.get("entities")
+    if not isinstance(source_dependencies, list) or not isinstance(
+        entity_dependencies, list
+    ):
+        raise ValueError("portrait prepared dependency snapshot is invalid")
+
+    source_ids = _assert_frozen_source_dependencies(
+        conn,
+        client_id=client_id,
+        scope=actual_scope,
+        source_dependencies=source_dependencies,
+    )
+    from app.services.derived_projection_access import (
+        ENTITY_DEPENDENCY_TYPES,
+        PROJECTION_INPUT_MANIFEST,
+        ProjectionDependency,
+        _load_entity_versions,
+    )
+
+    normalized_entities = [
+        ProjectionDependency(
+            str(item.get("type") or "").strip(),
+            str(item.get("id") or "").strip(),
+            str(item.get("version") or ""),
+        )
+        for item in entity_dependencies
+        if isinstance(item, Mapping)
+    ]
+    manifest_version = portrait_input_fingerprint(current_snapshot)
+    normalized_entities.append(
+        ProjectionDependency(
+            PROJECTION_INPUT_MANIFEST,
+            str(client_id or "").strip(),
+            manifest_version,
+        )
+    )
+    if (
+        len(normalized_entities) != len(entity_dependencies) + 1
+        or any(
+            not item.dependency_type
+            or not item.dependency_id
+            or item.dependency_type not in ENTITY_DEPENDENCY_TYPES
+            for item in normalized_entities
+        )
+    ):
+        raise ValueError("portrait entity dependency is invalid")
+    expected_by_type: dict[str, dict[str, str]] = {}
+    for item in normalized_entities:
+        expected = expected_by_type.setdefault(item.dependency_type, {})
+        previous = expected.get(item.dependency_id)
+        if previous is not None:
+            if previous != item.dependency_version:
+                raise ValueError("portrait entity dependency has conflicting versions")
+            raise ValueError("portrait entity dependency is duplicated")
+        expected[item.dependency_id] = item.dependency_version
+    transaction_view = _TransactionView(conn)
+    for dependency_type, expected in expected_by_type.items():
+        current = _load_entity_versions(
+            transaction_view,
+            dependency_type=dependency_type,
+            dependency_ids=expected,
+            client_id=client_id,
+            sandbox_id=actual_scope["sandbox_id"],
+            organization_id=actual_scope["organization_id"],
+            entity_version_resolvers={
+                PROJECTION_INPUT_MANIFEST: lambda identifiers: {
+                    identifier: manifest_version
+                    for identifier in identifiers
+                    if identifier == str(client_id or "").strip()
+                }
+            },
+        )
+        if current != expected:
+            raise ValueError("portrait entity dependency changed after generation")
+    return actual_scope, source_ids, normalized_entities
+
+
+def _apply_frozen_task_links(
+    conn: Any,
+    *,
+    client_id: str,
+    scope: Mapping[str, Any],
+    links: list[Any],
+) -> dict[str, int]:
+    del conn, client_id, scope
+    if links:
+        raise ValueError(
+            "portrait task links are disabled until Task Domain Contract v1"
+        )
+    return {"task_with_links": 0, "total_links": 0}
+
+
+def apply_prepared_portrait_in_transaction(
+    db: Database,
+    conn: Any,
+    *,
+    client_id: str,
+    frozen_scope: Any,
+    prepared_payload: Any,
+    effect_namespace: str,
+) -> dict[str, Any]:
+    """把冻结画像写入业务表；调用者负责在同一事务标记效果回执。"""
+    if not isinstance(prepared_payload, dict):
+        raise ValueError("portrait prepared payload must be an object")
+    result = prepared_payload.get("result")
+    term_name_to_id = prepared_payload.get("term_name_to_id")
+    task_glossary_links = prepared_payload.get("task_glossary_links", [])
+    if (
+        not isinstance(result, dict)
+        or not isinstance(term_name_to_id, dict)
+        or not isinstance(task_glossary_links, list)
+    ):
+        raise ValueError("portrait prepared payload is incomplete")
     relations = result.get("relations") or []
     risks = result.get("risk_signals") or []
     commits = result.get("commitments") or []
 
-    # 写入 3 张表 — DELETE + INSERT 必须在同一事务里
+    # 写入 3 张表 — DELETE + INSERT 必须在同一事务里。
+    # 画像由模型生成，即使提示词要求“只从事实抽取”，输出仍然只是待人确认的
+    # 派生候选。这里绝不能把风险直接标成 active，或把承诺伪装成正式 pending
+    # 履约事实；普通消费者会在确认前排除 source=ai_inferred 的候选。
     # P0 修复: 之前 DELETE 后 INSERT 中间崩 → 旧数据被删, 新数据没写, 永久丢失.
     #         现用 db.run_in_transaction 包裹, 失败自动 rollback.
-    now = datetime.now(timezone.utc).isoformat()
+    now = str(prepared_payload.get("generated_at") or "").strip()
+    if not now:
+        raise ValueError("portrait prepared payload has no generated_at")
     counters = {"n_rel": 0, "n_risk": 0, "n_commit": 0}
 
-    def _persist(conn) -> None:  # noqa: ANN001
-        # 1) 清空旧 ai_inferred 数据(保护 smart_import_story 等用户来源)
-        conn.execute("DELETE FROM glossary_relations WHERE client_id=? AND source='ai_inferred'", (client_id,))
-        conn.execute("DELETE FROM risk_signals WHERE client_id=? AND source_type='ai_inferred'", (client_id,))
-        conn.execute("DELETE FROM commitments WHERE client_id=? AND source_type='ai_inferred'", (client_id,))
+    actual_scope, source_ids, normalized_entities = (
+        assert_prepared_portrait_dependencies_in_transaction(
+            conn,
+            client_id=client_id,
+            frozen_scope=frozen_scope,
+            prepared_payload=prepared_payload,
+        )
+    )
+    from app.services.derived_projection_access import (
+        CLIENT_PROJECT_PORTRAIT,
+        PROJECTION_INPUT_MANIFEST,
+        client_project_portrait_projection_id,
+        replace_projection_dependencies_in_transaction,
+    )
+    manifest_version = portrait_input_fingerprint(
+        {"input_manifest": prepared_payload["input_manifest"]}
+    )
+    replace_projection_dependencies_in_transaction(
+        db,
+        conn,
+        projection_type=CLIENT_PROJECT_PORTRAIT,
+        projection_id=client_project_portrait_projection_id(client_id),
+        client_id=client_id,
+        sandbox_id=actual_scope["sandbox_id"],
+        organization_id=actual_scope["organization_id"],
+        authorized_at=now,
+        source_dependencies=source_ids,
+        entity_dependencies=normalized_entities,
+        entity_version_resolvers={
+            PROJECTION_INPUT_MANIFEST: lambda identifiers: {
+                identifier: manifest_version
+                for identifier in identifiers
+                if identifier == str(client_id or "").strip()
+            }
+        },
+    )
+    task_links = _apply_frozen_task_links(
+        conn,
+        client_id=client_id,
+        scope=actual_scope,
+        links=task_glossary_links,
+    )
+    # 1) 清空旧 ai_inferred 数据(保护 smart_import_story 等用户来源)
+    conn.execute("DELETE FROM glossary_relations WHERE client_id=? AND source='ai_inferred'", (client_id,))
+    conn.execute("DELETE FROM risk_signals WHERE client_id=? AND source_type='ai_inferred'", (client_id,))
+    conn.execute("DELETE FROM commitments WHERE client_id=? AND source_type='ai_inferred'", (client_id,))
 
-        # 2) relations
-        for r in relations:
-            if not isinstance(r, dict):
-                continue
-            subj = term_name_to_id.get(str(r.get("subject_term") or "").strip())
-            obj = term_name_to_id.get(str(r.get("object_term") or "").strip())
-            predicate = str(r.get("predicate") or "").strip()
-            if not subj or not predicate:
-                continue
-            conn.execute(
+    # 2) relations
+    for index, r in enumerate(relations):
+        if not isinstance(r, dict):
+            continue
+        subj = term_name_to_id.get(str(r.get("subject_term") or "").strip())
+        obj = term_name_to_id.get(str(r.get("object_term") or "").strip())
+        predicate = str(r.get("predicate") or "").strip()
+        if not subj or not predicate:
+            continue
+        conn.execute(
                 """INSERT INTO glossary_relations
                    (id, client_id, subject_term_id, predicate, object_term_id,
                     source, confidence, status, note, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (str(uuid.uuid4()), client_id, subj, predicate, obj,
+                (_stable_effect_id(effect_namespace, "relation", index), client_id, subj, predicate, obj,
                  "ai_inferred", _conf_to_float(r.get("confidence")),
                  "pending", str(r.get("evidence", ""))[:200], now, now),
             )
-            counters["n_rel"] += 1
+        counters["n_rel"] += 1
 
-        # 3) risks
-        for s in risks:
-            if not isinstance(s, dict):
-                continue
-            title = str(s.get("title") or "").strip()
-            if not title:
-                continue
-            related_term_ids = []
-            for term_name in (s.get("related_terms") or []):
-                tid = term_name_to_id.get(str(term_name).strip())
-                if tid and tid not in related_term_ids:
-                    related_term_ids.append(tid)
-            conn.execute(
+    # 3) risks
+    for index, signal in enumerate(risks):
+        if not isinstance(signal, dict):
+            continue
+        title = str(signal.get("title") or "").strip()
+        if not title:
+            continue
+        related_term_ids = []
+        for term_name in (signal.get("related_terms") or []):
+            tid = term_name_to_id.get(str(term_name).strip())
+            if tid and tid not in related_term_ids:
+                related_term_ids.append(tid)
+        conn.execute(
                 """INSERT INTO risk_signals
                    (id, client_id, signal_kind, title, description, severity,
                     related_term_ids_json, source_type, source_id, captured_at, status, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (str(uuid.uuid4()), client_id,
-                 str(s.get("signal_kind", "other") or "other"),
-                 title, str(s.get("description", ""))[:500],
-                 str(s.get("severity", "medium")),
+                (_stable_effect_id(effect_namespace, "risk", index), client_id,
+                 str(signal.get("signal_kind", "other") or "other"),
+                 title, str(signal.get("description", ""))[:500],
+                 str(signal.get("severity", "medium")),
                  json.dumps(related_term_ids, ensure_ascii=False),
-                 "ai_inferred", "", now, "active", now, now),
+                 "ai_inferred", "", now, "candidate", now, now),
             )
-            counters["n_risk"] += 1
+        counters["n_risk"] += 1
 
-        # 4) commitments
-        for c in commits:
-            if not isinstance(c, dict):
-                continue
-            content = str(c.get("content") or "").strip()
-            if not content:
-                continue
-            related_term_ids = []
-            for term_name in (c.get("related_terms") or []):
-                tid = term_name_to_id.get(str(term_name).strip())
-                if tid and tid not in related_term_ids:
-                    related_term_ids.append(tid)
-            conn.execute(
+    # 4) commitments
+    for index, commitment in enumerate(commits):
+        if not isinstance(commitment, dict):
+            continue
+        content = str(commitment.get("content") or "").strip()
+        if not content:
+            continue
+        related_term_ids = []
+        for term_name in (commitment.get("related_terms") or []):
+            tid = term_name_to_id.get(str(term_name).strip())
+            if tid and tid not in related_term_ids:
+                related_term_ids.append(tid)
+        conn.execute(
                 """INSERT INTO commitments
                    (id, client_id, committer, recipient, commitment_type, content, deadline,
                     status, related_term_ids_json, source_type, source_id, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (str(uuid.uuid4()), client_id,
-                 str(c.get("committer", ""))[:50], str(c.get("recipient", ""))[:50],
-                 str(c.get("commitment_type", "delivery")),
+                (_stable_effect_id(effect_namespace, "commitment", index), client_id,
+                 str(commitment.get("committer", ""))[:50], str(commitment.get("recipient", ""))[:50],
+                 str(commitment.get("commitment_type", "delivery")),
                  content[:500],
-                 str(c.get("deadline", "")) or None,
-                 str(c.get("status", "pending")),
+                 str(commitment.get("deadline", "")) or None,
+                 "candidate",
                  json.dumps(related_term_ids, ensure_ascii=False),
                  "ai_inferred", "", now, now),
             )
-            counters["n_commit"] += 1
-
-    # 整体原子执行: 任何 INSERT 失败 → ROLLBACK, 旧数据保留
-    try:
-        db.run_in_transaction(_persist)
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "status": "tx_failed",
-            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-            "relations": 0, "risk_signals": 0, "commitments": 0,
-        }
+        counters["n_commit"] += 1
 
     n_rel, n_risk, n_commit = counters["n_rel"], counters["n_risk"], counters["n_commit"]
 
@@ -420,7 +1212,46 @@ def build_portrait(db: Database, ai: AiService, client_id: str) -> dict[str, Any
             "risks_raw": len(risks),
             "commits_raw": len(commits),
         },
+        "task_links": task_links,
     }
+
+
+def build_portrait(db: Database, ai: AiService, client_id: str) -> dict[str, Any]:
+    """兼容旧入口：准备与落地分离，但在本调用内完成。"""
+    from app.services.data_center_broadcast_jobs import resolve_scope
+
+    frozen_scope = resolve_scope(
+        db,
+        client_id=client_id,
+        source_scope="client",
+        organization_id=None,
+        sandbox_id=None,
+        project_id=None,
+        input_version="manual-portrait-v2",
+    )
+    prepared = prepare_portrait(db, ai, client_id, frozen_scope)
+    if str(prepared.get("status") or "") != "ok":
+        return prepared
+    try:
+        return db.run_in_transaction(
+            lambda conn: apply_prepared_portrait_in_transaction(
+                db,
+                conn,
+                client_id=client_id,
+                frozen_scope=frozen_scope,
+                prepared_payload=prepared["prepared_payload"],
+                effect_namespace=f"manual:{prepared['input_fingerprint']}",
+            ),
+            mode="IMMEDIATE",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "tx_failed",
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            "relations": 0,
+            "risk_signals": 0,
+            "commitments": 0,
+        }
 
 
 def _conf_to_float(value: object) -> float:

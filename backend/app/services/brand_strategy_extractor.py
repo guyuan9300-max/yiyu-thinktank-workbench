@@ -17,7 +17,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from app.db import Database
 
@@ -83,7 +83,7 @@ def _now_iso() -> str:
 
 
 def _md_hash(text: str) -> str:
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,8 @@ class BrandStrategyExtract:
     extracted_at: str
     confirmed_by: str | None
     confirmed_at: str | None
+    revision: int
+    updated_at: str
     is_stale: bool  # 源 md hash 跟当前不一致, 需要重抽
 
 
@@ -110,13 +112,13 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
         "strategic_objective", "methodology", "stakeholders",
     ],
     "properties": {
-        "strategic_objective": {"type": "string", "minLength": 60, "maxLength": 600},
+        "strategic_objective": {"type": "string", "minLength": 60, "maxLength": 100},
         "strategic_objective_sources": {
             "type": "array",
             "items": {"type": "string"},
             "maxItems": 8,
         },
-        "methodology": {"type": "string", "minLength": 60, "maxLength": 800},
+        "methodology": {"type": "string", "minLength": 60, "maxLength": 100},
         "methodology_sources": {
             "type": "array",
             "items": {"type": "string"},
@@ -230,15 +232,23 @@ def _sanitize_stakeholders(raw: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _read_strategic_docs(db: Database, client_id: str) -> dict[str, str]:
+def _read_strategic_docs(
+    db: Database,
+    client_id: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> dict[str, str]:
     """读两份 md. 返回 {'strategy': md, 'methodology': md}, 缺失则空串."""
-    cur = db.conn.execute(
+    rows = db.fetchall(
         """SELECT doc_type, md_content FROM client_strategic_documents
-           WHERE client_id = ?""",
-        (client_id,),
+           WHERE client_id = ?
+             AND sandbox_id = ?
+             AND organization_id = ?""",
+        (client_id, sandbox_id, organization_id),
     )
     out = {"strategy": "", "methodology": ""}
-    for row in cur.fetchall():
+    for row in rows:
         doc_type = str(row[0] or "")
         if doc_type in out:
             out[doc_type] = str(row[1] or "")
@@ -251,13 +261,21 @@ def run_brand_strategy_extraction(
     *,
     client_id: str,
     client_name: str,
+    sandbox_id: str,
+    organization_id: str,
     business_methodology: str | None = None,
+    authorize_before_persist: Callable[[], None] | None = None,
 ) -> BrandStrategyExtract:
     """同步跑一次抽取 (约 30-90 秒) → 入库 → 返回结果."""
     if ai_service is None or not hasattr(ai_service, "_qwen_generate"):
         raise RuntimeError("AI 服务不可用, 无法生成战略推演树")
 
-    docs = _read_strategic_docs(db, client_id)
+    docs = _read_strategic_docs(
+        db,
+        client_id,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
     if not docs["strategy"].strip() or not docs["methodology"].strip():
         missing = []
         if not docs["strategy"].strip():
@@ -312,47 +330,95 @@ def run_brand_strategy_extraction(
         str(x).strip() for x in (payload.get("methodology_sources") or []) if str(x).strip()
     ][:8]
     stakeholders = _sanitize_stakeholders(payload.get("stakeholders") or [])
+    if error is None:
+        invalid_reasons: list[str] = []
+        if not 60 <= len(strategic_objective) <= 100:
+            invalid_reasons.append("strategic_objective_length")
+        if not 60 <= len(methodology) <= 100:
+            invalid_reasons.append("methodology_length")
+        if len(strategic_objective) + len(methodology) > 200:
+            invalid_reasons.append("combined_text_length")
+        if not 3 <= len(stakeholders) <= 25:
+            invalid_reasons.append("stakeholder_count")
+        if invalid_reasons:
+            error = "invalid_model_output:" + ",".join(invalid_reasons)
 
     now = _now_iso()
     strategy_hash = _md_hash(strategy_md)
     methodology_hash = _md_hash(methodology_md)
 
-    db.execute(
-        """INSERT INTO client_brand_strategy_extracts (
-            client_id, strategic_objective, strategic_objective_sources_json,
-            methodology, methodology_sources_json, stakeholders_json,
-            source_strategy_md_hash, source_methodology_md_hash,
-            llm_model, llm_raw_json, error,
-            extracted_at, confirmed_by, confirmed_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
-        ON CONFLICT(client_id) DO UPDATE SET
-            strategic_objective = excluded.strategic_objective,
-            strategic_objective_sources_json = excluded.strategic_objective_sources_json,
-            methodology = excluded.methodology,
-            methodology_sources_json = excluded.methodology_sources_json,
-            stakeholders_json = excluded.stakeholders_json,
-            source_strategy_md_hash = excluded.source_strategy_md_hash,
-            source_methodology_md_hash = excluded.source_methodology_md_hash,
-            llm_model = excluded.llm_model,
-            llm_raw_json = excluded.llm_raw_json,
-            error = excluded.error,
-            extracted_at = excluded.extracted_at,
-            confirmed_by = NULL,
-            confirmed_at = NULL,
-            updated_at = excluded.updated_at""",
-        (
-            client_id, strategic_objective,
-            json.dumps(strategic_objective_sources, ensure_ascii=False),
-            methodology,
-            json.dumps(methodology_sources, ensure_ascii=False),
-            json.dumps(stakeholders, ensure_ascii=False),
-            strategy_hash, methodology_hash,
-            llm_model,
-            json.dumps(payload, ensure_ascii=False)[:200000],
-            error, now, now,
-        ),
-    )
-    db.conn.commit()
+    def _persist(conn: Any) -> int:
+        # 模型调用可能持续数分钟。发布前必须在同一个写事务里重验当前工作
+        # 空间和源文档；否则切客户、切组织或重传文档后的迟到响应会污染新状态。
+        if authorize_before_persist is not None:
+            authorize_before_persist()
+        current_docs = _read_strategic_docs(
+            db,
+            client_id,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        )
+        if (
+            _md_hash(current_docs["strategy"]) != strategy_hash
+            or _md_hash(current_docs["methodology"]) != methodology_hash
+        ):
+            raise RuntimeError("strategic_source_changed_during_extraction")
+        conn.execute(
+            """INSERT INTO client_brand_strategy_extracts (
+                client_id, sandbox_id, organization_id,
+                strategic_objective, strategic_objective_sources_json,
+                methodology, methodology_sources_json, stakeholders_json,
+                source_strategy_md_hash, source_methodology_md_hash,
+                llm_model, llm_raw_json, error,
+                extracted_at, confirmed_by, confirmed_at, revision, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?)
+            ON CONFLICT(client_id) DO UPDATE SET
+                sandbox_id = excluded.sandbox_id,
+                organization_id = excluded.organization_id,
+                strategic_objective = excluded.strategic_objective,
+                strategic_objective_sources_json = excluded.strategic_objective_sources_json,
+                methodology = excluded.methodology,
+                methodology_sources_json = excluded.methodology_sources_json,
+                stakeholders_json = excluded.stakeholders_json,
+                source_strategy_md_hash = excluded.source_strategy_md_hash,
+                source_methodology_md_hash = excluded.source_methodology_md_hash,
+                llm_model = excluded.llm_model,
+                llm_raw_json = excluded.llm_raw_json,
+                error = excluded.error,
+                extracted_at = excluded.extracted_at,
+                confirmed_by = NULL,
+                confirmed_at = NULL,
+                revision = client_brand_strategy_extracts.revision + 1,
+                updated_at = excluded.updated_at""",
+            (
+                client_id,
+                sandbox_id,
+                organization_id,
+                strategic_objective,
+                json.dumps(strategic_objective_sources, ensure_ascii=False),
+                methodology,
+                json.dumps(methodology_sources, ensure_ascii=False),
+                json.dumps(stakeholders, ensure_ascii=False),
+                strategy_hash,
+                methodology_hash,
+                llm_model,
+                json.dumps(payload, ensure_ascii=False)[:200000],
+                error,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            """SELECT revision
+                 FROM client_brand_strategy_extracts
+                WHERE client_id = ? AND sandbox_id = ? AND organization_id = ?""",
+            (client_id, sandbox_id, organization_id),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("brand_strategy_extract_publish_failed")
+        return int(row["revision"] or 0)
+
+    revision = int(db.run_in_transaction(_persist))
 
     return BrandStrategyExtract(
         client_id=client_id,
@@ -368,22 +434,31 @@ def run_brand_strategy_extraction(
         extracted_at=now,
         confirmed_by=None,
         confirmed_at=None,
+        revision=revision,
+        updated_at=now,
         is_stale=False,
     )
 
 
 def get_brand_strategy_extract(
-    db: Database, *, client_id: str,
+    db: Database,
+    *,
+    client_id: str,
+    sandbox_id: str,
+    organization_id: str,
 ) -> dict[str, Any] | None:
     """读最新的抽取缓存, 含 is_stale 标记 (源 md 是否被更新过)."""
     cur = db.conn.execute(
         """SELECT strategic_objective, strategic_objective_sources_json,
                   methodology, methodology_sources_json, stakeholders_json,
                   source_strategy_md_hash, source_methodology_md_hash,
-                  llm_model, error, extracted_at, confirmed_by, confirmed_at
+                  llm_model, error, extracted_at, confirmed_by, confirmed_at,
+                  revision, updated_at
            FROM client_brand_strategy_extracts
-           WHERE client_id = ?""",
-        (client_id,),
+           WHERE client_id = ?
+             AND sandbox_id = ?
+             AND organization_id = ?""",
+        (client_id, sandbox_id, organization_id),
     )
     row = cur.fetchone()
     if not row:
@@ -396,7 +471,12 @@ def get_brand_strategy_extract(
             return fallback
 
     # 检查源 md hash 是否一致 (用户重传后, hash 变化 → 提示重抽)
-    docs = _read_strategic_docs(db, client_id)
+    docs = _read_strategic_docs(
+        db,
+        client_id,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
     current_strategy_hash = _md_hash(docs["strategy"])
     current_methodology_hash = _md_hash(docs["methodology"])
     is_stale = (
@@ -418,6 +498,8 @@ def get_brand_strategy_extract(
         "extractedAt": row[9],
         "confirmedBy": row[10],
         "confirmedAt": row[11],
+        "revision": int(row[12] or 0),
+        "updatedAt": str(row[13] or ""),
         "isStale": is_stale,
     }
 

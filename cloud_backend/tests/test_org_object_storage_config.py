@@ -128,3 +128,45 @@ def test_member_cannot_update_org_object_storage(tmp_path, monkeypatch) -> None:
         },
     )
     assert response.status_code == 403
+
+
+def test_admin_can_explicitly_clear_object_storage_credentials_and_forces_disable(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    admin_headers = auth_headers(client, "admin@yiyu-system.com", "Admin123!")
+    created = client.post(
+        "/api/v1/settings/org-object-storage-config",
+        headers=admin_headers,
+        json={
+            "provider": "volcano_tos",
+            "credentials": {"access_key_id": "AK", "secret_access_key": "SK"},
+            "extraConfig": {"bucket": "yiyu-files"},
+            "enabled": True,
+        },
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["hasCredentials"] is True
+
+    cleared = client.post(
+        "/api/v1/settings/org-object-storage-config",
+        headers=admin_headers,
+        json={
+            "provider": "volcano_tos",
+            "credentials": {},
+            "extraConfig": {"bucket": "yiyu-files"},
+            "enabled": True,
+            "clearCredentials": True,
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["hasCredentials"] is False
+    assert cleared.json()["enabled"] is False
+
+    secret = client.get(
+        "/api/v1/settings/org-object-storage-config/secret",
+        headers=admin_headers,
+    )
+    assert secret.status_code == 200, secret.text
+    assert secret.json()["credentials"] == {}

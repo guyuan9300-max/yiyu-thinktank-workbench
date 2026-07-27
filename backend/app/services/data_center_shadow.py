@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from app.db import Database, from_json, to_json
 from app.models import DataCenterShadowRunRecord, DataCenterShadowSummaryRecord
+from app.services.data_center_schema import require_data_center_foundation_schema
 
 
 def _now_iso() -> str:
@@ -56,7 +57,7 @@ def create_data_center_shadow_run(
     candidate_failed: bool,
     failure_reason: str | None = None,
 ) -> DataCenterShadowRunRecord:
-    ensure_data_center_shadow_schema(db)
+    require_data_center_foundation_schema(db)
     run_id = f"dcshadow_{uuid4().hex[:10]}"
     created_at = _now_iso()
     db.execute(
@@ -117,7 +118,7 @@ def list_data_center_shadow_runs(
     scope_id: str | None = None,
     limit: int = 100,
 ) -> list[DataCenterShadowRunRecord]:
-    ensure_data_center_shadow_schema(db)
+    require_data_center_foundation_schema(db)
     where: list[str] = []
     params: list[object] = []
     if scope_type:

@@ -27,6 +27,8 @@ from app.services.async_job_scope import (  # noqa: E402
     load_persisted_job_workspace_context,
     resolve_client_workspace_context,
 )
+from app.services.background_work_registry import BackgroundWorkRegistry  # noqa: E402
+from app.services.data_center_broadcast import DataCenterBroadcastDispatcher  # noqa: E402
 from app.services.sandbox_registry import (  # noqa: E402
     activate_sandbox,
     create_sandbox,
@@ -321,6 +323,41 @@ def test_knowledge_worker_uses_persisted_scope_when_active_workspace_changed(
     assert "async_job_scope" not in str(row["last_error"] or "")
 
 
+def test_generic_knowledge_worker_never_claims_durable_broadcast_jobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("YIYU_DISABLE_STARTUP_WORKERS", raising=False)
+    app = create_app(tmp_path / "data")
+    db = app.state.app_state.db
+    sandbox_a, _sandbox_b = _seed_scope_fixture(db)
+    now = "2026-07-11T00:00:00"
+    db.execute(
+        """
+        INSERT INTO knowledge_jobs(
+            id, client_id, sandbox_id, job_type, status, payload_json,
+            total_items, processed_items, created_at, updated_at
+        ) VALUES(
+            'kj-internal-broadcast', 'client-a', ?,
+            'data_center_broadcast_portrait_v1', 'queued', '{}',
+            1, 0, ?, ?
+        )
+        """,
+        (sandbox_a, now, now),
+    )
+
+    with TestClient(app):
+        time.sleep(0.75)
+        row = db.fetchone(
+            "SELECT status, last_error FROM knowledge_jobs "
+            "WHERE id='kj-internal-broadcast'"
+        )
+
+    assert row is not None
+    assert row["status"] == "queued"
+    assert not str(row["last_error"] or "")
+
+
 def test_smart_import_daemon_pins_ai_and_job_updates_to_persisted_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -363,6 +400,8 @@ def test_smart_import_daemon_pins_ai_and_job_updates_to_persisted_scope(
         "app.services.data_center_broadcast.broadcast_data_changed",
         lambda *_args, **_kwargs: None,
     )
+    registry = BackgroundWorkRegistry()
+    dispatcher = DataCenterBroadcastDispatcher(registry, max_workers=1)
     _bg_ingest_files(
         db,
         ingest_document,
@@ -380,7 +419,9 @@ def test_smart_import_daemon_pins_ai_and_job_updates_to_persisted_scope(
                 "excerpt": "A",
             }
         ],
+        dispatcher,
     )
+    registry.stop_and_join(join_timeout_seconds=1.0)
 
     row = db.fetchone(
         "SELECT sandbox_id, status, processed_items, last_error FROM knowledge_jobs WHERE id='kj-smart-a'"

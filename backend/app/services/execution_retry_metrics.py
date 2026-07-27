@@ -80,13 +80,16 @@ def get_execution_retry_metrics(
         )
         or 0
     )
-    avg_retry_count = float(
-        db.scalar(
-            f"SELECT AVG(retry_count) AS avg_count FROM execution_tickets {where_clause} AND retry_count > 0",
-            tuple(params),
-        )
-        or 0.0
+    # Database.scalar is intentionally an integer/count helper.  SQLite AVG()
+    # returns NULL for an empty set (and a float otherwise), so routing this
+    # query through scalar made the operational-status endpoint fail with
+    # int(None) on a healthy, empty retry window.  Preserve the aggregate's
+    # real type and make the empty-window state explicit.
+    avg_retry_row = db.fetchone(
+        f"SELECT AVG(retry_count) AS avg_count FROM execution_tickets {where_clause} AND retry_count > 0",
+        tuple(params),
     )
+    avg_retry_count = float(avg_retry_row["avg_count"] or 0.0) if avg_retry_row else 0.0
     oldest_failed_row = db.fetchone(
         f"""
         SELECT MIN(created_at) AS oldest_created_at

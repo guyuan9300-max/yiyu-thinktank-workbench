@@ -1,8 +1,4 @@
-// @ts-nocheck — 整合于 2026-05-13：同事 push 的资讯情报站视图，半成品，
-// 5 个 setState 函数式更新回调里 `current` 参数 implicit any，等同事下次 sync
-// 后他自己加类型注解或在 origin/main 用更宽松的 tsconfig。我们暂时跳过 type check，
-// 避免 npx tsc --noEmit 在我们这条线被同事的代码挡掉。
-import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellPlus,
@@ -18,6 +14,7 @@ import {
   MessageCircle,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
   SlidersHorizontal,
@@ -33,6 +30,10 @@ import {
 
 import type {
   BrandStrategyExtract,
+  BrandMirrorSnapshot,
+  BrandMirrorStakeholderPerceivability,
+  OfficialChannel,
+  OfficialChannelKind,
   IntelligenceCandidateSample,
   IntelligenceContentKind,
   IntelligenceDismissReasonCode,
@@ -40,6 +41,7 @@ import type {
   IntelligenceFocusDirectivePayload,
   IntelligenceFollowMode,
   IntelligenceItem,
+  IntelligenceItemUserStatus,
   IntelligenceRefreshCycleSettings,
   IntelligenceRefreshResult,
   IntelligenceRefreshRun,
@@ -50,15 +52,14 @@ import type {
   TaskList,
   TaskSettings,
   TopicCandidateChatMessage,
-  TopicTaskPromotionDraft,
+  TopicsSettings,
 } from '../../../shared/types';
 import {
-  // autoRefreshIntelligenceDue,  // TODO: 半成品，api.ts 未导出；先注释解除启动崩溃
+  autoRefreshIntelligenceDue,
   askIntelligenceItemQuestion,
   createIntelligenceTask,
   dismissIntelligenceItem,
   followIntelligenceItem,
-  getCandidateTaskPlan,
   getIntelligenceFocusDirectives,
   getIntelligenceItems,
   getIntelligenceRefreshCycleSettings,
@@ -66,8 +67,8 @@ import {
   getIntelligenceTaskDraft,
   getIntelligenceWorkObjects,
   getMentionCandidates,
-  promoteCandidateTasks,
   refreshIntelligenceSupply,
+  restoreIntelligenceItem,
   saveIntelligenceFocusDirective,
   submitIntelligenceVerificationFeedback,
   updateIntelligenceRefreshCycleSettings,
@@ -79,19 +80,35 @@ import {
   recomputeSentimentThemes,
   getBrandAudit,
   recomputeBrandAudit,
+  fetchBrandMirrorSnapshot,
+  triggerBrandMirrorAnalysis,
+  fetchOfficialChannels,
+  updateOfficialChannels,
+  triggerBrandMirrorCrawl,
+  fetchBrandMirrorCrawlStatus,
+  fetchLatestBrandMirrorCrawlStatus,
+  type BrandMirrorCrawlStatus,
   fetchBrandStrategyExtract,
   triggerBrandStrategyExtraction,
+  updateBrandStrategyExtract,
+  confirmBrandStrategyExtract,
   type SentimentItem,
   type SentimentProfile,
   type SentimentRefreshResult,
   type SentimentFeedbackAction,
   type BrandAudit,
 } from '../../lib/api';
+import { useModalDialogAccessibility } from '../../hooks/useModalDialogAccessibility';
+import { createIntelligenceScopeLifecycle } from './intelligenceScopeLifecycle.mjs';
 
 type IntelligenceStationViewProps = {
+  workspaceSandboxId: string;
+  workspaceOrganizationId: string;
   activeTaskLists: TaskList[];
   effectiveTaskSettings: TaskSettings;
+  topicsSettings: TopicsSettings;
   currentSessionUser: SessionUser | null;
+  currentOperatorId: string;
   currentOperatorName: string;
   flash: (type: 'success' | 'error' | 'info', text: string) => void;
   onTasksReload: () => Promise<unknown>;
@@ -280,6 +297,7 @@ function summarizeRefreshResult(result: IntelligenceRefreshResult) {
 }
 
 function isBackgroundRefreshQueued(result: IntelligenceRefreshResult) {
+  if (result.status === 'queued' || result.totals.queuedCount > 0) return true;
   if (!result.results.length || result.totals.candidateCount > 0 || result.totals.promotedCount > 0) return false;
   return result.results.every((item) => {
     const message = item.message || '';
@@ -579,13 +597,60 @@ function EmptyState({
   refreshing: boolean;
   onRefresh: (contentKind: IntelligenceContentKind) => void;
 }) {
-  void contentKind;
-  void selectedWorkObject;
-  void workObjects;
-  void candidateSamples;
-  void refreshing;
-  void onRefresh;
-  return null;
+  const scopedObjects = selectedWorkObject ? [selectedWorkObject] : workObjects;
+  const candidateCountFromObjects = scopedObjects.reduce(
+    (sum, item) => sum + Object.values(item.candidateCounts || {}).reduce((count, value) => count + Number(value || 0), 0),
+    0,
+  );
+  const candidateCount = Math.max(candidateSamples.length, candidateCountFromObjects);
+  const hasFailed = scopedObjects.some((item) => (
+    item.searchIntentStatus === 'failed'
+    || item.sourceCoverageStatus === 'failed'
+    || item.candidateRefreshStatus === 'failed'
+  ));
+  const hasNeverRun = scopedObjects.length > 0 && scopedObjects.every((item) => !item.lastCandidateFetchAt);
+  const objectLabel = selectedWorkObject
+    ? `${selectedWorkObject.type === 'client' ? '客户' : '项目'}「${selectedWorkObject.name}」`
+    : '当前工作空间';
+  const title = workObjects.length === 0
+    ? '还没有可监测的客户或项目'
+    : refreshing
+      ? `正在研究${TAB_LABEL[contentKind]}`
+      : hasFailed
+        ? '最近一次研究未能稳定完成'
+        : hasNeverRun
+          ? '尚未开始研究'
+          : '本轮没有形成可展示的正式情报';
+  const description = workObjects.length === 0
+    ? '请先在客户工作区建立客户及项目资料。资讯情报站不会脱离业务对象生成孤立内容。'
+    : refreshing
+      ? `系统正在为${objectLabel}抓取公开来源、核验证据并判断是否值得成卡。离开本页不会中断后台任务。`
+      : hasFailed
+        ? `系统保留了${objectLabel}既有数据，没有用失败结果覆盖；可以查看上方失败说明后重试。`
+        : candidateCount > 0
+          ? `当前有 ${candidateCount} 条候选仍在核验或未达到成卡门槛，因此不会把短摘、重复转载或未核验页面放进正式列表。`
+          : `${objectLabel}当前没有达到真实性、相关性和行动价值门槛的外部信号。`;
+
+  return (
+    <section className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-6 py-8 text-center">
+      <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-500 shadow-sm">
+        {refreshing ? <Loader2 size={18} className="animate-spin" /> : hasFailed ? <AlertTriangle size={18} /> : <Newspaper size={18} />}
+      </div>
+      <h3 className="mt-4 text-[16px] font-black text-slate-900">{title}</h3>
+      <p className="mx-auto mt-2 max-w-[620px] text-[13px] leading-6 text-slate-600">{description}</p>
+      {workObjects.length > 0 && (
+        <button
+          type="button"
+          onClick={() => onRefresh(contentKind)}
+          disabled={refreshing}
+          className="mt-5 inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-[13px] font-bold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+        >
+          {refreshing ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
+          {refreshing ? '研究进行中' : hasFailed ? '重新研究' : '立即刷新'}
+        </button>
+      )}
+    </section>
+  );
 }
 
 function IntelligenceField({
@@ -624,19 +689,23 @@ function buildQuestionPromptGroups(item: IntelligenceItem, objects: Intelligence
 function TimelyIntelligenceCard({
   item,
   workObjects,
+  requireInsightBeforeActions,
   pending,
   onDismiss,
   onFollow,
   onQuestion,
   onPromoteToTask,
+  onRestore,
 }: {
   item: IntelligenceItem;
   workObjects: IntelligenceWorkObject[];
+  requireInsightBeforeActions: boolean;
   pending: boolean;
   onDismiss: (item: IntelligenceItem) => void;
   onFollow: (item: IntelligenceItem) => void;
   onQuestion: (item: IntelligenceItem) => void;
   onPromoteToTask: (item: IntelligenceItem) => void;
+  onRestore: (item: IntelligenceItem) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const links = sourceLinks(item);
@@ -646,6 +715,8 @@ function TimelyIntelligenceCard({
   const isFollowing = item.userStatus === 'following';
   const isDismissed = item.userStatus === 'dismissed';
   const isPending = !isConverted && !isFollowing && !isDismissed;
+  const taskBlocked = requireInsightBeforeActions && item.verificationStatus !== 'verified';
+  const taskBlockedReason = taskBlocked ? '这条情报尚未完成来源核验，暂不能转任务' : '';
   // 左侧 3px 锚线颜色:状态可视化的核心
   const accentColor = isConverted ? '#94A3B8' : isFollowing ? '#10B981' : isDismissed ? 'transparent' : '#5B7BFE';
   const statusLabel = isConverted ? '已转任务' : isFollowing ? '已关注' : isDismissed ? '已忽略' : '待处理';
@@ -723,11 +794,12 @@ function TimelyIntelligenceCard({
                 event.stopPropagation();
                 onPromoteToTask(item);
               }}
-              disabled={pending}
+              disabled={pending || taskBlocked}
+              title={taskBlockedReason || '转为跟进任务'}
               className="inline-flex items-center gap-1 rounded-md bg-[#5B7BFE] px-3 py-1.5 text-[12px] font-bold text-white hover:bg-[#4A6AE6] disabled:opacity-50 transition-colors"
             >
               {pending ? <Loader2 size={12} className="animate-spin" /> : <SlidersHorizontal size={12} />}
-              转任务
+              {taskBlocked ? '待核验' : '转任务'}
             </button>
           )}
           <button
@@ -820,18 +892,19 @@ function TimelyIntelligenceCard({
                 关注后续
               </button>
             )}
-            {!isPending && (
+            {!isPending && !isConverted && !isDismissed && (
               <button
                 type="button"
                 onClick={(event) => {
                   event.stopPropagation();
                   onPromoteToTask(item);
                 }}
-                disabled={pending}
+                disabled={pending || taskBlocked}
+                title={taskBlockedReason || '转为跟进任务'}
                 className="inline-flex items-center gap-1 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 transition-colors"
               >
                 {pending ? <Loader2 size={12} className="animate-spin" /> : <SlidersHorizontal size={12} />}
-                转任务
+                {taskBlocked ? '待核验' : '转任务'}
               </button>
             )}
             {!isDismissed && (
@@ -848,6 +921,20 @@ function TimelyIntelligenceCard({
                 不采纳
               </button>
             )}
+            {(isFollowing || isDismissed) && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRestore(item);
+                }}
+                disabled={pending}
+                className="ml-auto inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11.5px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50 transition-colors"
+              >
+                <RotateCcw size={12} />
+                恢复待处理
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -856,26 +943,37 @@ function TimelyIntelligenceCard({
 }
 
 export function IntelligenceStationView({
+  workspaceSandboxId,
+  workspaceOrganizationId,
   activeTaskLists,
   effectiveTaskSettings,
+  topicsSettings,
   currentSessionUser,
+  currentOperatorId,
   currentOperatorName,
   flash,
   onTasksReload,
 }: IntelligenceStationViewProps) {
   const [workObjects, setWorkObjects] = useState<IntelligenceWorkObject[]>([]);
   const [focusDirectives, setFocusDirectives] = useState<IntelligenceFocusDirective[]>([]);
+  const [shellStatus, setShellStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const workObjectStorageScope = [
+    workspaceSandboxId || 'local',
+    workspaceOrganizationId || 'local',
+  ].join('|');
+  const selectedWorkObjectStorageKey = `yiyu.intelligence.workobject.lastSelected.${workObjectStorageScope}`;
+  const mruWorkObjectStorageKey = `yiyu.intelligence.workobject.mru.${workObjectStorageScope}`;
   // P12 · MRU（最近访问）持久化：上次看过的客户排在最上面，并默认回到上次的客户
   const [selectedScopeKey, setSelectedScopeKey] = useState<WorkObjectSelection>(() => {
     try {
-      const saved = localStorage.getItem('yiyu.intelligence.workobject.lastSelected');
+      const saved = localStorage.getItem(selectedWorkObjectStorageKey);
       if (saved) return saved as WorkObjectSelection;
     } catch {/* SSR / 隐私模式 fallback */}
     return 'all';
   });
   const [mruScopeKeys, setMruScopeKeys] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('yiyu.intelligence.workobject.mru');
+      const saved = localStorage.getItem(mruWorkObjectStorageKey);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === 'string');
@@ -887,6 +985,7 @@ export function IntelligenceStationView({
   const [focusDraft, setFocusDraft] = useState<FocusDraft>(EMPTY_FOCUS_DRAFT);
   const [activeTab, setActiveTab] = useState<IntelligenceContentKind>('public_opinion');
   const [sort, setSort] = useState<SortMode>('captured_desc');
+  const [itemStatusFilter, setItemStatusFilter] = useState<IntelligenceItemUserStatus>('active');
   const [pages, setPages] = useState<Record<IntelligenceContentKind, number>>({
     brand_mirror: 1,
     timely_intelligence: 1,
@@ -895,6 +994,12 @@ export function IntelligenceStationView({
   const [items, setItems] = useState<IntelligenceItem[]>([]);
   const [candidateSamples, setCandidateSamples] = useState<IntelligenceCandidateSample[]>([]);
   const [total, setTotal] = useState(0);
+  const [itemStats, setItemStats] = useState({
+    todayNew: 0,
+    pending: 0,
+    following: 0,
+    converted: 0,
+  });
   const [loading, setLoading] = useState(false);
   const [focusModalOpen, setFocusModalOpen] = useState(false);
   const [savingFocus, setSavingFocus] = useState(false);
@@ -917,11 +1022,18 @@ export function IntelligenceStationView({
   // 跟监控对象卡同源, 避免重复 API + 数据不一致 (H1+H2 修复)
   const [brandKpiProfile, setBrandKpiProfile] = useState<SentimentProfile | null>(null);
   const [brandKpiNegativeCount, setBrandKpiNegativeCount] = useState<number>(0);
+  const [brandKpiMirror, setBrandKpiMirror] = useState<BrandMirrorSnapshot | null>(null);
   const flashRef = useRef(flash);
-  const autoRefreshDueCheckedRef = useRef(false);
+  const autoRefreshDueCheckedRef = useRef('');
+  const autoRefreshDueRequestGenerationRef = useRef(0);
   const refreshPollTimersRef = useRef<number[]>([]);
+  const activeRefreshIntervalRef = useRef<number | null>(null);
+  const mountedRef = useRef(false);
+  const scopeLifecycleRef = useRef(createIntelligenceScopeLifecycle());
+  const shellLoadRevisionRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [refreshingKind, setRefreshingKind] = useState<IntelligenceContentKind | null>(null);
+  const [manualRefreshingKind, setManualRefreshingKind] = useState<IntelligenceContentKind | null>(null);
   const [refreshRuns, setRefreshRuns] = useState<IntelligenceRefreshRun[]>([]);
   const [refreshRunsLoading, setRefreshRunsLoading] = useState(false);
   const [refreshCycleSettings, setRefreshCycleSettings] = useState<IntelligenceRefreshCycleSettings>(DEFAULT_REFRESH_CYCLE_SETTINGS);
@@ -931,11 +1043,100 @@ export function IntelligenceStationView({
   const [clarificationTarget, setClarificationTarget] = useState<ClarificationTarget | null>(null);
   const [clarificationNote, setClarificationNote] = useState('');
   const [clarificationPending, setClarificationPending] = useState(false);
+  const activeDialogKey = focusModalOpen
+    ? 'focus'
+    : clarificationTarget
+      ? 'clarification'
+      : questionItem
+        ? 'question'
+        : dismissTarget
+          ? 'dismiss'
+          : followTarget
+            ? 'follow'
+            : taskDraftTarget && taskDraft
+              ? 'task-draft'
+              : null;
+  const closeActiveDialog = () => {
+    if (focusModalOpen) {
+      closeFocusModal();
+      return;
+    }
+    if (clarificationTarget) {
+      setClarificationTarget(null);
+      setClarificationNote('');
+      return;
+    }
+    if (questionItem) {
+      setQuestionItem(null);
+      return;
+    }
+    if (dismissTarget) {
+      setDismissTarget(null);
+      setDismissReasons(['irrelevant']);
+      return;
+    }
+    if (followTarget) {
+      setFollowTarget(null);
+      return;
+    }
+    if (taskDraftTarget) {
+      setTaskDraftTarget(null);
+      setTaskDraft(null);
+    }
+  };
+  const {
+    dialogRef: activeDialogRef,
+    initialFocusRef: activeDialogInitialFocusRef,
+  } = useModalDialogAccessibility(Boolean(activeDialogKey), closeActiveDialog, activeDialogKey);
+
+  const renderedViewScopeKey = [
+    workspaceSandboxId || 'no-sandbox',
+    workspaceOrganizationId || 'no-organization',
+    selectedScopeKey,
+  ].join('|');
+  scopeLifecycleRef.current.transitionScope(renderedViewScopeKey);
+
+  const captureViewScopeGuard = useCallback(() => {
+    const frozen = scopeLifecycleRef.current.captureScope();
+    return {
+      isCurrent: () => (
+        mountedRef.current
+        && frozen.isCurrent()
+      ),
+    };
+  }, []);
 
   const selectedWorkObject = useMemo(() => {
     if (selectedScopeKey === 'all') return null;
     return workObjects.find((item) => scopeKeyOfObject(item) === selectedScopeKey) || null;
   }, [selectedScopeKey, workObjects]);
+
+  useLayoutEffect(() => {
+    let nextSelection: WorkObjectSelection = 'all';
+    let nextMru: string[] = [];
+    try {
+      const savedSelection = localStorage.getItem(selectedWorkObjectStorageKey);
+      if (savedSelection) nextSelection = savedSelection as WorkObjectSelection;
+      const savedMru = localStorage.getItem(mruWorkObjectStorageKey);
+      if (savedMru) {
+        const parsed = JSON.parse(savedMru);
+        if (Array.isArray(parsed)) nextMru = parsed.filter((item) => typeof item === 'string');
+      }
+    } catch {/* SSR / 隐私模式 fallback */}
+    setSelectedScopeKey(nextSelection);
+    setMruScopeKeys(nextMru);
+  }, [mruWorkObjectStorageKey, selectedWorkObjectStorageKey]);
+
+  useEffect(() => {
+    if (selectedScopeKey === 'all' || workObjects.length === 0 || selectedWorkObject) return;
+    // A client remembered in another/deleted workspace must never cross the
+    // request boundary. Reset to the all-clients scope and remove only this
+    // workspace's stale preference.
+    setSelectedScopeKey('all');
+    try {
+      localStorage.removeItem(selectedWorkObjectStorageKey);
+    } catch {/* SSR / 隐私模式 fallback */}
+  }, [selectedScopeKey, selectedWorkObject, selectedWorkObjectStorageKey, workObjects.length]);
 
   // P12 · 按 MRU 排序的 workObjects — 最近看过的排前面，剩余按原顺序
   const sortedWorkObjects = useMemo(() => {
@@ -956,37 +1157,44 @@ export function IntelligenceStationView({
   const questionPromptGroups = questionItem ? buildQuestionPromptGroups(questionItem, workObjects) : [];
   const defaultListId = effectiveTaskSettings.defaultListId || activeTaskLists[0]?.id || 'list-0';
   const currentOwnerName = currentSessionUser?.fullName || currentOperatorName || '当前用户';
-  const currentOwnerId = currentSessionUser?.id || null;
-  const currentPerson = useMemo<MentionCandidate>(() => ({
-    id: currentSessionUser?.id || 'local-device-user',
+  const currentOwnerId = currentSessionUser?.id || (!workspaceOrganizationId ? currentOperatorId : '') || null;
+  const currentPerson = useMemo<MentionCandidate | null>(() => currentOwnerId ? ({
+    id: currentOwnerId,
     fullName: currentOwnerName,
     email: currentSessionUser?.email || '',
     primaryRole: currentSessionUser?.primaryRole === 'admin' ? 'admin' : 'employee',
     isSelf: true,
-  }), [currentOwnerName, currentSessionUser]);
+  }) : null, [currentOwnerId, currentOwnerName, currentSessionUser]);
   const memberOptions = useMemo(() => {
     const merged = new Map<string, MentionCandidate>();
-    [currentPerson, ...peopleOptions].forEach((item) => {
+    [...(currentPerson ? [currentPerson] : []), ...peopleOptions].forEach((item) => {
       if (!item.id) return;
       merged.set(item.id, item);
     });
     return Array.from(merged.values());
   }, [currentPerson, peopleOptions]);
   const selectedLabel = selectedObjectLabel(selectedScopeKey, workObjects);
-  const lastFetchTime = selectedWorkObject?.lastCandidateFetchAt ? formatTime(selectedWorkObject.lastCandidateFetchAt) : null;
+  const lastFetchTime = activeTab === 'public_opinion'
+    ? (brandKpiProfile?.lastCapturedAt ? formatTime(brandKpiProfile.lastCapturedAt) : null)
+    : (selectedWorkObject?.lastCandidateFetchAt ? formatTime(selectedWorkObject.lastCandidateFetchAt) : null);
 
   // H1+H2: 切客户/切 tab 时清空 KPI, 让 SentimentMonitorPanel 重新上报新数据
   // 不再独立调 getSentimentProfile — 由子组件 reload 后回调 onProfileChange/onNegativeCountChange 上报
   useEffect(() => {
     setBrandKpiProfile(null);
     setBrandKpiNegativeCount(0);
+    setBrandKpiMirror(null);
   }, [selectedWorkObject?.id, selectedWorkObject?.type, activeTab]);
 
   // H5: 顶层 Hero 按钮 (public_opinion case) 抓取舆情 — 跟监控对象卡内按钮走同一 refreshSentiment + reload 路径
   const sentimentReloadRef = useRef<(() => Promise<void>) | null>(null);
   const [topRefreshingSentiment, setTopRefreshingSentiment] = useState(false);
+  useEffect(() => {
+    setTopRefreshingSentiment(false);
+  }, [renderedViewScopeKey]);
   const handleTopRefreshSentiment = useCallback(async () => {
     if (!selectedWorkObject) return;
+    const scopeGuard = captureViewScopeGuard();
     const cid = selectedWorkObject.type === 'client' ? selectedWorkObject.id : undefined;
     const pid = selectedWorkObject.type === 'project_module' ? selectedWorkObject.id : undefined;
     if (!cid && !pid) return;
@@ -998,21 +1206,27 @@ export function IntelligenceStationView({
         targetName: selectedWorkObject.name,
         maxPerQuery: 5,
       });
+      if (!scopeGuard.isCurrent()) return;
       await sentimentReloadRef.current?.();
     } catch (err) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', err instanceof Error ? err.message : '舆情抓取失败');
     } finally {
-      setTopRefreshingSentiment(false);
+      if (scopeGuard.isCurrent()) setTopRefreshingSentiment(false);
     }
-  }, [selectedWorkObject, flash]);
+  }, [captureViewScopeGuard, selectedWorkObject, flash]);
 
   const activeRefreshRuns = useMemo(() => refreshRuns.filter((run) => run.status === 'queued' || run.status === 'running'), [refreshRuns]);
-  const activeRefreshKind = activeRefreshRuns[0]?.contentKind || refreshingKind;
-  const refreshInProgress = activeRefreshRuns.length > 0 || refreshingKind !== null;
+  const activeRefreshKind = activeRefreshRuns[0]?.contentKind || refreshingKind || manualRefreshingKind;
+  const refreshInProgress = activeRefreshRuns.length > 0 || refreshingKind !== null || manualRefreshingKind !== null;
 
   useEffect(() => {
     flashRef.current = flash;
   }, [flash]);
+
+  useEffect(() => {
+    setTaskDraftCacheByItemId({});
+  }, [topicsSettings.updatedAt]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1028,32 +1242,98 @@ export function IntelligenceStationView({
     };
   }, []);
 
-  useEffect(() => () => {
-    refreshPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-    refreshPollTimersRef.current = [];
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+      refreshPollTimersRef.current = [];
+      if (activeRefreshIntervalRef.current !== null) {
+        window.clearInterval(activeRefreshIntervalRef.current);
+        activeRefreshIntervalRef.current = null;
+      }
+    };
   }, []);
 
+  useLayoutEffect(() => {
+    // 完整范围（sandbox + organization + client/local）一变，旧画面和旧操作立即失效。
+    autoRefreshDueCheckedRef.current = '';
+    autoRefreshDueRequestGenerationRef.current += 1;
+    scopeLifecycleRef.current.invalidateLane('items');
+    scopeLifecycleRef.current.invalidateLane('refreshRuns');
+    scopeLifecycleRef.current.invalidateLane('manualRefresh');
+    refreshPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    refreshPollTimersRef.current = [];
+    if (activeRefreshIntervalRef.current !== null) {
+      window.clearInterval(activeRefreshIntervalRef.current);
+      activeRefreshIntervalRef.current = null;
+    }
+    setItems([]);
+    setCandidateSamples([]);
+    setTotal(0);
+    setItemStats({ todayNew: 0, pending: 0, following: 0, converted: 0 });
+    setRefreshRuns([]);
+    setRefreshingKind(null);
+    setManualRefreshingKind(null);
+    setLoading(false);
+    setRefreshRunsLoading(false);
+    shellLoadRevisionRef.current += 1;
+    setShellStatus('loading');
+    setFocusModalOpen(false);
+    setSavingFocus(false);
+    setCycleEditKind(null);
+    setCycleEditValue('');
+    setCycleSaving(false);
+    setQuestionItem(null);
+    setQuestionDraft('');
+    setQuestionPending(false);
+    setDismissTarget(null);
+    setFollowTarget(null);
+    setTaskDraftTarget(null);
+    setTaskDraft(null);
+    setClarificationTarget(null);
+    setClarificationNote('');
+    setClarificationPending(false);
+    setPendingItemId('');
+  }, [renderedViewScopeKey]);
+
   const loadShell = useCallback(async () => {
+    const scopeGuard = captureViewScopeGuard();
+    const loadRevision = shellLoadRevisionRef.current + 1;
+    shellLoadRevisionRef.current = loadRevision;
+    setShellStatus('loading');
     try {
       const [objects, directives, cycleSettings] = await Promise.all([
         getIntelligenceWorkObjects(),
         getIntelligenceFocusDirectives(),
         getIntelligenceRefreshCycleSettings(),
       ]);
+      if (!scopeGuard.isCurrent()) return;
       setWorkObjects(objects);
       setFocusDirectives(directives);
       setRefreshCycleSettings(cycleSettings);
+      if (shellLoadRevisionRef.current === loadRevision) setShellStatus('ready');
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
+      if (shellLoadRevisionRef.current === loadRevision) setShellStatus('error');
       flashRef.current('error', error instanceof Error ? error.message : '情报站初始化失败');
     }
-  }, []);
+  }, [captureViewScopeGuard, renderedViewScopeKey]);
 
   const loadItems = useCallback(async (options?: { silent?: boolean }) => {
+    const scopeGuard = captureViewScopeGuard();
+    const loadToken = scopeLifecycleRef.current.beginLane('items');
+    const isCurrentLoad = () => (
+      scopeGuard.isCurrent()
+      && loadToken.isCurrent()
+    );
     // 品牌监测 tab 走 SentimentMonitorPanel 内部 items, 不调通用 items 端点
     if (activeTab === 'public_opinion') {
+      if (!isCurrentLoad()) return;
       setItems([]);
       setCandidateSamples([]);
       setTotal(0);
+      setItemStats({ todayNew: 0, pending: 0, following: 0, converted: 0 });
       return;
     }
     const silent = Boolean(options?.silent);
@@ -1063,19 +1343,23 @@ export function IntelligenceStationView({
         contentKind: activeTab,
         workObjectType: selectedWorkObject?.type,
         workObjectId: selectedWorkObject?.id,
+        userStatus: itemStatusFilter,
         sort,
         page: currentPage,
         pageSize: currentPageSize,
       });
+      if (!isCurrentLoad()) return;
       setItems(response.items);
       setCandidateSamples(response.candidateSamples || []);
       setTotal(response.total);
+      setItemStats(response.stats || { todayNew: 0, pending: response.total, following: 0, converted: 0 });
     } catch (error) {
+      if (!isCurrentLoad()) return;
       flashRef.current('error', error instanceof Error ? error.message : '情报列表加载失败');
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && isCurrentLoad()) setLoading(false);
     }
-  }, [activeTab, currentPage, currentPageSize, selectedWorkObject?.id, selectedWorkObject?.type, sort]);
+  }, [activeTab, captureViewScopeGuard, currentPage, currentPageSize, itemStatusFilter, renderedViewScopeKey, selectedWorkObject?.id, selectedWorkObject?.type, sort]);
 
   const refreshWithoutMovingReader = useCallback(async (refresh: () => Promise<unknown>) => {
     const container = scrollContainerRef.current;
@@ -1092,11 +1376,32 @@ export function IntelligenceStationView({
   }, []);
 
   const loadRefreshRuns = useCallback(async () => {
+    const scopeGuard = captureViewScopeGuard();
+    const loadToken = scopeLifecycleRef.current.beginLane('refreshRuns');
+    const isCurrentLoad = () => (
+      scopeGuard.isCurrent()
+      && loadToken.isCurrent()
+    );
+    if (selectedScopeKey !== 'all' && !selectedWorkObject) {
+      if (isCurrentLoad()) {
+        setRefreshRuns([]);
+        setRefreshingKind(null);
+        setRefreshRunsLoading(false);
+      }
+      return [];
+    }
     setRefreshRunsLoading(true);
     try {
       const runs = await getIntelligenceRefreshRuns({
+        workObjectType: selectedWorkObject?.type,
+        workObjectId: selectedWorkObject?.id,
         limit: 12,
       });
+      if (!isCurrentLoad()) return [];
+      if (
+        selectedWorkObject
+        && runs.some((run) => run.scopeType !== selectedWorkObject.type || run.scopeId !== selectedWorkObject.id)
+      ) return [];
       setRefreshRuns(runs);
       const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null;
       if (activeRun) {
@@ -1106,12 +1411,13 @@ export function IntelligenceStationView({
       }
       return runs;
     } catch (error) {
+      if (!isCurrentLoad()) return [];
       flashRef.current('error', error instanceof Error ? error.message : '刷新状态读取失败');
       return [];
     } finally {
-      setRefreshRunsLoading(false);
+      if (isCurrentLoad()) setRefreshRunsLoading(false);
     }
-  }, []);
+  }, [captureViewScopeGuard, renderedViewScopeKey, selectedScopeKey, selectedWorkObject?.id, selectedWorkObject?.type]);
 
   useEffect(() => {
     void loadShell();
@@ -1130,46 +1436,105 @@ export function IntelligenceStationView({
     void loadRefreshRuns();
   }, [loadRefreshRuns]);
 
-  // TODO: 半成品，autoRefreshIntelligenceDue 未在 api.ts 实现；后端 endpoint 也只是 stub。
-  //       先整段注释解除启动崩溃，待 API 函数补齐 + 后端 endpoint 完善后恢复。
-  // useEffect(() => {
-  //   if (autoRefreshDueCheckedRef.current || workObjects.length === 0) return;
-  //   autoRefreshDueCheckedRef.current = true;
-  //   void autoRefreshIntelligenceDue({
-  //     contentKinds: ['profile_completion', 'timely_intelligence'],
-  //     scopeType: 'all',
-  //   })
-  //     .then((result) => {
-  //       if (result.queuedCount > 0) {
-  //         flashRef.current('info', result.message || '已到默认周期，后台已自动排队补跑');
-  //         void refreshWithoutMovingReader(() => Promise.all([loadRefreshRuns(), loadShell(), loadItems({ silent: true })])).catch(() => undefined);
-  //       }
-  //     })
-  //     .catch((error) => {
-  //       flashRef.current('error', error instanceof Error ? error.message : '自动补跑检查失败');
-  //     });
-  // }, [loadItems, loadRefreshRuns, loadShell, refreshWithoutMovingReader, workObjects.length]);
+  useEffect(() => {
+    const selectedClientId = selectedWorkObject?.type === 'client'
+      ? selectedWorkObject.id
+      : '';
+    const requestScopeKey = [
+      workspaceSandboxId || 'no-sandbox',
+      workspaceOrganizationId || 'no-organization',
+      selectedClientId || 'all-clients',
+    ].join('|');
+    if (!workspaceSandboxId || workObjects.length === 0 || autoRefreshDueCheckedRef.current === requestScopeKey) return;
+    autoRefreshDueCheckedRef.current = requestScopeKey;
+    const localRequestGeneration = autoRefreshDueRequestGenerationRef.current + 1;
+    autoRefreshDueRequestGenerationRef.current = localRequestGeneration;
+    const scopeGuard = captureViewScopeGuard();
+    let mountedForThisRequest = true;
+    void autoRefreshIntelligenceDue({
+      contentKinds: ['timely_intelligence'],
+      scopeType: selectedClientId ? 'client' : 'all',
+      scopeId: selectedClientId || null,
+    })
+      .then((result) => {
+        const isCurrentRequest =
+          mountedForThisRequest
+          && scopeGuard.isCurrent()
+          && autoRefreshDueRequestGenerationRef.current === localRequestGeneration
+          && autoRefreshDueCheckedRef.current === requestScopeKey;
+        const queuedResultCount = result.results.filter((item) => item.queued).length;
+        const responseCountsAreConsistent =
+          result.queuedCount === queuedResultCount
+          && result.skippedCount === result.results.length - queuedResultCount
+          && result.queuedCount + result.skippedCount === result.results.length;
+        const responseMatchesFrozenScope =
+          result.workspaceSandboxId === workspaceSandboxId
+          && result.workspaceOrganizationId === workspaceOrganizationId
+          && Boolean(result.requestGeneration)
+          && responseCountsAreConsistent
+          && result.results.every((item) =>
+            (!selectedClientId || item.clientId === selectedClientId)
+            && item.requestGeneration === result.requestGeneration
+            && (!item.queued || Boolean(item.scopeReceiptHash)),
+          );
+        if (!isCurrentRequest || !responseMatchesFrozenScope) return;
+        if (result.queuedCount > 0) {
+          flashRef.current('info', result.message || '已到默认周期，后台已自动排队补跑');
+          void refreshWithoutMovingReader(() => Promise.all([loadRefreshRuns(), loadShell(), loadItems({ silent: true })])).catch(() => undefined);
+        }
+      })
+      .catch((error) => {
+        if (
+          !mountedForThisRequest
+          || !scopeGuard.isCurrent()
+          || autoRefreshDueRequestGenerationRef.current !== localRequestGeneration
+          || autoRefreshDueCheckedRef.current !== requestScopeKey
+        ) return;
+        flashRef.current('error', error instanceof Error ? error.message : '自动补跑检查失败');
+      });
+    return () => {
+      mountedForThisRequest = false;
+    };
+  }, [
+    loadItems,
+    loadRefreshRuns,
+    loadShell,
+    refreshWithoutMovingReader,
+    captureViewScopeGuard,
+    selectedScopeKey,
+    selectedWorkObject?.id,
+    selectedWorkObject?.type,
+    workObjects.length,
+    workspaceOrganizationId,
+    workspaceSandboxId,
+  ]);
 
   useEffect(() => {
     if (activeRefreshRuns.length === 0) return undefined;
+    const scopeGuard = captureViewScopeGuard();
     const timer = window.setInterval(() => {
+      if (!scopeGuard.isCurrent()) return;
       void refreshWithoutMovingReader(() => Promise.all([loadRefreshRuns(), loadShell(), loadItems({ silent: true })])).catch(() => undefined);
     }, 5000);
-    return () => window.clearInterval(timer);
-  }, [activeRefreshRuns.length, loadItems, loadRefreshRuns, loadShell, refreshWithoutMovingReader]);
+    activeRefreshIntervalRef.current = timer;
+    return () => {
+      window.clearInterval(timer);
+      if (activeRefreshIntervalRef.current === timer) activeRefreshIntervalRef.current = null;
+    };
+  }, [activeRefreshRuns.length, captureViewScopeGuard, loadItems, loadRefreshRuns, loadShell, refreshWithoutMovingReader, renderedViewScopeKey]);
 
   function changeScope(next: WorkObjectSelection) {
     setSelectedScopeKey(next);
     setPages({ brand_mirror: 1, timely_intelligence: 1, public_opinion: 1 });
     // P12 · MRU 记录：把刚选的 scope 推到最前面，最多保留 20 条
     try {
-      localStorage.setItem('yiyu.intelligence.workobject.lastSelected', next);
+      localStorage.setItem(selectedWorkObjectStorageKey, next);
       if (next !== 'all') {
         setMruScopeKeys((prev) => {
           const filtered = prev.filter((k) => k !== next);
           const updated = [next, ...filtered].slice(0, 20);
           try {
-            localStorage.setItem('yiyu.intelligence.workobject.mru', JSON.stringify(updated));
+            localStorage.setItem(mruWorkObjectStorageKey, JSON.stringify(updated));
           } catch { /* ignore */ }
           return updated;
         });
@@ -1209,27 +1574,33 @@ export function IntelligenceStationView({
 
   async function commitCycleEdit() {
     if (!cycleEditKind) return;
+    const scopeGuard = captureViewScopeGuard();
     const normalized = Math.max(1, Math.min(parseInt(cycleEditValue, 10) || cycleHoursFor(cycleEditKind), 8760));
     setCycleSaving(true);
     try {
       const payload = { timelyIntelligenceHours: normalized };
       void cycleEditKind; // 类型保留，但 profile_completion 已下线，只剩 timely
       const settings = await updateIntelligenceRefreshCycleSettings(payload);
+      if (!scopeGuard.isCurrent()) return;
       setRefreshCycleSettings(settings);
       setCycleEditKind(null);
       setCycleEditValue('');
       flashRef.current('success', '默认刷新周期已更新');
       await loadShell();
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flashRef.current('error', error instanceof Error ? error.message : '默认周期更新失败');
     } finally {
-      setCycleSaving(false);
+      if (scopeGuard.isCurrent()) setCycleSaving(false);
     }
   }
 
   function scheduleBackgroundRefreshChecks(contentKind: IntelligenceContentKind) {
+    void contentKind;
+    const scopeGuard = captureViewScopeGuard();
     refreshPollTimersRef.current.forEach((timer) => window.clearTimeout(timer));
     refreshPollTimersRef.current = [2500, 8000, 15000].map((delay) => window.setTimeout(() => {
+      if (!scopeGuard.isCurrent()) return;
       void refreshWithoutMovingReader(() => Promise.all([loadRefreshRuns(), loadShell(), loadItems({ silent: true })]))
         .catch(() => undefined)
         .finally(() => undefined);
@@ -1237,27 +1608,45 @@ export function IntelligenceStationView({
   }
 
   async function handleRefreshSupply(contentKind: IntelligenceContentKind) {
-    let queued = false;
-    setRefreshingKind(contentKind);
+    const scopeGuard = captureViewScopeGuard();
+    if (selectedScopeKey !== 'all' && !selectedWorkObject) {
+      flashRef.current('error', '当前客户或项目范围尚未加载完成，已阻止跨范围刷新');
+      return;
+    }
+    const operationToken = scopeLifecycleRef.current.beginLane('manualRefresh');
+    const isCurrentOperation = () => scopeGuard.isCurrent() && operationToken.isCurrent();
+    setManualRefreshingKind(contentKind);
     try {
       const result = await refreshIntelligenceSupply(scopeRefreshPayload(selectedScopeKey, selectedWorkObject, contentKind));
-      queued = isBackgroundRefreshQueued(result);
+      if (!isCurrentOperation()) return;
+      const queued = isBackgroundRefreshQueued(result);
       if (queued) {
         scheduleBackgroundRefreshChecks(contentKind);
       }
       await refreshWithoutMovingReader(() => Promise.all([loadRefreshRuns(), loadShell(), loadItems({ silent: true })]));
+      if (!isCurrentOperation()) return;
       flashRef.current(result.status === 'failed' ? 'error' : result.status === 'no_results' || queued ? 'info' : 'success', summarizeRefreshResult(result));
     } catch (error) {
+      if (!isCurrentOperation()) return;
       flashRef.current('error', error instanceof Error ? error.message : `${TAB_LABEL[contentKind]}刷新失败`);
     } finally {
-      if (!queued) setRefreshingKind(null);
+      if (isCurrentOperation()) {
+        setManualRefreshingKind(null);
+        scopeLifecycleRef.current.invalidateLane('manualRefresh');
+      }
     }
   }
 
   async function handleSaveFocus() {
+    if (shellStatus !== 'ready') {
+      flash('error', '关注指令尚未完成加载，请稍后重试');
+      return;
+    }
+    const scopeGuard = captureViewScopeGuard();
     setSavingFocus(true);
     try {
       const saved = await saveIntelligenceFocusDirective(directivePayload(focusScopeKey, focusDraft));
+      if (!scopeGuard.isCurrent()) return;
       setFocusDirectives((current) => {
         const others = current.filter((item) => !directiveMatches(item, focusScopeKey));
         return [...others, saved];
@@ -1265,9 +1654,10 @@ export function IntelligenceStationView({
       setFocusModalOpen(false);
       flash('success', '关注指令已保存');
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', error instanceof Error ? error.message : '保存关注指令失败');
     } finally {
-      setSavingFocus(false);
+      if (scopeGuard.isCurrent()) setSavingFocus(false);
     }
   }
 
@@ -1305,6 +1695,7 @@ export function IntelligenceStationView({
 
   async function confirmClarification() {
     if (!clarificationTarget || !clarificationNote.trim()) return;
+    const scopeGuard = captureViewScopeGuard();
     const target = clarificationTarget;
     setClarificationPending(true);
     try {
@@ -1316,19 +1707,23 @@ export function IntelligenceStationView({
         scopeId: scope.scopeId,
         note: clarificationNote.trim(),
       });
+      if (!scopeGuard.isCurrent()) return;
       setClarificationTarget(null);
       setClarificationNote('');
       await reloadItems();
+      if (!scopeGuard.isCurrent()) return;
       flash('success', '判断标准已保存，当前线索会退出活跃展示');
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', error instanceof Error ? error.message : '保存判断标准失败');
     } finally {
-      setClarificationPending(false);
+      if (scopeGuard.isCurrent()) setClarificationPending(false);
     }
   }
 
   async function confirmDismiss() {
     if (!dismissTarget || dismissReasons.length === 0) return;
+    const scopeGuard = captureViewScopeGuard();
     const item = dismissTarget;
     setPendingItemId(item.id);
     try {
@@ -1337,14 +1732,17 @@ export function IntelligenceStationView({
         reasonCodes: dismissReasons,
         note: dismissNote.trim(),
       });
+      if (!scopeGuard.isCurrent()) return;
       setDismissTarget(null);
       setDismissReasons(['irrelevant']);
       await reloadItems();
+      if (!scopeGuard.isCurrent()) return;
       flash('success', '已不采纳');
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', error instanceof Error ? error.message : '不采纳失败');
     } finally {
-      setPendingItemId('');
+      if (scopeGuard.isCurrent()) setPendingItemId('');
     }
   }
 
@@ -1356,6 +1754,7 @@ export function IntelligenceStationView({
 
   async function confirmFollow() {
     if (!followTarget) return;
+    const scopeGuard = captureViewScopeGuard();
     const item = followTarget;
     setPendingItemId(item.id);
     try {
@@ -1363,65 +1762,69 @@ export function IntelligenceStationView({
         followMode,
         note: followNote.trim(),
       });
+      if (!scopeGuard.isCurrent()) return;
       setFollowTarget(null);
       await reloadItems();
+      if (!scopeGuard.isCurrent()) return;
       flash('success', '已关注后续');
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', error instanceof Error ? error.message : '关注后续失败');
     } finally {
-      setPendingItemId('');
+      if (scopeGuard.isCurrent()) setPendingItemId('');
+    }
+  }
+
+  async function handleRestore(item: IntelligenceItem) {
+    const scopeGuard = captureViewScopeGuard();
+    setPendingItemId(item.id);
+    try {
+      await restoreIntelligenceItem(item.id);
+      if (!scopeGuard.isCurrent()) return;
+      await reloadItems();
+      if (!scopeGuard.isCurrent()) return;
+      flash('success', '已恢复到待处理');
+    } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
+      flash('error', error instanceof Error ? error.message : '恢复待处理失败');
+    } finally {
+      if (scopeGuard.isCurrent()) setPendingItemId('');
     }
   }
 
   async function handlePromoteToTask(item: IntelligenceItem) {
-    if (!item.topicCandidateId && taskDraftCacheByItemId[item.id]) {
+    if (topicsSettings.requireInsightBeforeActions && item.verificationStatus !== 'verified') {
+      flash('error', '这条情报尚未完成来源核验，暂不能转任务');
+      return;
+    }
+    if (taskDraftCacheByItemId[item.id]) {
       setTaskDraftTarget(item);
       setTaskDraft(taskDraftCacheByItemId[item.id]);
       return;
     }
+    const scopeGuard = captureViewScopeGuard();
     setPendingItemId(item.id);
     try {
-      if (!item.topicCandidateId) {
-        const response = await getIntelligenceTaskDraft(item.id);
-        setTaskDraftCacheByItemId((current) => ({ ...current, [item.id]: response.draft }));
-        setTaskDraftTarget(item);
-        setTaskDraft(response.draft);
-        return;
-      }
-      const plan = await getCandidateTaskPlan(item.topicCandidateId);
-      const drafts: TopicTaskPromotionDraft[] = plan.tasks.map((task) => ({
-        title: task.title,
-        desc: task.desc,
-        priority: task.priority,
-        listId: defaultListId,
-        dueDate: task.dueDate || null,
-        ddl: task.ddl,
-        ownerId: currentOwnerId,
-        ownerName: currentOwnerName,
-        collaboratorIds: [],
-        tags: task.tags,
-        note: task.note,
-        actorId: currentOwnerId,
-        actorName: currentOwnerName,
-        autoShare: false,
-      }));
-      if (drafts.length === 0) {
-        flash('info', '这条情报暂未生成可转任务的动作');
-        return;
-      }
-      const result = await promoteCandidateTasks(item.topicCandidateId, drafts);
-      await onTasksReload();
-      await reloadItems();
-      flash('success', `已转为 ${result.createdCount} 个任务`);
+      const response = await getIntelligenceTaskDraft(item.id);
+      if (!scopeGuard.isCurrent()) return;
+      setTaskDraftCacheByItemId((current) => ({ ...current, [item.id]: response.draft }));
+      setTaskDraftTarget(item);
+      setTaskDraft(response.draft);
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', error instanceof Error ? error.message : '转任务失败');
     } finally {
-      setPendingItemId('');
+      if (scopeGuard.isCurrent()) setPendingItemId('');
     }
   }
 
   async function confirmCreateTask() {
     if (!taskDraftTarget || !taskDraft || !taskDraft.title?.trim()) return;
+    if (!taskDraft.ownerId) {
+      flash('error', '请先明确选择任务负责人');
+      return;
+    }
+    const scopeGuard = captureViewScopeGuard();
     const item = taskDraftTarget;
     setPendingItemId(item.id);
     try {
@@ -1430,27 +1833,31 @@ export function IntelligenceStationView({
         title: taskDraft.title.trim(),
         desc: taskDraft.desc?.trim() || '',
         ddl: taskDraft.ddl?.trim() || '本周',
-        ownerId: taskDraft.ownerId ?? currentOwnerId,
-        ownerName: taskDraft.ownerName?.trim() || currentOwnerName,
-        collaboratorIds: (taskDraft.collaboratorIds || []).filter((id) => id && id !== (taskDraft.ownerId ?? currentOwnerId)),
+        ownerId: taskDraft.ownerId,
+        ownerName: taskDraft.ownerName?.trim() || '',
+        collaboratorIds: (taskDraft.collaboratorIds || []).filter((id) => id && id !== taskDraft.ownerId),
         listId: taskDraft.listId || defaultListId,
         tags: taskDraft.tags?.length ? taskDraft.tags : ['情报跟进'],
         note: taskDraft.note?.trim() || '',
       });
+      if (!scopeGuard.isCurrent()) return;
       setTaskDraftTarget(null);
       setTaskDraft(null);
       await onTasksReload();
       await reloadItems();
+      if (!scopeGuard.isCurrent()) return;
       flash('success', '已创建跟进任务');
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       flash('error', error instanceof Error ? error.message : '创建任务失败');
     } finally {
-      setPendingItemId('');
+      if (scopeGuard.isCurrent()) setPendingItemId('');
     }
   }
 
   async function handleAskQuestion() {
     if (!questionItem || !questionDraft.trim()) return;
+    const scopeGuard = captureViewScopeGuard();
     const question = questionDraft.trim();
     const userMessage: TopicCandidateChatMessage = {
       role: 'user',
@@ -1466,11 +1873,13 @@ export function IntelligenceStationView({
         question,
         history: visibleMessages,
       });
+      if (!scopeGuard.isCurrent()) return;
       setChatMessagesByItemId((current) => ({
         ...current,
         [questionItem.id]: [...history, response.message],
       }));
     } catch (error) {
+      if (!scopeGuard.isCurrent()) return;
       const errorMessage = error instanceof Error ? error.message : '追问失败';
       flash('error', errorMessage);
       const assistantErrorMessage: TopicCandidateChatMessage = {
@@ -1480,33 +1889,12 @@ export function IntelligenceStationView({
       };
       setChatMessagesByItemId((current) => ({ ...current, [questionItem.id]: [...history, assistantErrorMessage] }));
     } finally {
-      setQuestionPending(false);
+      if (scopeGuard.isCurrent()) setQuestionPending(false);
     }
   }
 
-  // 派生 KPI 数据:今日新增 / 待处理 / 已关注 / 已转任务
-  // 用于 Hero 区显示"用户进来 1 秒知道当前情报状态"
-  const kpiStats = (() => {
-    const t = new Date();
-    t.setHours(0, 0, 0, 0);
-    const todayMs = t.getTime();
-    let todayNew = 0;
-    let pending = 0;
-    let following = 0;
-    let converted = 0;
-    items.forEach((it) => {
-      const ts = it.capturedAt ? new Date(it.capturedAt).getTime() : 0;
-      if (ts >= todayMs) todayNew += 1;
-      if (it.convertedTaskId) {
-        converted += 1;
-      } else if (it.userStatus === 'following') {
-        following += 1;
-      } else if (it.userStatus !== 'dismissed') {
-        pending += 1;
-      }
-    });
-    return { todayNew, pending, following, converted };
-  })();
+  // KPI 必须来自当前工作空间与对象的服务器全量统计，不能只数当前分页。
+  const kpiStats = itemStats;
 
   return (
     <div ref={scrollContainerRef} className="h-full overflow-y-auto bg-white font-sans text-gray-900">
@@ -1522,11 +1910,22 @@ export function IntelligenceStationView({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setFocusModalOpen(true)}
+                onClick={() => {
+                  if (shellStatus === 'error') {
+                    void loadShell();
+                    return;
+                  }
+                  if (shellStatus === 'ready') setFocusModalOpen(true);
+                }}
+                disabled={shellStatus === 'loading'}
                 className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 py-2 text-[12px] font-bold text-gray-600 hover:bg-gray-50 hover:border-gray-300 transition-colors"
               >
-                <SlidersHorizontal size={14} />
-                我重点关注什么
+                {shellStatus === 'loading' ? <Loader2 size={14} className="animate-spin" /> : <SlidersHorizontal size={14} />}
+                {shellStatus === 'loading'
+                  ? '正在加载关注指令'
+                  : shellStatus === 'error'
+                    ? '重试加载关注指令'
+                    : '我重点关注什么'}
               </button>
               {/* H5: 抓取按钮 tab-aware + 跟子组件按钮统一路径 (public_opinion 走 refreshSentiment, timely 走 refreshIntelligenceSupply) */}
               <button
@@ -1589,22 +1988,34 @@ export function IntelligenceStationView({
                     {brandKpiNegativeCount > 0 ? '需要紧急关注' : '当前无负面信号'}
                   </p>
                 </div>
-                {/* 战略对齐度 (品牌监测 #3) — 待接通后端 LLM. 当前只有测试机构A有 mock, 其他客户显示 "—" 避免误导 */}
+                {/* 战略对齐度：只展示当前输入清单对应的真实品牌镜像快照。 */}
                 <div className="flex flex-col">
                   <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">战略对齐度</p>
                   <div className="mt-3 flex items-baseline gap-1.5">
-                    {selectedWorkObject?.name?.includes('测试机构A') ? (
+                    {brandKpiMirror && !brandKpiMirror.isStale && brandKpiMirror.strategyAlignmentScore !== null ? (
                       <>
-                        <span className="text-[28px] leading-none font-light tracking-tight text-amber-700 tabular-nums">C-</span>
-                        <span className="text-[14px] leading-none font-light text-gray-400 tabular-nums">35%</span>
+                        <span className="text-[28px] leading-none font-light tracking-tight text-amber-700 tabular-nums">
+                          {brandKpiMirror.strategyAlignmentGrade}
+                        </span>
+                        <span className="text-[14px] leading-none font-light text-gray-400 tabular-nums">
+                          {brandKpiMirror.strategyAlignmentScore}%
+                        </span>
                       </>
                     ) : (
                       <span className="text-[32px] leading-none font-light tracking-tight text-gray-300">—</span>
                     )}
                   </div>
-                  <div className={`mt-2 h-[2px] w-8 rounded-full ${selectedWorkObject?.name?.includes('测试机构A') ? 'bg-amber-500' : 'bg-transparent'}`} />
+                  <div className={`mt-2 h-[2px] w-8 rounded-full ${
+                    brandKpiMirror && !brandKpiMirror.isStale && brandKpiMirror.strategyAlignmentScore !== null
+                      ? 'bg-amber-500'
+                      : 'bg-transparent'
+                  }`} />
                   <p className="mt-2 text-[11px] text-gray-400 truncate">
-                    {selectedWorkObject?.name?.includes('测试机构A') ? '该影响的人传达对了吗 · 待接通真评分' : '该影响的人传达对了吗 · 待接通'}
+                    {brandKpiMirror?.isStale
+                      ? '公开资料或战略已变化，请重新分析'
+                      : brandKpiMirror?.strategyAlignmentScore !== null && brandKpiMirror?.strategyAlignmentScore !== undefined
+                        ? '确认战略与公开语料的当前对照结果'
+                        : '需先确认战略并生成品牌镜像'}
                   </p>
                 </div>
                 {/* 上次抓取 (两 tab 共用) */}
@@ -1763,8 +2174,31 @@ export function IntelligenceStationView({
                   <option key={key} value={key}>{SORT_LABEL[key]}</option>
                 ))}
               </select>
+              <div className="inline-flex rounded-md border border-gray-200 bg-white p-0.5">
+                {([
+                  ['active', '待处理'],
+                  ['following', '已关注'],
+                  ['dismissed', '已忽略'],
+                ] as const).map(([status, label]) => (
+                  <button
+                    key={status}
+                    type="button"
+                    onClick={() => {
+                      setItemStatusFilter(status);
+                      setPages((current) => ({ ...current, timely_intelligence: 1 }));
+                    }}
+                    className={`rounded px-2.5 py-1 text-[11.5px] font-semibold transition-colors ${
+                      itemStatusFilter === status
+                        ? 'bg-gray-900 text-white'
+                        : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <span className="text-[11px] text-gray-400 ml-auto">
-                {items.length > 0 ? `共 ${items.length} 条情报` : '暂无情报'}
+                {total > 0 ? `共 ${total} 条情报` : '暂无情报'}
               </span>
             </div>
           )}
@@ -1775,6 +2209,7 @@ export function IntelligenceStationView({
                 workObject={selectedWorkObject}
                 onProfileChange={setBrandKpiProfile}
                 onNegativeCountChange={setBrandKpiNegativeCount}
+                onBrandMirrorChange={setBrandKpiMirror}
                 onRegisterReload={(fn) => { sentimentReloadRef.current = fn; }}
               />
             ) : (
@@ -1837,11 +2272,13 @@ export function IntelligenceStationView({
                               key={item.id}
                               item={item}
                               workObjects={workObjects}
+                              requireInsightBeforeActions={topicsSettings.requireInsightBeforeActions}
                               pending={pendingItemId === item.id}
                               onDismiss={handleDismiss}
                               onFollow={handleFollow}
                               onQuestion={setQuestionItem}
                               onPromoteToTask={(next) => void handlePromoteToTask(next)}
+                              onRestore={(next) => void handleRestore(next)}
                             />
                           ))}
                         </div>
@@ -1868,11 +2305,18 @@ export function IntelligenceStationView({
 
       {focusModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6">
-          <div className="flex max-h-[88vh] w-full max-w-[880px] flex-col rounded-lg bg-white p-5 shadow-2xl">
+          <div
+            ref={activeDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="intelligence-focus-dialog-title"
+            tabIndex={-1}
+            className="flex max-h-[88vh] w-full max-w-[880px] flex-col rounded-lg bg-white p-5 shadow-2xl"
+          >
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[12px] font-bold text-gray-400">关注指令</p>
-                <h2 className="mt-1 text-[18px] font-black text-gray-950">我重点关注什么</h2>
+                <h2 id="intelligence-focus-dialog-title" className="mt-1 text-[18px] font-black text-gray-950">我重点关注什么</h2>
                 <p className="mt-2 text-[13px] leading-6 text-gray-500">关注指令会进入当前对象后续搜索、线索判断和排序学习。</p>
               </div>
               <label className="text-[12px] font-bold text-gray-500">
@@ -1916,6 +2360,7 @@ export function IntelligenceStationView({
             </div>
             <div className="mt-4 flex justify-end gap-2">
               <button
+                ref={activeDialogInitialFocusRef}
                 type="button"
                 onClick={closeFocusModal}
                 className="rounded-md border border-gray-200 px-4 py-2 text-[13px] font-bold text-gray-600 hover:bg-gray-50"
@@ -1925,7 +2370,7 @@ export function IntelligenceStationView({
               <button
                 type="button"
                 onClick={() => void handleSaveFocus()}
-                disabled={savingFocus}
+                disabled={savingFocus || shellStatus !== 'ready'}
                 className="inline-flex items-center gap-2 rounded-md bg-gray-950 px-4 py-2 text-[13px] font-black text-white hover:bg-gray-800 disabled:bg-gray-300"
               >
                 {savingFocus ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
@@ -1938,9 +2383,16 @@ export function IntelligenceStationView({
 
       {clarificationTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6">
-          <div className="w-full max-w-[560px] rounded-lg bg-white p-5 shadow-2xl">
+          <div
+            ref={activeDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="intelligence-clarification-dialog-title"
+            tabIndex={-1}
+            className="w-full max-w-[560px] rounded-lg bg-white p-5 shadow-2xl"
+          >
             <p className="text-[12px] font-bold text-gray-400">补充判断标准</p>
-            <h3 className="mt-1 text-[18px] font-black text-gray-950">{clarificationTarget.item.title}</h3>
+            <h3 id="intelligence-clarification-dialog-title" className="mt-1 text-[18px] font-black text-gray-950">{clarificationTarget.item.title}</h3>
             <p className="mt-2 text-[13px] leading-6 text-gray-500">
               用一句话说明这条为什么不对，或以后应该按什么标准判断。系统会把它写入当前客户/项目的核验规则，后续刷新会按新标准执行。
             </p>
@@ -1953,6 +2405,7 @@ export function IntelligenceStationView({
             />
             <div className="mt-4 flex justify-end gap-2">
               <button
+                ref={activeDialogInitialFocusRef}
                 type="button"
                 onClick={() => {
                   setClarificationTarget(null);
@@ -1978,13 +2431,21 @@ export function IntelligenceStationView({
 
       {questionItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6">
-          <div className="flex max-h-[86vh] w-full max-w-[720px] flex-col rounded-lg bg-white p-5 shadow-2xl">
+          <div
+            ref={activeDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="intelligence-question-dialog-title"
+            tabIndex={-1}
+            className="flex max-h-[86vh] w-full max-w-[720px] flex-col rounded-lg bg-white p-5 shadow-2xl"
+          >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-[12px] font-bold text-gray-400">追问情报</p>
-                <h3 className="mt-1 text-[18px] font-black text-gray-950">{questionItem.title}</h3>
+                <h3 id="intelligence-question-dialog-title" className="mt-1 text-[18px] font-black text-gray-950">{questionItem.title}</h3>
               </div>
               <button
+                ref={activeDialogInitialFocusRef}
                 type="button"
                 onClick={() => setQuestionItem(null)}
                 className="rounded-md border border-gray-200 px-3 py-2 text-[12px] font-bold text-gray-600 hover:bg-gray-50"
@@ -2066,9 +2527,16 @@ export function IntelligenceStationView({
 
       {dismissTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6">
-          <div className="w-full max-w-[520px] rounded-lg bg-white p-5 shadow-2xl">
+          <div
+            ref={activeDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="intelligence-dismiss-dialog-title"
+            tabIndex={-1}
+            className="w-full max-w-[520px] rounded-lg bg-white p-5 shadow-2xl"
+          >
             <p className="text-[12px] font-bold text-gray-400">不采纳原因</p>
-            <h3 className="mt-1 text-[18px] font-black text-gray-950">{dismissTarget.title}</h3>
+            <h3 id="intelligence-dismiss-dialog-title" className="mt-1 text-[18px] font-black text-gray-950">{dismissTarget.title}</h3>
             <div className="mt-4 grid grid-cols-2 gap-2">
               {(Object.keys(DISMISS_REASON_LABEL) as IntelligenceDismissReasonCode[]).map((key) => (
                 <button
@@ -2091,6 +2559,7 @@ export function IntelligenceStationView({
             />
             <div className="mt-4 flex justify-end gap-2">
               <button
+                ref={activeDialogInitialFocusRef}
                 type="button"
                 onClick={() => {
                   setDismissTarget(null);
@@ -2116,9 +2585,16 @@ export function IntelligenceStationView({
 
       {followTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6">
-          <div className="w-full max-w-[540px] rounded-lg bg-white p-5 shadow-2xl">
+          <div
+            ref={activeDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="intelligence-follow-dialog-title"
+            tabIndex={-1}
+            className="w-full max-w-[540px] rounded-lg bg-white p-5 shadow-2xl"
+          >
             <p className="text-[12px] font-bold text-gray-400">关注后续</p>
-            <h3 className="mt-1 text-[18px] font-black text-gray-950">{followTarget.title}</h3>
+            <h3 id="intelligence-follow-dialog-title" className="mt-1 text-[18px] font-black text-gray-950">{followTarget.title}</h3>
             <p className="mt-2 text-[13px] leading-6 text-gray-500">关注后续会影响当前对象内排序和学习信号，不会直接提高刷新频率。</p>
             <div className="mt-4 grid gap-2">
               {(Object.keys(FOLLOW_MODE_LABEL) as IntelligenceFollowMode[]).map((key) => (
@@ -2141,6 +2617,7 @@ export function IntelligenceStationView({
             />
             <div className="mt-4 flex justify-end gap-2">
               <button
+                ref={activeDialogInitialFocusRef}
                 type="button"
                 onClick={() => setFollowTarget(null)}
                 className="rounded-md border border-gray-200 px-4 py-2 text-[13px] font-bold text-gray-600 hover:bg-gray-50"
@@ -2163,9 +2640,16 @@ export function IntelligenceStationView({
 
       {taskDraftTarget && taskDraft && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6">
-          <div className="w-full max-w-[680px] rounded-lg bg-white p-5 shadow-2xl">
+          <div
+            ref={activeDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="intelligence-task-draft-dialog-title"
+            tabIndex={-1}
+            className="w-full max-w-[680px] rounded-lg bg-white p-5 shadow-2xl"
+          >
             <p className="text-[12px] font-bold text-gray-400">任务草案</p>
-            <h3 className="mt-1 text-[18px] font-black text-gray-950">{taskDraftTarget.title}</h3>
+            <h3 id="intelligence-task-draft-dialog-title" className="mt-1 text-[18px] font-black text-gray-950">{taskDraftTarget.title}</h3>
             <div className="mt-4 grid gap-3">
               <label className="text-[12px] font-black text-gray-500">
                 任务标题
@@ -2198,18 +2682,19 @@ export function IntelligenceStationView({
                 <label className="text-[12px] font-black text-gray-500">
                   负责人
                   <select
-                    value={taskDraft.ownerId || currentPerson.id}
+                    value={taskDraft.ownerId || ''}
                     onChange={(event) => {
-                      const owner = memberOptions.find((person) => person.id === event.target.value) || currentPerson;
+                      const owner = memberOptions.find((person) => person.id === event.target.value) || null;
                       setTaskDraft((current) => current ? {
                         ...current,
-                        ownerId: owner.id,
-                        ownerName: owner.fullName || owner.email || owner.id,
-                        collaboratorIds: (current.collaboratorIds || []).filter((id) => id !== owner.id),
+                        ownerId: owner?.id || null,
+                        ownerName: owner ? (owner.fullName || owner.email || owner.id) : '',
+                        collaboratorIds: (current.collaboratorIds || []).filter((id) => id !== owner?.id),
                       } : current);
                     }}
                     className="mt-1 w-full rounded-md border border-gray-200 px-3 py-2 text-[13px] font-semibold text-gray-800 outline-none focus:border-gray-400"
                   >
+                    <option value="" disabled>请选择负责人</option>
                     {memberOptions.map((person) => (
                       <option key={person.id} value={person.id}>
                         {person.fullName || person.email || person.id}{person.isSelf ? '（我）' : ''}
@@ -2220,11 +2705,11 @@ export function IntelligenceStationView({
                 <div className="text-[12px] font-black text-gray-500">
                   协作者
                   <div className="mt-1 max-h-[92px] overflow-y-auto rounded-md border border-gray-200 bg-gray-50 p-2">
-                    {memberOptions.filter((person) => person.id !== (taskDraft.ownerId || currentPerson.id)).length === 0 ? (
+                    {memberOptions.filter((person) => person.id !== taskDraft.ownerId).length === 0 ? (
                       <p className="px-2 py-1 text-[12px] font-semibold text-gray-400">暂无可选协作者</p>
                     ) : (
                       memberOptions
-                        .filter((person) => person.id !== (taskDraft.ownerId || currentPerson.id))
+                        .filter((person) => person.id !== taskDraft.ownerId)
                         .map((person) => {
                           const checked = (taskDraft.collaboratorIds || []).includes(person.id);
                           return (
@@ -2285,6 +2770,7 @@ export function IntelligenceStationView({
             </div>
             <div className="mt-4 flex justify-end gap-2">
               <button
+                ref={activeDialogInitialFocusRef}
                 type="button"
                 onClick={() => {
                   setTaskDraftTarget(null);
@@ -2297,7 +2783,7 @@ export function IntelligenceStationView({
               <button
                 type="button"
                 onClick={() => void confirmCreateTask()}
-                disabled={pendingItemId === taskDraftTarget.id || !taskDraft.title?.trim()}
+                disabled={pendingItemId === taskDraftTarget.id || !taskDraft.title?.trim() || !taskDraft.ownerId}
                 className="inline-flex items-center gap-2 rounded-md bg-gray-950 px-4 py-2 text-[13px] font-black text-white hover:bg-gray-800 disabled:bg-gray-300"
               >
                 {pendingItemId === taskDraftTarget.id && <Loader2 size={15} className="animate-spin" />}
@@ -2319,12 +2805,14 @@ function SentimentMonitorPanel({
   workObject,
   onProfileChange,
   onNegativeCountChange,
+  onBrandMirrorChange,
   onRegisterReload,
 }: {
   workObject: IntelligenceWorkObject | null;
   // H1+H2 修复: 上报 profile/负面数到顶层 KPI, 避免顶层独立调 API + 数据不一致
   onProfileChange?: (profile: SentimentProfile | null) => void;
   onNegativeCountChange?: (count: number) => void;
+  onBrandMirrorChange?: (snapshot: BrandMirrorSnapshot | null) => void;
   // H5 修复: 注册 reload 函数到顶层, 让顶层 Hero 按钮触发的 refresh 完成后能 reload 本面板数据
   onRegisterReload?: (fn: (() => Promise<void>) | null) => void;
 }) {
@@ -2339,37 +2827,136 @@ function SentimentMonitorPanel({
   const [auditNote, setAuditNote] = useState<string | null>(null);
   const [auditRecomputing, setAuditRecomputing] = useState(false);
   const [auditStep, setAuditStep] = useState<string>(''); // 显示当前级联步骤
+  const [brandMirror, setBrandMirror] = useState<BrandMirrorSnapshot | null>(null);
+  const [brandMirrorLoading, setBrandMirrorLoading] = useState(false);
+  const [brandMirrorAnalyzing, setBrandMirrorAnalyzing] = useState(false);
+  const [brandMirrorError, setBrandMirrorError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastRefresh, setLastRefresh] = useState<SentimentRefreshResult | null>(null);
+  const brandMirrorGenerationRef = useRef(0);
+  const sentimentScopeGenerationRef = useRef(0);
+  const sentimentReloadGenerationRef = useRef(0);
   // 公开评价子区默认折叠 (放在监控对象卡底部, 点击展开看 SentimentItemCard 列表)
   const [publicReviewExpanded, setPublicReviewExpanded] = useState(false);
   // H6 修复: 切换客户时把折叠状态重置为默认 (折叠), 避免上一个客户的展开状态污染
   useEffect(() => {
+    sentimentScopeGenerationRef.current += 1;
+    sentimentReloadGenerationRef.current += 1;
     setPublicReviewExpanded(false);
-  }, [clientId, projectModuleId]);
+    brandMirrorGenerationRef.current += 1;
+    setProfile(null);
+    setItems([]);
+    setAudit(null);
+    setAuditNote(null);
+    setAuditRecomputing(false);
+    setAuditStep('');
+    setLoading(false);
+    setRefreshing(false);
+    setErrorMsg(null);
+    setLastRefresh(null);
+    setBrandMirror(null);
+    setBrandMirrorLoading(false);
+    setBrandMirrorAnalyzing(false);
+    setBrandMirrorError(null);
+    onProfileChange?.(null);
+    onNegativeCountChange?.(0);
+    onBrandMirrorChange?.(null);
+  }, [
+    clientId,
+    projectModuleId,
+    onBrandMirrorChange,
+    onNegativeCountChange,
+    onProfileChange,
+  ]);
 
   const reload = useCallback(async () => {
     if (!hasScope) return;
+    const scopeGeneration = sentimentScopeGenerationRef.current;
+    const reloadGeneration = ++sentimentReloadGenerationRef.current;
+    const brandMirrorGeneration = ++brandMirrorGenerationRef.current;
+    const isCurrent = () => (
+      scopeGeneration === sentimentScopeGenerationRef.current
+      && reloadGeneration === sentimentReloadGenerationRef.current
+    );
     setLoading(true);
     setErrorMsg(null);
+    setBrandMirrorLoading(Boolean(clientId));
+    setBrandMirrorError(null);
     try {
-      const [p, it, au] = await Promise.all([
+      const mirrorPromise = clientId
+        ? fetchBrandMirrorSnapshot(clientId)
+        : Promise.resolve({ snapshot: null });
+      const [p, it, au, mirrorResult] = await Promise.all([
         getSentimentProfile({ clientId, projectModuleId, withinDays: 30 }),
         listSentimentItems({ clientId, projectModuleId, withinDays: 30, limit: 50 }),
         getBrandAudit({ clientId, projectModuleId, autoRecompute: false }),
+        mirrorPromise.then(
+          (value) => ({ ok: true as const, value }),
+          (error) => ({ ok: false as const, error }),
+        ),
       ]);
+      if (!isCurrent()) return;
       setProfile(p);
       setItems(it.items || []);
       setAudit(au.audit);
       setAuditNote(au.recomputeNote);
+      if (
+        mirrorResult.ok
+        && brandMirrorGeneration === brandMirrorGenerationRef.current
+      ) {
+        setBrandMirror(mirrorResult.value.snapshot);
+        onBrandMirrorChange?.(mirrorResult.value.snapshot);
+      } else if (
+        !mirrorResult.ok
+        && brandMirrorGeneration === brandMirrorGenerationRef.current
+      ) {
+        setBrandMirror(null);
+        onBrandMirrorChange?.(null);
+        setBrandMirrorError(
+          mirrorResult.error instanceof Error
+            ? mirrorResult.error.message
+            : '品牌镜像读取失败',
+        );
+      }
     } catch (err) {
+      if (!isCurrent()) return;
       setErrorMsg(err instanceof Error ? err.message : '舆情数据加载失败');
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+        setBrandMirrorLoading(false);
+      }
     }
-  }, [hasScope, clientId, projectModuleId]);
+  }, [hasScope, clientId, projectModuleId, onBrandMirrorChange]);
+
+  const handleAnalyzeBrandMirror = useCallback(async () => {
+    if (!clientId || brandMirrorAnalyzing) return;
+    const scopeGeneration = sentimentScopeGenerationRef.current;
+    const generation = ++brandMirrorGenerationRef.current;
+    const isCurrent = () => (
+      scopeGeneration === sentimentScopeGenerationRef.current
+      && generation === brandMirrorGenerationRef.current
+    );
+    setBrandMirrorAnalyzing(true);
+    setBrandMirrorError(null);
+    try {
+      const snapshot = await triggerBrandMirrorAnalysis(clientId);
+      if (!isCurrent()) return;
+      setBrandMirror(snapshot);
+      onBrandMirrorChange?.(snapshot);
+    } catch (error) {
+      if (!isCurrent()) return;
+      setBrandMirrorError(
+        error instanceof Error ? error.message : '品牌镜像生成失败',
+      );
+    } finally {
+      if (isCurrent()) {
+        setBrandMirrorAnalyzing(false);
+      }
+    }
+  }, [brandMirrorAnalyzing, clientId, onBrandMirrorChange]);
 
   // H5: register reload 到顶层, 让顶层 Hero 按钮 refresh 完成后能 reload 本面板
   useEffect(() => {
@@ -2380,12 +2967,17 @@ function SentimentMonitorPanel({
   // 智能级联：缺什么补什么 — audit 缺 → themes 缺 → items 缺 → refresh
   const handleRecomputeAudit = async () => {
     if (!hasScope) return;
+    const scopeGeneration = sentimentScopeGenerationRef.current;
+    const isCurrent = () => (
+      scopeGeneration === sentimentScopeGenerationRef.current
+    );
     setAuditRecomputing(true);
     setAuditNote(null);
     setAuditStep('正在生成品牌印象速读…');
     try {
       // 步骤 1：直接试 audit
       let result = await recomputeBrandAudit({ clientId, projectModuleId, targetName });
+      if (!isCurrent()) return;
       if (result.ok && result.audit) {
         setAudit(result.audit);
         return;
@@ -2395,13 +2987,16 @@ function SentimentMonitorPanel({
       if ((result.reason || '').includes('too_few_themes')) {
         setAuditStep('印象主题缺失，正在聚类主题（约 1 分钟）…');
         const themesRes = await recomputeSentimentThemes({ clientId, projectModuleId, targetName });
+        if (!isCurrent()) return;
 
         // 步骤 3：连主题都建不起来（条目太少）→ 触发一次完整抓取（含 themes + audit 链式）
         if (!themesRes.ok && (themesRes.reason || '').includes('too_few_items')) {
           setAuditStep('舆情数据不足，正在抓取（约 3-5 分钟）…');
           await refreshSentiment({ clientId, projectModuleId, targetName, maxPerQuery: 5 });
+          if (!isCurrent()) return;
           // refresh 后端已经链式跑了 themes + audit，直接读 audit
           const au = await getBrandAudit({ clientId, projectModuleId, autoRecompute: false });
+          if (!isCurrent()) return;
           if (au.audit) {
             setAudit(au.audit);
             await reload();
@@ -2420,6 +3015,7 @@ function SentimentMonitorPanel({
         // 主题成功，回头试 audit
         setAuditStep('主题已聚类，正在合成品牌印象速读（约 1-2 分钟）…');
         result = await recomputeBrandAudit({ clientId, projectModuleId, targetName });
+        if (!isCurrent()) return;
         if (result.ok && result.audit) {
           setAudit(result.audit);
           await reload(); // 顺手刷一遍 themes/gap
@@ -2432,10 +3028,13 @@ function SentimentMonitorPanel({
       // 步骤 4：audit 报别的错（LLM 失败等）
       setAuditNote(result.reason || '重算失败');
     } catch (err) {
+      if (!isCurrent()) return;
       setAuditNote(err instanceof Error ? err.message : '重算失败');
     } finally {
-      setAuditRecomputing(false);
-      setAuditStep('');
+      if (isCurrent()) {
+        setAuditRecomputing(false);
+        setAuditStep('');
+      }
     }
   };
 
@@ -2448,6 +3047,10 @@ function SentimentMonitorPanel({
       setErrorMsg('先在顶部选择监控的客户或业务线');
       return;
     }
+    const scopeGeneration = sentimentScopeGenerationRef.current;
+    const isCurrent = () => (
+      scopeGeneration === sentimentScopeGenerationRef.current
+    );
     setRefreshing(true);
     setErrorMsg(null);
     try {
@@ -2457,35 +3060,58 @@ function SentimentMonitorPanel({
         targetName,
         maxPerQuery: 5,
       });
+      if (!isCurrent()) return;
       setLastRefresh(result);
       await reload();
     } catch (err) {
+      if (!isCurrent()) return;
       setErrorMsg(err instanceof Error ? err.message : '舆情抓取失败');
     } finally {
-      setRefreshing(false);
+      if (isCurrent()) setRefreshing(false);
     }
   };
 
   const handleFeedback = useCallback(async (itemId: string, action: SentimentFeedbackAction) => {
+    const scopeGeneration = sentimentScopeGenerationRef.current;
+    const isCurrent = () => (
+      scopeGeneration === sentimentScopeGenerationRef.current
+    );
     const prev = items;
-    if (action === 'mark_misclassified' || action === 'mark_resolved') {
+    if (action === 'mark_misclassified') {
       setItems((cur) => cur.filter((it) => it.id !== itemId));
+    } else {
+      const nextStatus = (
+        action === 'mark_resolved' ? 'resolved'
+          : action === 'confirm_negative' ? 'confirmed_negative'
+            : 'active'
+      );
+      setItems((cur) => cur.map((item) => (
+        item.id === itemId ? { ...item, userStatus: nextStatus } : item
+      )));
     }
     try {
       await sendSentimentFeedback({ itemId, action });
+      if (!isCurrent()) return;
       try {
         const p = await getSentimentProfile({ clientId, projectModuleId, withinDays: 30 });
+        if (!isCurrent()) return;
         setProfile(p);
       } catch {
         // 不阻塞
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setItems(prev);
       setErrorMsg(err instanceof Error ? err.message : '反馈提交失败');
     }
   }, [items, clientId, projectModuleId]);
 
-  const negativeItems = items.filter((it) => it.sentimentLabel === 'negative');
+  const negativeItems = items.filter(
+    (it) => it.sentimentLabel === 'negative' && it.userStatus !== 'resolved',
+  );
+  const resolvedNegativeItems = items.filter(
+    (it) => it.sentimentLabel === 'negative' && it.userStatus === 'resolved',
+  );
   const otherItems = items.filter((it) => it.sentimentLabel !== 'negative');
 
   // H1+H2 修复: 把 profile 和负面数上报给顶层 KPI (同源数据, 消除不一致 + 避免顶层重复请求)
@@ -2518,6 +3144,11 @@ function SentimentMonitorPanel({
         recomputing={auditRecomputing}
         recomputeStep={auditStep}
         onRecompute={() => void handleRecomputeAudit()}
+        brandMirror={brandMirror}
+        brandMirrorLoading={brandMirrorLoading}
+        brandMirrorAnalyzing={brandMirrorAnalyzing}
+        brandMirrorError={brandMirrorError}
+        onAnalyzeBrandMirror={() => void handleAnalyzeBrandMirror()}
       />
 
       {/* P12 · 品牌词云已移到 BrandAuditCard 里 (在"已被看见"叙述与外立面感知度报告之间) */}
@@ -2619,6 +3250,23 @@ function SentimentMonitorPanel({
           </div>
         )}
 
+        {resolvedNegativeItems.length > 0 && (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3">
+            <div className="mb-2 flex items-center gap-2">
+              <CheckCircle2 size={14} className="text-slate-500" />
+              <h4 className="text-[13px] font-black text-slate-700">已处理负面</h4>
+              <span className="text-[11px] font-bold tabular-nums text-slate-400">
+                {resolvedNegativeItems.length}
+              </span>
+            </div>
+            <div className="space-y-2">
+              {resolvedNegativeItems.slice(0, 10).map((item) => (
+                <SentimentItemCard key={item.id} item={item} onFeedback={handleFeedback} />
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* 公开评价子区: 默认折叠, 点击展开看 SentimentItemCard 列表 (中性 + 积极, 上限 30 条) */}
         <div className="mt-4 rounded-xl border border-gray-200 bg-white/60">
           <button
@@ -2697,9 +3345,15 @@ function SentimentItemCard({
     }
   };
   const isNegative = item.sentimentLabel === 'negative';
+  const isResolved = item.userStatus === 'resolved';
+  const isConfirmedNegative = item.userStatus === 'confirmed_negative';
   return (
     <div className={`rounded-xl border px-4 py-3 transition-all ${
-      highlight ? 'border-rose-200 bg-white' : 'border-gray-100 bg-white hover:border-gray-200 hover:shadow-sm'
+      isResolved
+        ? 'border-slate-200 bg-slate-50 opacity-80'
+        : highlight
+          ? 'border-rose-200 bg-white'
+          : 'border-gray-100 bg-white hover:border-gray-200 hover:shadow-sm'
     }`}>
       <div className="flex items-start gap-3">
         <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${labelStyle.dot}`} />
@@ -2708,6 +3362,16 @@ function SentimentItemCard({
             <span className={`text-[10px] font-bold uppercase tracking-wide ${labelStyle.text}`}>
               {labelStyle.label}
             </span>
+            {isConfirmedNegative && (
+              <span className="rounded-sm border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                已确认
+              </span>
+            )}
+            {isResolved && (
+              <span className="rounded-sm border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                已处理
+              </span>
+            )}
             <span className="text-[11px] text-gray-400">{item.source}</span>
             <span className="text-[11px] text-gray-300">·</span>
             <span className="text-[11px] text-gray-400 tabular-nums">{(item.capturedAt || '').slice(0, 10)}</span>
@@ -2734,27 +3398,54 @@ function SentimentItemCard({
           )}
           {onFeedback && (
             <>
-              <button
-                type="button"
-                onClick={() => void trigger('mark_misclassified')}
-                disabled={busy}
-                title="误判 · 这条不是真负面"
-                aria-label="标记误判"
-                className="inline-flex items-center justify-center rounded-md border border-gray-200 bg-white p-1.5 text-gray-400 hover:bg-gray-50 hover:border-gray-300 hover:text-gray-700 disabled:opacity-50"
-              >
-                <X size={12} strokeWidth={2.4} />
-              </button>
-              {isNegative && (
+              {isResolved ? (
                 <button
                   type="button"
-                  onClick={() => void trigger('mark_resolved')}
+                  onClick={() => void trigger('restore')}
                   disabled={busy}
-                  title="已处理 · 这条负面已跟进"
-                  aria-label="标记已处理"
-                  className="inline-flex items-center justify-center rounded-md border border-gray-200 bg-white p-1.5 text-gray-400 hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-700 disabled:opacity-50"
+                  title="恢复到待处理"
+                  aria-label="恢复舆情条目"
+                  className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50"
                 >
-                  <CheckCircle2 size={12} strokeWidth={2.4} />
+                  <RotateCcw size={12} strokeWidth={2.4} />
                 </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void trigger('mark_misclassified')}
+                    disabled={busy}
+                    title="误判 · 这条不是真负面"
+                    aria-label="标记误判"
+                    className="inline-flex items-center justify-center rounded-md border border-gray-200 bg-white p-1.5 text-gray-400 hover:bg-gray-50 hover:border-gray-300 hover:text-gray-700 disabled:opacity-50"
+                  >
+                    <X size={12} strokeWidth={2.4} />
+                  </button>
+                  {isNegative && !isConfirmedNegative && (
+                    <button
+                      type="button"
+                      onClick={() => void trigger('confirm_negative')}
+                      disabled={busy}
+                      title="确认这是负面舆情"
+                      aria-label="确认负面"
+                      className="inline-flex items-center justify-center rounded-md border border-rose-200 bg-white p-1.5 text-rose-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+                    >
+                      <AlertTriangle size={12} strokeWidth={2.4} />
+                    </button>
+                  )}
+                  {isNegative && (
+                    <button
+                      type="button"
+                      onClick={() => void trigger('mark_resolved')}
+                      disabled={busy}
+                      title="已处理 · 这条负面已跟进"
+                      aria-label="标记已处理"
+                      className="inline-flex items-center justify-center rounded-md border border-gray-200 bg-white p-1.5 text-gray-400 hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-700 disabled:opacity-50"
+                    >
+                      <CheckCircle2 size={12} strokeWidth={2.4} />
+                    </button>
+                  )}
+                </>
               )}
             </>
           )}
@@ -2776,6 +3467,11 @@ function BrandAuditCard({
   recomputing,
   recomputeStep,
   onRecompute,
+  brandMirror,
+  brandMirrorLoading,
+  brandMirrorAnalyzing,
+  brandMirrorError,
+  onAnalyzeBrandMirror,
 }: {
   audit: BrandAudit | null;
   targetName: string;
@@ -2784,28 +3480,16 @@ function BrandAuditCard({
   recomputing: boolean;
   recomputeStep?: string;
   onRecompute: () => void;
+  brandMirror: BrandMirrorSnapshot | null;
+  brandMirrorLoading: boolean;
+  brandMirrorAnalyzing: boolean;
+  brandMirrorError: string | null;
+  onAnalyzeBrandMirror: () => void;
 }) {
-  // 官方信息出口 channels state (BrandInsightCardRow 用) — 跟 SentimentMonitorPanel 保持一致逻辑
-  const [insightChannels, setInsightChannels] = useState<OfficialChannel[]>(
-    () => _mockOfficialChannelsFor(targetName),
-  );
-  useEffect(() => {
-    setInsightChannels(_mockOfficialChannelsFor(targetName));
-  }, [targetName]);
-  const handleInsightAdoptChannel = (idx: number) => {
-    setInsightChannels((cur) =>
-      cur.map((c, i) => (i === idx ? { ...c, status: 'user_confirmed' as const } : c)),
-    );
-  };
-  const handleInsightExcludeChannel = (idx: number) => {
-    setInsightChannels((cur) =>
-      cur.map((c, i) => (i === idx ? { ...c, status: 'excluded' as const } : c)),
-    );
-  };
-
   if (!audit) {
     return (
-      <section className="rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/40 px-5 py-6">
+      <>
+        <section className="rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/40 px-5 py-6">
         <div className="flex items-center gap-2">
           <Sparkles size={16} className="text-slate-500" />
           <h3 className="text-[14px] font-black text-slate-900">品牌印象速读</h3>
@@ -2837,7 +3521,17 @@ function BrandAuditCard({
             </p>
           )}
         </div>
-      </section>
+        </section>
+        <BrandMirrorEvidencePanel
+          targetName={targetName}
+          clientId={clientId}
+          snapshot={brandMirror}
+          loading={brandMirrorLoading}
+          analyzing={brandMirrorAnalyzing}
+          error={brandMirrorError}
+          onAnalyze={onAnalyzeBrandMirror}
+        />
+      </>
     );
   }
   return (
@@ -2880,30 +3574,15 @@ function BrandAuditCard({
         </div>
       )}
 
-      {/* P12 · 品牌词云 (从 SentimentMonitorPanel 移到这里, 放在"已被看见"叙述和外立面感知度报告之间) */}
-      {targetName.includes('测试机构A') && (
-        <div className="mt-3">
-          <BrandWordCloud words={REAL_RICI_WORD_CLOUD} targetName={targetName} />
-        </div>
-      )}
-
-      {/* P12 · 3 精致信息卡 (媒体覆盖度 / 合作生态 / 官方信息出口) — 紧跟词云之后 */}
-      {targetName.includes('测试机构A') && (
-        <div className="mt-3">
-          <BrandInsightCardRow
-            mediaCoverage={REAL_RICI_DATA.mediaCoverage}
-            partners={REAL_RICI_DATA.partners}
-            channels={insightChannels}
-            onAdoptChannel={handleInsightAdoptChannel}
-            onExcludeChannel={handleInsightExcludeChannel}
-          />
-        </div>
-      )}
-
-      {/* P14-D: 战略推演树 (从战略陪伴上传的 .md LLM 抽取)
-          — 战略主张 + 方法学 + 利益相关方应然矩阵
-          — 这是后续闭环卡的"应当如何"锚点 */}
-      <BrandStrategyTreeCard targetName={targetName} clientId={clientId} />
+      <BrandMirrorEvidencePanel
+        targetName={targetName}
+        clientId={clientId}
+        snapshot={brandMirror}
+        loading={brandMirrorLoading}
+        analyzing={brandMirrorAnalyzing}
+        error={brandMirrorError}
+        onAnalyze={onAnalyzeBrandMirror}
+      />
 
       {/* 建议 recommendations — 紧接外立面感知度报告之后, 作为"行动指引" */}
       {audit.recommendations && audit.recommendations.length > 0 && (
@@ -2997,6 +3676,284 @@ function BrandAuditCard({
   );
 }
 
+function BrandMirrorEvidencePanel({
+  targetName,
+  clientId,
+  snapshot,
+  loading,
+  analyzing,
+  error,
+  onAnalyze,
+}: {
+  targetName: string;
+  clientId: string | undefined;
+  snapshot: BrandMirrorSnapshot | null;
+  loading: boolean;
+  analyzing: boolean;
+  error: string | null;
+  onAnalyze: () => void;
+}) {
+  const [channels, setChannels] = useState<OfficialChannel[]>([]);
+  const [channelRevision, setChannelRevision] = useState(0);
+  const [channelsLoading, setChannelsLoading] = useState(false);
+  const [channelSavingId, setChannelSavingId] = useState('');
+  const [channelError, setChannelError] = useState<string | null>(null);
+  const channelGenerationRef = useRef(0);
+  const [crawlJob, setCrawlJob] = useState<BrandMirrorCrawlStatus | null>(null);
+  const [crawlStarting, setCrawlStarting] = useState(false);
+  const [crawlError, setCrawlError] = useState<string | null>(null);
+  const crawlGenerationRef = useRef(0);
+
+  const loadChannels = useCallback(async () => {
+    if (!clientId) {
+      setChannels([]);
+      setChannelRevision(0);
+      return;
+    }
+    const generation = ++channelGenerationRef.current;
+    setChannelsLoading(true);
+    setChannelError(null);
+    try {
+      const result = await fetchOfficialChannels(clientId);
+      if (generation !== channelGenerationRef.current) return;
+      setChannels(result.channels || []);
+      setChannelRevision(result.revision);
+    } catch (loadError) {
+      if (generation !== channelGenerationRef.current) return;
+      setChannels([]);
+      setChannelError(
+        loadError instanceof Error ? loadError.message : '官方渠道读取失败',
+      );
+    } finally {
+      if (generation === channelGenerationRef.current) setChannelsLoading(false);
+    }
+  }, [clientId]);
+
+  useEffect(() => {
+    void loadChannels();
+    const crawlGeneration = ++crawlGenerationRef.current;
+    setCrawlJob(null);
+    setCrawlError(null);
+    setCrawlStarting(false);
+    if (clientId) {
+      void fetchLatestBrandMirrorCrawlStatus(clientId)
+        .then((result) => {
+          if (crawlGeneration === crawlGenerationRef.current) {
+            setCrawlJob(result.job);
+          }
+        })
+        .catch((loadError) => {
+          if (crawlGeneration !== crawlGenerationRef.current) return;
+          setCrawlError(
+            loadError instanceof Error ? loadError.message : '抓取状态读取失败',
+          );
+        });
+    }
+    return () => {
+      channelGenerationRef.current += 1;
+      crawlGenerationRef.current += 1;
+    };
+  }, [clientId, loadChannels]);
+
+  useEffect(() => {
+    if (!crawlJob || !['queued', 'running'].includes(crawlJob.status)) return;
+    const generation = crawlGenerationRef.current;
+    const timer = window.setTimeout(() => {
+      void fetchBrandMirrorCrawlStatus(crawlJob.jobId)
+        .then((result) => {
+          if (generation === crawlGenerationRef.current) setCrawlJob(result);
+        })
+        .catch((pollError) => {
+          if (generation !== crawlGenerationRef.current) return;
+          setCrawlError(
+            pollError instanceof Error ? pollError.message : '抓取状态读取失败',
+          );
+        });
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [crawlJob]);
+
+  const startCrawl = useCallback(async () => {
+    if (!clientId || crawlStarting || crawlJob?.status === 'queued' || crawlJob?.status === 'running') return;
+    const generation = ++crawlGenerationRef.current;
+    setCrawlStarting(true);
+    setCrawlError(null);
+    try {
+      const result = await triggerBrandMirrorCrawl(clientId);
+      if (generation !== crawlGenerationRef.current) return;
+      setCrawlJob({
+        jobId: result.jobId,
+        clientId: result.clientId,
+        status: result.status,
+        totalItems: result.maxPages,
+        processedItems: 0,
+        lastError: '',
+        createdAt: '',
+        updatedAt: '',
+        finishedAt: '',
+      });
+    } catch (startError) {
+      if (generation !== crawlGenerationRef.current) return;
+      setCrawlError(
+        startError instanceof Error ? startError.message : '官方资料抓取启动失败',
+      );
+    } finally {
+      if (generation === crawlGenerationRef.current) setCrawlStarting(false);
+    }
+  }, [clientId, crawlJob?.status, crawlStarting]);
+
+  const saveChannelCollection = useCallback(async (
+    next: OfficialChannel[],
+    targetId: string,
+  ) => {
+    if (!clientId || channelSavingId) return false;
+    const generation = channelGenerationRef.current;
+    setChannelSavingId(targetId);
+    setChannelError(null);
+    try {
+      const result = await updateOfficialChannels(
+        clientId,
+        channelRevision,
+        next,
+      );
+      if (generation !== channelGenerationRef.current) return false;
+      setChannels(result.channels || []);
+      setChannelRevision(result.revision);
+      return true;
+    } catch (saveError) {
+      if (generation !== channelGenerationRef.current) return false;
+      setChannelError(
+        saveError instanceof Error ? saveError.message : '官方渠道保存失败',
+      );
+      await loadChannels();
+      return false;
+    } finally {
+      if (generation === channelGenerationRef.current) setChannelSavingId('');
+    }
+  }, [
+    channelRevision,
+    channelSavingId,
+    channels,
+    clientId,
+    loadChannels,
+  ]);
+
+  const updateChannelStatus = useCallback(async (
+    index: number,
+    status: OfficialChannel['status'],
+  ) => {
+    const target = channels[index];
+    if (!target) return;
+    await saveChannelCollection(
+      channels.map((channel, channelIndex) => (
+        channelIndex === index ? { ...channel, status } : channel
+      )),
+      target.id,
+    );
+  }, [channels, saveChannelCollection]);
+
+  const addChannel = useCallback(async (
+    channel: OfficialChannel,
+  ) => {
+    return saveChannelCollection([...channels, channel], channel.id);
+  }, [channels, saveChannelCollection]);
+
+  const currentSnapshot = snapshot && !snapshot.isStale ? snapshot : null;
+  const crawlActive = crawlStarting || crawlJob?.status === 'queued' || crawlJob?.status === 'running';
+  const hasApprovedCrawlUrl = channels.some((channel) => (
+    (channel.status === 'user_confirmed' || channel.status === 'user_added')
+    && Boolean(channel.url)
+  ));
+  const words: WordCloudItem[] = (currentSnapshot?.wordCloud || []).map((item) => ({
+    tag: item.word,
+    strength: item.weight,
+    tone: item.tone,
+    sourceCount: item.sourceDiversity,
+  }));
+
+  return (
+    <div className="mt-4 space-y-3">
+      <section className="rounded-lg border border-slate-200 bg-slate-50/50 px-5 py-4">
+        <div className="flex flex-wrap items-start gap-3">
+          <div className="min-w-0 flex-1">
+            <h3 className="text-[14px] font-black text-slate-900">品牌镜像证据分析</h3>
+            <p className="mt-1 text-[11px] leading-6 text-slate-500">
+              只使用当前客户的官方公开语料、网站评测和已确认战略；资料变化后旧结果自动标记过期。
+            </p>
+            {snapshot?.isStale && (
+              <p className="mt-1 text-[11px] font-semibold text-amber-700">
+                公开资料、网站评测或确认战略已变化，旧分析不再作为当前评分展示。
+              </p>
+            )}
+            {error && <p className="mt-1 text-[11px] font-semibold text-rose-700">{error}</p>}
+            {channelError && (
+              <p className="mt-1 text-[11px] font-semibold text-rose-700">{channelError}</p>
+            )}
+            {crawlError && (
+              <p className="mt-1 text-[11px] font-semibold text-rose-700">{crawlError}</p>
+            )}
+            {crawlJob?.status === 'completed' && (
+              <p className="mt-1 text-[11px] font-semibold text-emerald-700">
+                官方资料抓取完成（{crawlJob.processedItems}/{crawlJob.totalItems}），现在可生成品牌镜像。
+              </p>
+            )}
+            {crawlJob?.status === 'failed' && (
+              <p className="mt-1 text-[11px] font-semibold text-rose-700">
+                官方资料抓取失败：{crawlJob.lastError || '未返回失败原因'}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void startCrawl()}
+              disabled={!clientId || !hasApprovedCrawlUrl || Boolean(crawlActive)}
+              title={hasApprovedCrawlUrl ? '从已确认官方渠道更新公开语料' : '请先添加一个带网址的官方渠道'}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {crawlActive ? <Loader2 size={12} className="animate-spin" /> : <Globe size={12} />}
+              {crawlActive ? '抓取中…' : '抓取官方资料'}
+            </button>
+            <button
+              type="button"
+              onClick={onAnalyze}
+              disabled={!clientId || loading || analyzing || Boolean(crawlActive)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {loading || analyzing
+                ? <Loader2 size={12} className="animate-spin" />
+                : <Sparkles size={12} />}
+              {analyzing ? '分析中…' : snapshot ? '重新生成品牌镜像' : '生成品牌镜像'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {currentSnapshot && words.length > 0 && (
+        <BrandWordCloud words={words} targetName={targetName} />
+      )}
+
+      <BrandInsightCardRow
+        mediaCoverage={currentSnapshot?.mediaCoverage || []}
+        partners={currentSnapshot?.partners || []}
+        channels={channels}
+        channelsLoading={channelsLoading}
+        channelSavingId={channelSavingId}
+        onAddChannel={addChannel}
+        onAdoptChannel={(index) => void updateChannelStatus(index, 'user_confirmed')}
+        onExcludeChannel={(index) => void updateChannelStatus(index, 'excluded')}
+        onRestoreChannel={(index) => void updateChannelStatus(index, 'auto_detected')}
+      />
+
+      <BrandStrategyTreeCard
+        targetName={targetName}
+        clientId={clientId}
+        perceivability={currentSnapshot?.stakeholderPerceivability || []}
+      />
+    </div>
+  );
+}
+
 
 // ──────────────────────────────────────────────────────────────────────────
 // P14-D · 战略推演树卡 (接通真实 API)
@@ -3011,93 +3968,8 @@ function BrandAuditCard({
 // 这棵树是品牌评估的"应当如何"锚点, 决定下游闭环卡每条链路怎么打分
 // ──────────────────────────────────────────────────────────────────────────
 
-// __MOCK__ P14-E · 利益相关方品牌外立面感知度 (UI 实验)
-// 目标信号: 从外立面 (官网 + 公众号 + 主流媒体报道) 角度看, 每类利益相关方
-//          应当看到的核心要素中, 有多少已被实际承载, 多少是缺口.
-// 真正数据应当来自: LLM 对照 stakeholder.coreMessage (n 类) × brand_official_corpus.
-// 当前为前端硬编码 mock (测试机构A 12 类), name → 感知度评估. 待 UI 确认后接通后端字段.
-type StakeholderPerceivabilityTier = 'covered' | 'partial' | 'missing';
-interface StakeholderPerceivabilityMock {
-  tier: StakeholderPerceivabilityTier;
-  score: number;
-  covered: string[];
-  gap: string[];
-  commentary: string; // 简评 (40-60 字), 接通后端后改为 LLM 生成
-}
-const MOCK_STAKEHOLDER_PERCEIVABILITY: Record<string, StakeholderPerceivabilityMock> = {
-  '大额企业资助方': {
-    tier: 'partial', score: 35,
-    covered: ['治理透明'],
-    gap: ['项目效果评估', '联合白皮书', '可复制价值'],
-    commentary: '腾讯/字节/南都已留下案例,但项目效果评估与可复制白皮书未公开发布,潜在续约伙伴难以判断专业深度。',
-  },
-  '月捐持续陪伴用户': {
-    tier: 'missing', score: 10,
-    covered: [],
-    gap: ['月度进展', '透明反馈', '受益连接'],
-    commentary: '公众月捐通道存在,但缺乏月度成果通报与受益反馈,长期粘性靠情感而非系统设计。',
-  },
-  '99公益日单次捐赠公众': {
-    tier: 'partial', score: 42,
-    covered: ['受益故事'],
-    gap: ['即时性', '温度叙事'],
-    commentary: '节点曝光有但故事单薄,温度叙事和即时反馈未跟上,转化主要靠平台流量而非品牌势能。',
-  },
-  '县教育局': {
-    tier: 'missing', score: 5,
-    covered: [],
-    gap: ['县域案例落地', '财政负担说明', '低试错成本'],
-    commentary: '外立面几乎不面向地方教育局发声,落地案例、财政模型、采纳路径全部缺位。',
-  },
-  '中央及部委政策制定者': {
-    tier: 'missing', score: 8,
-    covered: [],
-    gap: ['政策援引话语', '合作备忘录', '顶层设计案例'],
-    commentary: '面向政策层的方法学话语、合作备忘录、顶层设计案例均未公开陈列,无法被援引。',
-  },
-  '学术合作方': {
-    tier: 'covered', score: 72,
-    covered: ['心智素养原创框架', '积极心理学+SEL'],
-    gap: ['本土文化语境', '学术合作公开'],
-    commentary: '心智素养与"积极心理学+SEL"的方法学定位清晰,北师大合作显性化;本土文化语境与持续学术发表可再加强。',
-  },
-  '同行公益机构': {
-    tier: 'partial', score: 65,
-    covered: ['心智素养框架', '行业语言'],
-    gap: ['引领姿态', '行业标准定义'],
-    commentary: '心智素养已成行业语言锚点,但"引领姿态"与行业标准定义未被明确表达,处于"被同行知道"而非"被追随"。',
-  },
-  '一线心理教师与班主任': {
-    tier: 'partial', score: 50,
-    covered: ['快速上手', '暑期游学营'],
-    gap: ['减轻工作负担', '持续督导'],
-    commentary: '快速上手与暑期游学营是关键卖点,但"减轻工作负担"与"持续督导"两个老师最关心的痛点未在前端表达。',
-  },
-  '学校校长与主管': {
-    tier: 'missing', score: 22,
-    covered: ['解决方案'],
-    gap: ['示范项目展示', '组织化落地价值'],
-    commentary: '校长视角下的"示范项目"与"组织化落地价值"缺位,采购决策缺关键决策证据。',
-  },
-  '受益学生家长': {
-    tier: 'missing', score: 12,
-    covered: [],
-    gap: ['进展反馈', '过程透明化'],
-    commentary: '家长端几乎读不到具体的过程反馈与孩子成长可见性,信任建立靠学校间接传达。',
-  },
-  '主流权威媒体': {
-    tier: 'partial', score: 38,
-    covered: ['方法学定义'],
-    gap: ['行业深度叙事', '社会意义高度'],
-    commentary: '媒体能见到测试机构A,但缺乏行业深度叙事与社会意义高度,目前多停留在项目报道层级。',
-  },
-  '垂直公益媒体': {
-    tier: 'partial', score: 58,
-    covered: ['心智素养', '课程矩阵'],
-    gap: ['四级飞轮', '行业合作'],
-    commentary: '心智素养与课程矩阵已被反复引用,但"四级飞轮"与行业内容合作尚未展开。',
-  },
-};
+type StakeholderPerceivabilityTier =
+  BrandMirrorStakeholderPerceivability['tier'];
 // score → 字母等级 (A+/A/A-/B+/.../F)
 function scoreToGrade(score: number): string {
   if (score >= 90) return 'A+';
@@ -3160,16 +4032,35 @@ function donutSectorPath(cx: number, cy: number, rIn: number, rOut: number, star
 function BrandStrategyTreeCard({
   targetName,
   clientId,
+  perceivability,
 }: {
   targetName: string;
   clientId: string | undefined;
+  perceivability: BrandMirrorStakeholderPerceivability[];
 }) {
   const [extract, setExtract] = useState<BrandStrategyExtract | null>(null);
   const [loading, setLoading] = useState(false);
   const [extracting, setExtracting] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [editingDraft, setEditingDraft] = useState({
+    strategicObjective: '',
+    methodology: '',
+  });
   const [error, setError] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const clientIdRef = useRef(clientId);
   // 利益相关方感知度报告默认折叠 (展板模式: 先看总评, 点击展开看细节)
   const [stakeholderReportExpanded, setStakeholderReportExpanded] = useState(false);
+
+  useEffect(() => {
+    clientIdRef.current = clientId;
+    setEditing(false);
+    setSaving(false);
+    setConfirming(false);
+    setActionMessage(null);
+  }, [clientId]);
 
   useEffect(() => {
     if (!clientId) {
@@ -3196,16 +4087,100 @@ function BrandStrategyTreeCard({
 
   const handleExtract = async () => {
     if (!clientId || extracting) return;
+    const capturedClientId = clientId;
     setExtracting(true);
     setError(null);
+    setActionMessage(null);
     try {
-      const fresh = await triggerBrandStrategyExtraction(clientId);
+      const fresh = await triggerBrandStrategyExtraction(capturedClientId);
+      if (clientIdRef.current !== capturedClientId) return;
       setExtract(fresh);
       if (fresh.error) setError(fresh.error);
+      else setActionMessage('战略推演树已重新抽取，等待人工确认');
     } catch (e) {
+      if (clientIdRef.current !== capturedClientId) return;
       setError(e instanceof Error ? e.message : '抽取失败');
     } finally {
-      setExtracting(false);
+      if (clientIdRef.current === capturedClientId) setExtracting(false);
+    }
+  };
+
+  const handleStartEdit = () => {
+    if (!extract || extract.isStale || extract.error || saving || confirming) return;
+    setEditingDraft({
+      strategicObjective: extract.strategicObjective || '',
+      methodology: extract.methodology || '',
+    });
+    setError(null);
+    setActionMessage(null);
+    setEditing(true);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!clientId || !extract || saving) return;
+    const total = editingDraft.strategicObjective.length + editingDraft.methodology.length;
+    if (!editingDraft.strategicObjective.trim() || !editingDraft.methodology.trim()) {
+      setError('战略主张和方法学都不能为空');
+      return;
+    }
+    if (total > 200) {
+      setError(`战略主张 + 方法学共 ${total} 字，超过 200 字上限`);
+      return;
+    }
+    const capturedClientId = clientId;
+    const expectedRevision = extract.revision;
+    setSaving(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const response = await updateBrandStrategyExtract(capturedClientId, {
+        ...editingDraft,
+        expectedRevision,
+      });
+      if (clientIdRef.current !== capturedClientId) return;
+      setExtract(response.extract);
+      setEditing(false);
+      setActionMessage('人工编辑已保存；保存后需要重新确认');
+    } catch (e) {
+      if (clientIdRef.current !== capturedClientId) return;
+      setError(e instanceof Error ? e.message : '保存失败');
+      try {
+        const latest = await fetchBrandStrategyExtract(capturedClientId);
+        if (clientIdRef.current === capturedClientId) setExtract(latest.extract);
+      } catch {
+        // 保留原始冲突/失败提示；刷新失败不覆盖第一现场。
+      }
+    } finally {
+      if (clientIdRef.current === capturedClientId) setSaving(false);
+    }
+  };
+
+  const handleConfirm = async () => {
+    if (!clientId || !extract || confirming) return;
+    const capturedClientId = clientId;
+    const expectedRevision = extract.revision;
+    setConfirming(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      const response = await confirmBrandStrategyExtract(
+        capturedClientId,
+        expectedRevision,
+      );
+      if (clientIdRef.current !== capturedClientId) return;
+      setExtract(response.extract);
+      setActionMessage('战略推演树已由当前咨询师确认');
+    } catch (e) {
+      if (clientIdRef.current !== capturedClientId) return;
+      setError(e instanceof Error ? e.message : '确认失败');
+      try {
+        const latest = await fetchBrandStrategyExtract(capturedClientId);
+        if (clientIdRef.current === capturedClientId) setExtract(latest.extract);
+      } catch {
+        // 保留确认失败的权威错误。
+      }
+    } finally {
+      if (clientIdRef.current === capturedClientId) setConfirming(false);
     }
   };
 
@@ -3287,21 +4262,119 @@ function BrandStrategyTreeCard({
         </div>
       )}
 
-      {extract.stakeholders.length > 0 && (() => {
-        // 按感知度 score 降序; mock 未匹配的相关方放最后
+      {error && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-900">
+          {error}
+        </div>
+      )}
+
+      {actionMessage && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900">
+          {actionMessage}
+        </div>
+      )}
+
+      <div className="rounded-lg border border-slate-200 bg-white px-4 py-4">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-[13px] font-black text-slate-900">战略主张与组织方法学</h3>
+          <span className="text-[10px] text-slate-400">版本 {extract.revision}</span>
+        </div>
+        {editing ? (
+          <div className="mt-3 space-y-3">
+            <label className="block">
+              <span className="text-[10px] font-bold text-slate-600">战略主张</span>
+              <textarea
+                value={editingDraft.strategicObjective}
+                onChange={(event) => setEditingDraft((current) => ({
+                  ...current,
+                  strategicObjective: event.target.value,
+                }))}
+                disabled={saving}
+                rows={3}
+                className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-[12px] leading-6 text-slate-800 outline-none focus:border-indigo-400 disabled:bg-slate-50"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[10px] font-bold text-slate-600">组织方法学</span>
+              <textarea
+                value={editingDraft.methodology}
+                onChange={(event) => setEditingDraft((current) => ({
+                  ...current,
+                  methodology: event.target.value,
+                }))}
+                disabled={saving}
+                rows={3}
+                className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-[12px] leading-6 text-slate-800 outline-none focus:border-indigo-400 disabled:bg-slate-50"
+              />
+            </label>
+            <div className="flex items-center justify-between gap-2">
+              <span className={`text-[10px] ${
+                editingDraft.strategicObjective.length + editingDraft.methodology.length > 200
+                  ? 'font-bold text-rose-600'
+                  : 'text-slate-400'
+              }`}>
+                共 {editingDraft.strategicObjective.length + editingDraft.methodology.length} / 200 字
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  disabled={saving}
+                  className="rounded-md border border-slate-200 px-3 py-1.5 text-[11px] font-semibold text-slate-600 disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveEdit()}
+                  disabled={
+                    saving
+                    || editingDraft.strategicObjective.length + editingDraft.methodology.length > 200
+                  }
+                  className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white disabled:opacity-50"
+                >
+                  {saving ? <Loader2 size={11} className="animate-spin" /> : <Save size={11} />}
+                  {saving ? '保存中…' : '保存编辑'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <div className="rounded-md bg-slate-50 px-3 py-3">
+              <div className="text-[10px] font-bold text-slate-500">战略主张</div>
+              <p className="mt-1 whitespace-pre-wrap text-[12px] leading-6 text-slate-800">
+                {extract.strategicObjective || '尚未形成'}
+              </p>
+            </div>
+            <div className="rounded-md bg-slate-50 px-3 py-3">
+              <div className="text-[10px] font-bold text-slate-500">组织方法学</div>
+              <p className="mt-1 whitespace-pre-wrap text-[12px] leading-6 text-slate-800">
+                {extract.methodology || '尚未形成'}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {extract.stakeholders.length > 0 && perceivability.length > 0 && (() => {
+        const perceivabilityByName = new Map(
+          perceivability.map((item) => [item.name, item]),
+        );
+        // 按当前品牌镜像快照中的真实感知度分数降序。
         const sorted = [...extract.stakeholders].sort((a, b) => {
-          const sa = MOCK_STAKEHOLDER_PERCEIVABILITY[a.name]?.score ?? -1;
-          const sb = MOCK_STAKEHOLDER_PERCEIVABILITY[b.name]?.score ?? -1;
+          const sa = perceivabilityByName.get(a.name)?.score ?? -1;
+          const sb = perceivabilityByName.get(b.name)?.score ?? -1;
           return sb - sa;
         });
-        const scored = sorted.filter((s) => MOCK_STAKEHOLDER_PERCEIVABILITY[s.name]);
+        const scored = sorted.filter((s) => perceivabilityByName.has(s.name));
         const totalScored = scored.length;
         const avg = totalScored > 0
-          ? Math.round(scored.reduce((acc, s) => acc + (MOCK_STAKEHOLDER_PERCEIVABILITY[s.name]?.score ?? 0), 0) / totalScored)
+          ? Math.round(scored.reduce((acc, s) => acc + (perceivabilityByName.get(s.name)?.score ?? 0), 0) / totalScored)
           : 0;
         const tierCount = scored.reduce(
           (acc, s) => {
-            const t = MOCK_STAKEHOLDER_PERCEIVABILITY[s.name]?.tier;
+            const t = perceivabilityByName.get(s.name)?.tier;
             if (t) acc[t] += 1;
             return acc;
           },
@@ -3317,8 +4390,8 @@ function BrandStrategyTreeCard({
         // 报告小结句 (基于 top + bottom + tier 分布动态生成)
         const topName = scored[0]?.name ?? '';
         const bottomName = scored[scored.length - 1]?.name ?? '';
-        const topScore = topName ? MOCK_STAKEHOLDER_PERCEIVABILITY[topName]?.score ?? 0 : 0;
-        const bottomScore = bottomName ? MOCK_STAKEHOLDER_PERCEIVABILITY[bottomName]?.score ?? 0 : 0;
+        const topScore = topName ? perceivabilityByName.get(topName)?.score ?? 0 : 0;
+        const bottomScore = bottomName ? perceivabilityByName.get(bottomName)?.score ?? 0 : 0;
         const summarySentence = topName && bottomName
           ? `${totalScored} 类相关方中,${topName} 表达最完整 (${topScore}%);${bottomName} 几近缺位 (${bottomScore}%)。${tierCount.missing} 类相关方在外立面上几乎读不到品牌。`
           : '尚无评估结果。';
@@ -3398,7 +4471,7 @@ function BrandStrategyTreeCard({
             {stakeholderReportExpanded && (
               <div className="divide-y divide-slate-100">
                 {top10.map((s, idx) => {
-                  const p = MOCK_STAKEHOLDER_PERCEIVABILITY[s.name];
+                  const p = perceivabilityByName.get(s.name);
                   if (!p) return null;
                   const grade = scoreToGrade(p.score);
                   const gradeColor = gradeColorClass(grade);
@@ -3476,7 +4549,7 @@ function BrandStrategyTreeCard({
                 </div>
                 <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1.5 text-[12px]">
                   {remaining.map((s) => {
-                    const p = MOCK_STAKEHOLDER_PERCEIVABILITY[s.name];
+                    const p = perceivabilityByName.get(s.name);
                     const g = p ? scoreToGrade(p.score) : '—';
                     return (
                       <span key={s.name} className="inline-flex items-baseline gap-2">
@@ -3505,11 +4578,18 @@ function BrandStrategyTreeCard({
         );
       })()}
 
+      {extract.stakeholders.length > 0 && perceivability.length === 0 && (
+        <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/50 px-5 py-4 text-[11px] leading-6 text-slate-600">
+          尚无当前资料对应的利益相关方感知度。请先确认这版战略，再点击上方“生成品牌镜像”。
+          旧资料或未确认战略不会生成评分。
+        </div>
+      )}
+
       <div className="mt-3 flex items-center gap-2 flex-wrap">
         <button
           type="button"
           onClick={() => void handleExtract()}
-          disabled={extracting}
+          disabled={extracting || saving || confirming}
           className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-60"
         >
           {extracting ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
@@ -3517,21 +4597,32 @@ function BrandStrategyTreeCard({
         </button>
         <button
           type="button"
+          onClick={() => void handleConfirm()}
           className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-gray-700 hover:bg-gray-50"
-          disabled
-          title="后续接通：保存为已确认状态"
+          disabled={
+            confirming
+            || extracting
+            || saving
+            || editing
+            || isStale
+            || hasError
+            || Boolean(extract.confirmedAt)
+            || extract.stakeholders.length < 3
+          }
+          title={isStale ? '源文档已更新，请先重新抽取' : '确认当前版本'}
         >
-          <FileCheck2 size={12} />
-          咨询师确认（待接通）
+          {confirming ? <Loader2 size={12} className="animate-spin" /> : <FileCheck2 size={12} />}
+          {confirming ? '确认中…' : extract.confirmedAt ? '已确认' : '咨询师确认'}
         </button>
         <button
           type="button"
+          onClick={handleStartEdit}
           className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-gray-700 hover:bg-gray-50"
-          disabled
-          title="后续接通：手动编辑某一项"
+          disabled={editing || extracting || saving || confirming || isStale || hasError}
+          title={isStale ? '源文档已更新，请先重新抽取' : '编辑战略主张和方法学'}
         >
           <Lightbulb size={12} />
-          手动编辑（待接通）
+          手动编辑
         </button>
         <span className="ml-auto text-[10px] text-gray-400">
           {extract.confirmedAt
@@ -3544,152 +4635,12 @@ function BrandStrategyTreeCard({
 }
 
 
-function _mockOfficialChannelsFor(name: string): OfficialChannel[] {
-  if (name.includes('测试机构A')) {
-    // 这些数据从实际抓取的 46 条 sentiment items + client_glossary 反推
-    return [
-      { kind: 'homepage', label: 'www.ricifoundation.org', url: 'https://www.ricifoundation.org', confidence: 100, status: 'user_confirmed', source: '已抓 4 条页面', meta: '官网主域' },
-      { kind: 'wechat', label: '测试机构A公益', identifier: 'ricifoundation', confidence: 95, status: 'auto_detected', source: '搜狗微信抓到 25 条文章', meta: '已抓内容含 99公益日/心智素养/张真专访' },
-      { kind: 'wechat', label: '测试机构A', identifier: 'rici_foundation', confidence: 78, status: 'auto_detected', source: '搜狗微信 type=1（待二次确认）' },
-      { kind: 'weibo', label: '@测试机构A公益', url: 'https://weibo.com/ricifoundation', confidence: 92, status: 'auto_detected', source: '已抓 3 条', meta: '心智素养研究院超话主理' },
-      { kind: 'bilibili', label: '(暂未识别)', confidence: 0, status: 'auto_detected', source: 'B 站 API 搜不到测试机构A官方号', meta: '建议手填' },
-      { kind: 'recruit', label: 'jobui.com / 测试机构A页', url: 'https://www.jobui.com/company/...', confidence: 80, status: 'auto_detected', source: '招聘平台抓到 2 条', meta: '测试机构A词条' },
-      { kind: 'partner', label: '腾讯基金会', confidence: 90, status: 'auto_detected', source: '联合发布青年情绪白皮书', meta: '测试项目A联合方' },
-      { kind: 'partner', label: '北京师范大学中国公益研究院', confidence: 75, status: 'auto_detected', source: 'glossary + 多次媒体引用', meta: '学术合作' },
-      { kind: 'partner', label: '健达品牌', confidence: 70, status: 'auto_detected', source: '健达快乐成长计划合作报道', meta: '企业资助方' },
-    ];
-  }
-  return [];
-}
-
-// 真实抓回的测试机构A数据 (从 DB 提炼) — 用于让用户看到真实状态
-// ── 品牌词云：50 个加权词，从 46 条 items + glossary + themes 提炼
-type WordCloudItem = { tag: string; strength: number; tone?: 'positive' | 'neutral' | 'negative'; sourceCount?: number };
-const REAL_RICI_WORD_CLOUD: WordCloudItem[] = [
-  // ── 超大（90-100）核心机构身份 ──
-  { tag: '测试机构A', strength: 100, tone: 'neutral', sourceCount: 38 },
-  { tag: '公益基金会', strength: 95, tone: 'neutral', sourceCount: 30 },
-  { tag: '儿童心理', strength: 95, tone: 'neutral', sourceCount: 28 },
-  // ── 大（75-89）核心叙事 ──
-  { tag: '测试项目C', strength: 88, tone: 'positive', sourceCount: 18 },
-  { tag: '心智素养', strength: 85, tone: 'positive', sourceCount: 14 },
-  { tag: '公益', strength: 82, tone: 'positive', sourceCount: 25 },
-  { tag: '张真', strength: 80, tone: 'neutral', sourceCount: 6 },
-  { tag: '乡村', strength: 78, tone: 'neutral', sourceCount: 16 },
-  // ── 中（50-74）次级标签 ──
-  { tag: '青少年', strength: 72, tone: 'neutral', sourceCount: 14 },
-  { tag: '心理健康', strength: 70, tone: 'neutral', sourceCount: 15 },
-  { tag: '测试项目A', strength: 68, tone: 'positive', sourceCount: 8 },
-  { tag: '学校', strength: 65, tone: 'neutral', sourceCount: 12 },
-  { tag: '白皮书', strength: 62, tone: 'positive', sourceCount: 7 },
-  { tag: '教师', strength: 60, tone: 'neutral', sourceCount: 10 },
-  { tag: '情绪', strength: 58, tone: 'neutral', sourceCount: 6 },
-  { tag: '腾讯基金会', strength: 56, tone: 'positive', sourceCount: 4 },
-  { tag: '健达', strength: 54, tone: 'positive', sourceCount: 3 },
-  { tag: '招聘', strength: 52, tone: 'neutral', sourceCount: 5 },
-  { tag: '北师大公益', strength: 50, tone: 'positive', sourceCount: 3 },
-  // ── 小（30-49）辅助标签 ──
-  { tag: '捐赠', strength: 48, tone: 'positive', sourceCount: 8 },
-  { tag: '99 公益日', strength: 46, tone: 'positive', sourceCount: 4 },
-  { tag: '朋辈关怀员', strength: 45, tone: 'neutral', sourceCount: 1 },
-  { tag: '暑期游学', strength: 42, tone: 'positive', sourceCount: 3 },
-  { tag: '心智魔法', strength: 42, tone: 'positive', sourceCount: 4 },
-  { tag: '研究', strength: 44, tone: 'neutral', sourceCount: 6 },
-  { tag: '心理咨询', strength: 41, tone: 'neutral', sourceCount: 4 },
-  { tag: '评价', strength: 40, tone: 'positive', sourceCount: 5 },
-  { tag: '案例', strength: 38, tone: 'neutral', sourceCount: 4 },
-  { tag: '超话', strength: 36, tone: 'neutral', sourceCount: 2 },
-  { tag: '乡村教师', strength: 36, tone: 'neutral', sourceCount: 3 },
-  { tag: '学院', strength: 34, tone: 'neutral', sourceCount: 5 },
-  { tag: '工作坊', strength: 33, tone: 'neutral', sourceCount: 2 },
-  { tag: '福利', strength: 32, tone: 'neutral', sourceCount: 2 },
-  { tag: '影响', strength: 30, tone: 'neutral', sourceCount: 3 },
-  // ── 微小（15-29）长尾词 ──
-  { tag: '信息公开', strength: 28, tone: 'neutral', sourceCount: 6 },
-  { tag: '干预项目', strength: 28, tone: 'positive', sourceCount: 3 },
-  { tag: '培训', strength: 27, tone: 'neutral', sourceCount: 3 },
-  { tag: '心育乐园', strength: 26, tone: 'positive', sourceCount: 2 },
-  { tag: '学校成长画像', strength: 25, tone: 'neutral', sourceCount: 0 },
-  { tag: '服务', strength: 25, tone: 'neutral', sourceCount: 4 },
-  { tag: '战略陪伴', strength: 24, tone: 'neutral', sourceCount: 1 },
-  { tag: '课堂', strength: 23, tone: 'neutral', sourceCount: 2 },
-  { tag: '善款', strength: 22, tone: 'neutral', sourceCount: 2 },
-  { tag: '任课老师', strength: 21, tone: 'neutral', sourceCount: 2 },
-  { tag: '青少年心理支持生态', strength: 20, tone: 'neutral', sourceCount: 0 },
-  { tag: '校长', strength: 20, tone: 'neutral', sourceCount: 1 },
-  { tag: '会议', strength: 19, tone: 'neutral', sourceCount: 1 },
-  { tag: '公益创投', strength: 18, tone: 'neutral', sourceCount: 1 },
-  { tag: '案卷质量', strength: 18, tone: 'neutral', sourceCount: 0 },
-  { tag: '对接', strength: 17, tone: 'neutral', sourceCount: 1 },
-  { tag: '识途专题', strength: 16, tone: 'positive', sourceCount: 1 },
-  { tag: '湾区经济', strength: 15, tone: 'positive', sourceCount: 1 },
-];
-
-const REAL_RICI_DATA = {
-  selfPresentation: [
-    { tag: '儿童心理', strength: 95, source: '客户档案 domain + 公众号 25 条高频' },
-    { tag: '青少年', strength: 90, source: '客户档案 + 主题聚类' },
-    { tag: '测试项目C', strength: 85, source: '业务线 + audit narrative 提及覆盖 12 省 21000 名学生' },
-    { tag: '乡村', strength: 78, source: '99 公益日项目 + 教师赋能项目' },
-    { tag: '心智素养', strength: 72, source: '微博超话主题 + 测试项目A' },
-    { tag: '张真', strength: 70, source: '银杏播客专访 + 媒体专访 ×3' },
-    { tag: '公益基金会', strength: 65, source: '机构基础认知' },
-    { tag: '测试项目A', strength: 58, source: '2026 青年情绪白皮书' },
-    { tag: '教师赋能', strength: 52, source: '教师暑期心理健康游学营' },
-  ],
-  blindspots: [
-    {
-      selfTag: '学校成长画像',
-      publicEvidence: '公众主题 0 条提及，自报方法论核心但外部认知为 0',
-      severity: 'high' as const,
-      evidence: '来自 audit tensions[0]',
-    },
-    {
-      selfTag: '青少年心理支持生态网络',
-      publicEvidence: '公众仅看到零散报告 + 信息公示，对生态布局无感知',
-      severity: 'high' as const,
-      evidence: '来自 audit tensions[1]',
-    },
-    {
-      selfTag: '朋辈关怀员',
-      publicEvidence: 'glossary 12 个业务术语中的核心方法论，公众讨论 0 次',
-      severity: 'medium' as const,
-      evidence: '从 glossary × themes 对比推断',
-    },
-    {
-      selfTag: '心理咨询',
-      publicEvidence: '官网提，但公众讨论焦点是「活动」「项目」非「咨询服务」',
-      severity: 'low' as const,
-      evidence: '主题分布判断',
-    },
-  ],
-  consistency: [
-    { aspect: '业务焦点表述', count: 4, tag: '官网=支持/捐赠；公众号=项目活动；媒体=张真专访；微博=超话社区——4 个落点', severity: 'medium' as const },
-    { aspect: '使命语句', count: 2, tag: 'glossary 定义"青少年心理支持"，audit 推出"少儿心理公益" — 略有出入', severity: 'low' as const },
-    { aspect: '核心项目主推', count: 3, tag: '官网主推"支持我们"；公众号主推「测试项目C」；媒体主推「测试项目A/白皮书」', severity: 'medium' as const },
-  ],
-  mediaCoverage: [
-    { source: '微信公众号·24 个号', count: 25, tone: '正面 + 中性混合' },
-    { source: '中国企业报湾区经济', count: 1, tone: '正面深度报道' },
-    { source: '网易·163', count: 2, tone: '专访秘书长张真 / 湾区经济' },
-    { source: '银杏播客', count: 2, tone: '人物专访' },
-    { source: '搜狐·sohu', count: 2, tone: '识途专题 + 教师项目' },
-    { source: '今日头条', count: 1, tone: '机构介绍' },
-    { source: '澎湃·thepaper', count: 1, tone: '中性' },
-    { source: '招聘类·jobui/lagou', count: 3, tone: '中性·组织信号' },
-  ],
-  partners: [
-    { name: '腾讯基金会', role: '联合发布 · 2026 青年情绪白皮书', appearance: 4 },
-    { name: '北京师范大学中国公益研究院', role: '学术合作', appearance: 3 },
-    { name: '健达品牌', role: '健达快乐成长计划 · 企业资助', appearance: 3 },
-    { name: '南都基金会 / 北京新阳光慈善', role: '同行联名', appearance: 2 },
-    { name: '得润公益基金', role: '英德乡村捐赠', appearance: 2 },
-    { name: '关爱委员会', role: '走访 + 桥爱行业交流', appearance: 2 },
-    { name: '亚洲动物基金 / 郎朗艺术基金会', role: '同行联名活动', appearance: 1 },
-  ],
+type WordCloudItem = {
+  tag: string;
+  strength: number;
+  tone?: 'positive' | 'neutral' | 'negative';
+  sourceCount?: number;
 };
-
-// ── 官方渠道编辑器（核心入口）──
 function BrandWordCloud({ words, targetName }: { words: WordCloudItem[]; targetName: string }) {
   if (!words || words.length === 0) return null;
   // 按 strength 倒序
@@ -3725,7 +4676,7 @@ function BrandWordCloud({ words, targetName }: { words: WordCloudItem[]; targetN
         <div>
           <h3 className="text-[14px] font-black text-gray-900">品牌词云 · {targetName}</h3>
           <p className="mt-0.5 text-[11px] text-gray-500">
-            公众语境下出现的所有关键词，字号 = 强度，颜色 = 倾向（绿=正/灰=中），半透明 = 你说了但公众没接住
+            当前官方公开语料中的证据词，字号 = 强度，颜色 = 倾向，粗细 = 来源多样性
           </p>
         </div>
         <span className="text-[10px] tabular-nums text-gray-400">{sorted.length} 词</span>
@@ -3736,7 +4687,7 @@ function BrandWordCloud({ words, targetName }: { words: WordCloudItem[]; targetN
             key={w.tag}
             title={
               w.sourceCount !== undefined
-                ? `权重 ${w.strength} · 在 ${w.sourceCount} 个来源中出现${w.sourceCount === 0 ? '（公众未提及，仅来自客户自报）' : ''}`
+                ? `权重 ${w.strength} · 来源多样性 ${w.sourceCount}`
                 : `权重 ${w.strength}`
             }
             className={`inline-block cursor-default transition-all ${colorClassFor(w.tone)} ${weightClassFor(w.sourceCount)}`}
@@ -3781,18 +4732,55 @@ function BrandInsightCardRow({
   mediaCoverage,
   partners,
   channels,
+  channelsLoading,
+  channelSavingId,
+  onAddChannel,
   onAdoptChannel,
   onExcludeChannel,
+  onRestoreChannel,
 }: {
-  mediaCoverage: { source: string; count: number; tone: string }[];
-  partners: { name: string; role: string; appearance: number }[];
+  mediaCoverage: BrandMirrorSnapshot['mediaCoverage'];
+  partners: BrandMirrorSnapshot['partners'];
   channels: OfficialChannel[];
+  channelsLoading: boolean;
+  channelSavingId: string;
+  onAddChannel: (channel: OfficialChannel) => Promise<boolean>;
   onAdoptChannel: (idx: number) => void;
   onExcludeChannel: (idx: number) => void;
+  onRestoreChannel: (idx: number) => void;
 }) {
+  const [addingChannel, setAddingChannel] = useState(false);
+  const [channelDraft, setChannelDraft] = useState({
+    kind: 'homepage' as OfficialChannelKind,
+    label: '',
+    url: '',
+  });
   const acceptedCount = channels.filter((c) => c.status === 'user_confirmed' || c.status === 'user_added').length;
   const candidateCount = channels.filter((c) => c.status === 'auto_detected').length;
-  const totalMediaItems = mediaCoverage.reduce((s, m) => s + m.count, 0);
+  const excludedChannels = channels.filter((c) => c.status === 'excluded');
+
+  const submitChannel = async () => {
+    const label = channelDraft.label.trim();
+    const url = channelDraft.url.trim();
+    if (!label || channelSavingId) return;
+    const randomPart = typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().replaceAll('-', '').slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const saved = await onAddChannel({
+      id: `och_${randomPart}`,
+      kind: channelDraft.kind,
+      label,
+      url,
+      identifier: '',
+      confidence: 100,
+      status: 'user_added',
+      source: '用户录入',
+      meta: '',
+    });
+    if (!saved) return;
+    setChannelDraft({ kind: 'homepage', label: '', url: '' });
+    setAddingChannel(false);
+  };
 
   return (
     <div className="grid gap-3 md:grid-cols-3">
@@ -3802,20 +4790,16 @@ function BrandInsightCardRow({
           <Newspaper size={16} className="text-slate-600" />
           <h4 className="text-[14px] font-black text-slate-900">媒体覆盖度</h4>
         </div>
-        <p className="mt-0.5 text-[10.5px] leading-5 text-slate-500">公开渠道提到品牌的次数与来源</p>
+        <p className="mt-0.5 text-[10.5px] leading-5 text-slate-500">品牌镜像从公开语料中识别的媒体声音</p>
         <div className="mt-3 flex items-baseline gap-2">
-          <span className="text-[30px] font-light tabular-nums leading-none text-slate-900 tracking-tight">{totalMediaItems}</span>
-          <span className="text-[11px] text-slate-500">
-            条 · 共 <b className="text-slate-700 tabular-nums">{mediaCoverage.length}</b> 个来源
-          </span>
+          <span className="text-[30px] font-light tabular-nums leading-none text-slate-900 tracking-tight">{mediaCoverage.length}</span>
+          <span className="text-[11px] text-slate-500">个证据聚类</span>
         </div>
         <ul className="mt-3 max-h-[200px] space-y-1.5 overflow-y-auto border-t border-slate-100 pt-3 pr-1">
           {mediaCoverage.map((m) => (
-            <li key={m.source} className="flex items-baseline gap-2 text-[11px]">
-              <span className="truncate text-slate-700">{m.source}</span>
-              <span className="ml-auto inline-flex items-center rounded-sm bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-slate-600">
-                ×{m.count}
-              </span>
+            <li key={`${m.source}_${m.summary}`} className="text-[11px]">
+              <span className="font-semibold text-slate-700">{m.source}</span>
+              <p className="mt-0.5 line-clamp-2 text-[10px] leading-4 text-slate-500">{m.summary}</p>
             </li>
           ))}
         </ul>
@@ -3838,10 +4822,10 @@ function BrandInsightCardRow({
               <div className="flex items-baseline gap-2">
                 <span className="truncate font-semibold text-slate-800">{p.name}</span>
                 <span className="ml-auto inline-flex items-center rounded-sm bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-slate-600">
-                  ×{p.appearance}
+                  {p.type}
                 </span>
               </div>
-              <p className="mt-0.5 text-[10px] leading-4 text-slate-500 truncate">{p.role}</p>
+              <p className="mt-0.5 text-[10px] leading-4 text-slate-500 line-clamp-2">{p.evidence}</p>
             </li>
           ))}
         </ul>
@@ -3852,6 +4836,14 @@ function BrandInsightCardRow({
         <div className="flex items-center gap-2">
           <Globe size={16} className="text-slate-600" />
           <h4 className="text-[14px] font-black text-slate-900">官方信息出口</h4>
+          <button
+            type="button"
+            onClick={() => setAddingChannel((value) => !value)}
+            disabled={Boolean(channelSavingId)}
+            className="ml-auto rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+          >
+            {addingChannel ? '取消' : '添加'}
+          </button>
         </div>
         <p className="mt-0.5 text-[10.5px] leading-5 text-slate-500">品牌主动可控的发声渠道 · 可采纳或排除</p>
         <div className="mt-3 flex items-baseline gap-3">
@@ -3866,15 +4858,70 @@ function BrandInsightCardRow({
             </div>
           )}
         </div>
+        {addingChannel && (
+          <div className="mt-3 space-y-2 rounded-md border border-slate-200 bg-slate-50 p-2">
+            <div className="grid grid-cols-[84px_1fr] gap-2">
+              <select
+                value={channelDraft.kind}
+                onChange={(event) => setChannelDraft((current) => ({
+                  ...current,
+                  kind: event.target.value as OfficialChannelKind,
+                }))}
+                className="rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px]"
+              >
+                {Object.entries(CHANNEL_CHIP).map(([kind, meta]) => (
+                  <option key={kind} value={kind}>{meta.name}</option>
+                ))}
+              </select>
+              <input
+                value={channelDraft.label}
+                onChange={(event) => setChannelDraft((current) => ({
+                  ...current,
+                  label: event.target.value,
+                }))}
+                placeholder="渠道名称"
+                maxLength={160}
+                className="rounded border border-slate-200 bg-white px-2 py-1 text-[10px]"
+              />
+            </div>
+            <input
+              value={channelDraft.url}
+              onChange={(event) => setChannelDraft((current) => ({
+                ...current,
+                url: event.target.value,
+              }))}
+              placeholder="https://…（无网址可留空）"
+              className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-[10px]"
+            />
+            <button
+              type="button"
+              onClick={() => void submitChannel()}
+              disabled={!channelDraft.label.trim() || Boolean(channelSavingId)}
+              className="inline-flex items-center gap-1 rounded bg-slate-900 px-2 py-1 text-[10px] font-bold text-white disabled:opacity-40"
+            >
+              {channelSavingId ? <Loader2 size={10} className="animate-spin" /> : <Save size={10} />}
+              保存渠道
+            </button>
+          </div>
+        )}
         <ul className="mt-3 max-h-[200px] space-y-1.5 overflow-y-auto border-t border-slate-100 pt-3 pr-1">
+          {channelsLoading && (
+            <li className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+              <Loader2 size={11} className="animate-spin" /> 正在读取真实渠道
+            </li>
+          )}
+          {!channelsLoading && channels.length === 0 && (
+            <li className="text-[11px] text-slate-500">尚未配置官方渠道</li>
+          )}
           {channels
             .filter((c) => c.status !== 'excluded')
             .map((c, idx) => {
               const chip = CHANNEL_CHIP[c.kind];
               const isCandidate = c.status === 'auto_detected';
               const realIdx = channels.indexOf(c);
+              const saving = channelSavingId === c.id;
               return (
-                <li key={`${c.kind}_${c.label}_${idx}`} className="flex items-center gap-2 text-[11px]">
+                <li key={c.id || `${c.kind}_${c.label}_${idx}`} className="flex items-center gap-2 text-[11px]">
                   {/* 渠道品牌字 chip (替代 emoji) */}
                   <span
                     className={`inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-sm text-[10px] font-bold ${chip.bg} ${chip.text}`}
@@ -3890,16 +4937,18 @@ function BrandInsightCardRow({
                       <button
                         type="button"
                         onClick={() => onAdoptChannel(realIdx)}
+                        disabled={Boolean(channelSavingId)}
                         title="采纳"
-                        className="inline-flex items-center justify-center rounded p-0.5 text-emerald-600 hover:bg-emerald-50 transition-colors"
+                        className="inline-flex items-center justify-center rounded p-0.5 text-emerald-600 hover:bg-emerald-50 disabled:opacity-40 transition-colors"
                       >
-                        <CheckCircle2 size={12} />
+                        {saving ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
                       </button>
                       <button
                         type="button"
                         onClick={() => onExcludeChannel(realIdx)}
+                        disabled={Boolean(channelSavingId)}
                         title="排除"
-                        className="inline-flex items-center justify-center rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+                        className="inline-flex items-center justify-center rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 transition-colors"
                       >
                         <X size={12} />
                       </button>
@@ -3911,6 +4960,27 @@ function BrandInsightCardRow({
               );
             })}
         </ul>
+        {excludedChannels.length > 0 && (
+          <div className="mt-2 border-t border-slate-100 pt-2">
+            <p className="text-[10px] font-bold text-slate-400">已排除 · 可恢复</p>
+            <div className="mt-1 flex flex-wrap gap-1">
+              {excludedChannels.map((channel) => {
+                const realIndex = channels.indexOf(channel);
+                return (
+                  <button
+                    key={channel.id}
+                    type="button"
+                    onClick={() => onRestoreChannel(realIndex)}
+                    disabled={Boolean(channelSavingId)}
+                    className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-500 hover:bg-white disabled:opacity-40"
+                  >
+                    恢复 {channel.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </article>
     </div>
   );

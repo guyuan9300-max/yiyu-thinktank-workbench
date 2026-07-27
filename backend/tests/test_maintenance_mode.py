@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -11,7 +10,8 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 import app.main as app_main  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.services.sandbox_registry import activate_sandbox, create_sandbox, set_active_sandbox_setting  # noqa: E402
+from app.services.sandbox_registry import activate_sandbox, create_sandbox  # noqa: E402
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 BASE_URL = "http://127.0.0.1:47830"
@@ -24,17 +24,7 @@ def make_client(tmp_path: Path) -> TestClient:
     return client
 
 
-def seed_cloud_session(client: TestClient) -> None:
-    user_payload = {
-        "id": "user_admin",
-        "organizationId": "org_yiyu_default",
-        "organizationName": "益语智库",
-        "email": "admin@example.com",
-        "fullName": "管理员",
-        "primaryRole": "admin",
-        "accountStatus": "approved",
-        "membershipStatus": "approved",
-    }
+def seed_cloud_session(client: TestClient) -> str:
     state = client.app.state.app_state
     sandbox = create_sandbox(state.db, kind="organization", name="益语智库", cloud_api_url=BASE_URL)
     state.db.execute(
@@ -43,9 +33,18 @@ def seed_cloud_session(client: TestClient) -> None:
     )
     activate_sandbox(state.db, sandbox.id)
     state.cloud_api_url = BASE_URL
-    set_active_sandbox_setting(state.db, "cloud_api_url", BASE_URL)
-    set_active_sandbox_setting(state.db, "cloud_access_token", "token_admin")
-    set_active_sandbox_setting(state.db, "cloud_session_user", json.dumps(user_payload, ensure_ascii=False))
+    bind_verified_organization_identity(
+        client,
+        sandbox.id,
+        organization_id="org_yiyu_default",
+        organization_name="益语智库",
+        cloud_instance_id="cli_yiyu_default",
+        user_id="user_admin",
+        full_name="管理员",
+        access_token="token_admin",
+        primary_role="admin",
+    )
+    return sandbox.id
 
 
 def test_local_maintenance_mode_requires_cloud_session(tmp_path: Path) -> None:
@@ -127,23 +126,17 @@ def test_local_maintenance_mode_enter_and_exit_are_session_local(tmp_path: Path,
 
 def test_local_maintenance_mode_allows_yiyu_member_when_cloud_still_uses_old_admin_gate(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path)
-    seed_cloud_session(client)
-    set_active_sandbox_setting(
-        client.app.state.app_state.db,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": "user_member",
-                "organizationId": "org_yiyu_default",
-                "organizationName": "益语智库",
-                "email": "member@example.com",
-                "fullName": "益语成员",
-                "primaryRole": "employee",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+    sandbox_id = seed_cloud_session(client)
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id="org_yiyu_default",
+        organization_name="益语智库",
+        cloud_instance_id="cli_yiyu_default",
+        user_id="user_member",
+        full_name="益语成员",
+        access_token="token_admin",
+        primary_role="employee",
     )
 
     def fake_request(method: str, url: str, json=None, headers=None, timeout=None):

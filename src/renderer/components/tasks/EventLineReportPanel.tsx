@@ -18,11 +18,21 @@ import type {
   EventLineReportSnapshot,
   EventLineReportAttachment,
   EventLineActivity,
+  EventLineTaskCandidate,
   EventLineTimelineNode as BackendEventLineTimelineNode,
   EventLineTimelineNodeKind as BackendEventLineTimelineNodeKind,
   Task,
 } from '../../../shared/types.js';
-import { getEventLineReportSnapshot, getOrgModelProfile, updateEventLine, getEventLineTimelineNarrative, regenerateEventLineTimelineNarrative } from '../../lib/api.js';
+import {
+  getEventLineReportSnapshot,
+  getEventLineTaskCandidates,
+  getOrgModelProfile,
+  linkTaskToEventLine,
+  setEventLineTaskMilestone,
+  updateEventLine,
+  getEventLineTimelineNarrative,
+  regenerateEventLineTimelineNarrative,
+} from '../../lib/api.js';
 import type { EventLineTimelineNarrative, EventLineNarrativeNode } from '../../../shared/types';
 
 /* ------------------------------------------------------------------ */
@@ -97,6 +107,7 @@ type PreviewModel = {
 type EventLineMaterialGroupKey = 'core' | 'review' | 'supplement' | 'system';
 type EventLineMaterialTabKey = EventLineMaterialGroupKey | 'gaps';
 type EventLineMaterialBundleKind = 'task' | 'activity' | 'loose' | 'system';
+type EventLineWorkspaceSection = 'context' | 'milestones' | 'evidence' | 'timeline' | 'blueprint' | 'report';
 
 type EventLineMaterialAttachmentGroup = {
   id: string;
@@ -429,7 +440,7 @@ function isSystemTraceActivity(activity: EditableActivity) {
   const summary = previewActivitySummary(activity);
   const text = `${title} ${summary}`;
   if (isBootstrapActivity(activity) || isAttachmentUploadTrace(activity)) return true;
-  if (eventType === 'updated' || eventType === 'created') return true;
+  if (eventType === 'updated' || eventType === 'created' || eventType === 'report_export') return true;
   if (SYSTEM_TRACE_KEYWORDS.test(text)) return true;
   return false;
 }
@@ -1568,12 +1579,11 @@ type Props = {
   eventLineId: string;
   backendBaseUrl: string;
   onClose: () => void;
-  onExportWord: (draft: ReportDraft) => void;
   /** 切换到 R0~R3 "AI 主理人"完整报告流程（关本面板 → 开 AI 报告 Modal）。 */
   onOpenAIReport?: (target: { eventLineName: string; clientName: string }) => void;
 };
 
-export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onClose, onExportWord, onOpenAIReport }: Props) {
+export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onClose, onOpenAIReport }: Props) {
   const [snapshot, setSnapshot] = useState<EventLineReportSnapshot | null>(null);
   const [organizationName, setOrganizationName] = useState('');
   const [exportProgress, setExportProgress] = useState<{ stage: string; detail: string } | null>(null);
@@ -1588,7 +1598,13 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
   const [imagesExpandedActivities, setImagesExpandedActivities] = useState<Set<string>>(new Set());
   const [showSystemTraces, setShowSystemTraces] = useState(false);
   const [viewMode, setViewMode] = useState<'timeline' | 'tasks' | 'report'>('timeline');
+  const [activeWorkspaceSection, setActiveWorkspaceSection] = useState<EventLineWorkspaceSection>('timeline');
   const [activeMaterialTab, setActiveMaterialTab] = useState<EventLineMaterialTabKey>('core');
+  const [taskCandidateQuery, setTaskCandidateQuery] = useState('');
+  const [taskCandidates, setTaskCandidates] = useState<EventLineTaskCandidate[]>([]);
+  const [taskCandidatesLoading, setTaskCandidatesLoading] = useState(false);
+  const [taskMutationId, setTaskMutationId] = useState('');
+  const [taskMutationError, setTaskMutationError] = useState<string | null>(null);
 
   /* Track which attachments are expanded (legacy, kept for export) */
   const [expandedAttachments, setExpandedAttachments] = useState<Set<string>>(new Set());
@@ -1677,7 +1693,12 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
     setExpandedAttachments(new Set());
     setShowSystemTraces(false);
     setViewMode('timeline');
+    setActiveWorkspaceSection('timeline');
     setActiveMaterialTab('core');
+    setTaskCandidateQuery('');
+    setTaskCandidates([]);
+    setTaskMutationId('');
+    setTaskMutationError(null);
   }, [eventLineId]);
 
   // S4.3 fix: 切事件线时, 旧 loadSnapshot 请求可能在新 eventLineId 已生效后才返回,
@@ -1740,6 +1761,77 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
   useEffect(() => {
     void loadSnapshot();
   }, [loadSnapshot]);
+
+  const loadTaskCandidates = useCallback(async () => {
+    setTaskCandidatesLoading(true);
+    setTaskMutationError(null);
+    try {
+      setTaskCandidates(await getEventLineTaskCandidates(eventLineId, {
+        q: taskCandidateQuery,
+        scope: 'client',
+        limit: 40,
+      }));
+    } catch (err) {
+      setTaskMutationError(err instanceof Error ? err.message : '任务候选加载失败');
+    } finally {
+      setTaskCandidatesLoading(false);
+    }
+  }, [eventLineId, taskCandidateQuery]);
+
+  useEffect(() => {
+    if (activeWorkspaceSection === 'milestones') {
+      void loadTaskCandidates();
+    }
+  }, [activeWorkspaceSection, loadTaskCandidates]);
+
+  const handleLinkTaskCandidate = async (candidate: EventLineTaskCandidate) => {
+    if (!snapshot || taskMutationId) return;
+    const authoritativeEventLineId = snapshot.eventLine.cloudId || snapshot.eventLine.id;
+    const allowReassign = Boolean(
+      candidate.eventLineId
+      && candidate.eventLineId !== eventLineId
+      && candidate.eventLineId !== authoritativeEventLineId,
+    );
+    if (allowReassign && !window.confirm(`任务已关联“${candidate.eventLineName || '其他事件线'}”，确认改挂到当前事件线？`)) {
+      return;
+    }
+    setTaskMutationId(candidate.id);
+    setTaskMutationError(null);
+    try {
+      await linkTaskToEventLine(
+        eventLineId,
+        candidate.id,
+        snapshot.eventLine.updatedAt,
+        allowReassign,
+      );
+      await loadSnapshot({ silent: true });
+      await loadTaskCandidates();
+    } catch (err) {
+      setTaskMutationError(err instanceof Error ? err.message : '任务关联失败');
+    } finally {
+      setTaskMutationId('');
+    }
+  };
+
+  const handleToggleTaskMilestone = async (task: Task, isMilestone: boolean) => {
+    if (!snapshot || taskMutationId) return;
+    setTaskMutationId(task.id);
+    setTaskMutationError(null);
+    try {
+      await setEventLineTaskMilestone(
+        eventLineId,
+        task.id,
+        !isMilestone,
+        snapshot.eventLine.updatedAt,
+      );
+      await loadSnapshot({ silent: true });
+      await loadTaskCandidates();
+    } catch (err) {
+      setTaskMutationError(err instanceof Error ? err.message : '里程碑更新失败');
+    } finally {
+      setTaskMutationId('');
+    }
+  };
 
   const visibleActivities = useMemo(() => (draft?.activities ?? []).filter((a) => !a.hidden), [draft]);
 
@@ -2150,13 +2242,26 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(exportDraft),
                   });
-                  if (!response.ok) throw new Error(`导出失败 (${response.status})`);
+                  if (!response.ok) {
+                    const errorPayload = await response.json().catch(() => null);
+                    const detail = typeof errorPayload?.detail === 'string'
+                      ? errorPayload.detail
+                      : typeof errorPayload?.detail?.message === 'string'
+                        ? errorPayload.detail.message
+                        : '';
+                    throw new Error(detail || `导出失败 (${response.status})`);
+                  }
                   const result = await response.json();
-                  if (!result.filePath) throw new Error('后端未返回文件路径');
+                  if (!result.filePath || !result.exportReceiptId || !result.outputSha256) {
+                    throw new Error('导出回执不完整，请重试');
+                  }
                   setExportProgress({ stage: '保存文件...', detail: '文档已生成，请选择保存位置' });
                   const saved = await window.yiyuWorkbench?.saveFileAs(result.filePath, result.fileName);
                   if (saved) {
-                    setExportProgress({ stage: '导出成功', detail: `已保存到 ${saved}` });
+                    setExportProgress({
+                      stage: '导出成功',
+                      detail: `已保存到 ${saved} · 回执 ${result.exportReceiptId}`,
+                    });
                     setTimeout(() => setExportProgress(null), 2000);
                   } else {
                     setExportProgress(null);
@@ -2289,24 +2394,32 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
         <div className="flex-1 overflow-y-scroll px-7 py-5" style={{ scrollbarGutter: 'stable' }}>
           {/* Tab 切换 · 周复盘同款极简下划线 */}
           <div className="mb-6 flex items-center justify-between gap-3 border-b border-gray-100">
-            <div className="flex items-center gap-8">
+            <div className="flex items-center gap-5 overflow-x-auto">
               {([
-                { id: 'timeline' as const, label: '主线还原' },
-                { id: 'tasks' as const, label: '按任务查看' },
-                { id: 'report' as const, label: '报告导出' },
+                { id: 'context' as const, label: '目标与背景', mode: 'tasks' as const },
+                { id: 'milestones' as const, label: '里程碑确定', mode: 'tasks' as const },
+                { id: 'evidence' as const, label: '证据补充', mode: 'tasks' as const },
+                { id: 'timeline' as const, label: '主线还原', mode: 'timeline' as const },
+                { id: 'blueprint' as const, label: '报告骨架', mode: 'report' as const },
+                { id: 'report' as const, label: '项目报告', mode: 'report' as const },
               ]).map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setViewMode(tab.id)}
+                  onClick={() => {
+                    setActiveWorkspaceSection(tab.id);
+                    setViewMode(tab.mode);
+                    if (tab.id === 'context') setActiveMaterialTab('core');
+                    if (tab.id === 'evidence') setActiveMaterialTab('supplement');
+                  }}
                   className={`relative pb-3 text-[13px] tracking-wide transition-colors whitespace-nowrap ${
-                    viewMode === tab.id
+                    activeWorkspaceSection === tab.id
                       ? 'text-gray-900 font-semibold'
                       : 'text-gray-400 font-medium hover:text-gray-700'
                   }`}
                 >
                   {tab.label}
-                  {viewMode === tab.id && (
+                  {activeWorkspaceSection === tab.id && (
                     <span className="absolute bottom-[-1px] left-0 w-full h-[1.5px] bg-gray-900" />
                   )}
                 </button>
@@ -2515,14 +2628,21 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                 <div className="mt-6 flex items-center justify-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setViewMode('tasks')}
+                    onClick={() => {
+                      setActiveWorkspaceSection('evidence');
+                      setActiveMaterialTab('supplement');
+                      setViewMode('tasks');
+                    }}
                     className="inline-flex items-center rounded-md border border-gray-200 bg-white px-3.5 py-1.5 text-[12px] font-medium text-gray-700 transition hover:border-gray-300 hover:bg-gray-50"
                   >
                     去补充素材
                   </button>
                   <button
                     type="button"
-                    onClick={() => setViewMode('timeline')}
+                    onClick={() => {
+                      setActiveWorkspaceSection('timeline');
+                      setViewMode('timeline');
+                    }}
                     className="inline-flex items-center rounded-md bg-gray-900 px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-gray-700"
                   >
                     去生成主线还原
@@ -2536,6 +2656,113 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
 
           {viewMode === 'tasks' && materialModel ? (
             <div className="space-y-6">
+              {activeWorkspaceSection === 'milestones' && (
+                <section className="rounded-xl border border-gray-200 bg-white p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-[13px] font-semibold text-gray-900">正式关联与人工里程碑</h3>
+                      <p className="mt-1 text-[11px] text-gray-500">
+                        候选仅来自当前项目；关联和里程碑均由组织云命令确认。
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={taskCandidateQuery}
+                        onChange={(event) => setTaskCandidateQuery(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') void loadTaskCandidates();
+                        }}
+                        placeholder="搜索任务"
+                        className="w-48 rounded-md border border-gray-200 px-3 py-1.5 text-[12px] outline-none focus:border-gray-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void loadTaskCandidates()}
+                        disabled={taskCandidatesLoading}
+                        className="rounded-md bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
+                      >
+                        {taskCandidatesLoading ? '查询中' : '查询'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {taskMutationError && (
+                    <p className="mt-3 rounded-md bg-rose-50 px-3 py-2 text-[11px] text-rose-700">
+                      {taskMutationError}
+                    </p>
+                  )}
+
+                  <div className="mt-4 space-y-2">
+                    {taskCandidates.map((candidate) => {
+                      const authoritativeEventLineId = snapshot.eventLine.cloudId || snapshot.eventLine.id;
+                      const linkedHere = (
+                        candidate.eventLineId === eventLineId
+                        || candidate.eventLineId === authoritativeEventLineId
+                      );
+                      const linkedTask = draft.tasks.find((task) => task.id === candidate.id);
+                      const isMilestone = linkedTask
+                        ? draft.activities.some(
+                            (activity) => (
+                              activity.sourceType === 'task_activity'
+                              && activity.sourceId === linkedTask.id
+                              && Boolean(activity.isKey)
+                            ),
+                          )
+                        : false;
+                      return (
+                        <div
+                          key={candidate.id}
+                          className="flex items-center justify-between gap-4 rounded-lg border border-gray-100 px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-[12.5px] font-medium text-gray-900">{candidate.title}</p>
+                            <p className="mt-0.5 text-[10.5px] text-gray-400">
+                              {candidate.eventLineName
+                                ? `已关联：${candidate.eventLineName}`
+                                : '尚未关联事件线'}
+                            </p>
+                          </div>
+                          {linkedHere && linkedTask ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleTaskMilestone(linkedTask, isMilestone)}
+                              disabled={taskMutationId === candidate.id}
+                              className={`shrink-0 rounded-md px-3 py-1.5 text-[11px] font-medium ${
+                                isMilestone
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-gray-100 text-gray-700'
+                              } disabled:opacity-50`}
+                            >
+                              {taskMutationId === candidate.id
+                                ? '更新中'
+                                : isMilestone
+                                  ? '取消里程碑'
+                                  : '设为里程碑'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleLinkTaskCandidate(candidate)}
+                              disabled={taskMutationId === candidate.id}
+                              className="shrink-0 rounded-md bg-gray-900 px-3 py-1.5 text-[11px] font-medium text-white disabled:opacity-50"
+                            >
+                              {taskMutationId === candidate.id
+                                ? '关联中'
+                                : candidate.eventLineId
+                                  ? '确认改挂'
+                                  : '正式关联'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!taskCandidatesLoading && taskCandidates.length === 0 && (
+                      <p className="py-5 text-center text-[11px] text-gray-400">当前项目没有可见任务候选</p>
+                    )}
+                  </div>
+                </section>
+              )}
+
               {/* 5 个分类 · 极简下划线 tab + 旁边显示当前数 */}
               <div className="flex items-center gap-7 border-b border-gray-100">
                 {(['core', 'review', 'supplement', 'system', 'gaps'] as EventLineMaterialTabKey[]).map((tab) => {

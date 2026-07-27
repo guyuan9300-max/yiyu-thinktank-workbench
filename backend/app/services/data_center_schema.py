@@ -156,3 +156,45 @@ def ensure_data_center_schema(db: Database) -> dict[str, object]:
         errors=errors,
         permissionDiagnostics=_permission_diagnostics(db),
     ).model_dump(mode="json")
+
+
+def inspect_data_center_schema(db: Database) -> dict[str, object]:
+    """Return schema health using read-only metadata queries.
+
+    This is intentionally separate from bootstrap.  A health/status request
+    must never turn into a hidden migration merely because an AI-generated or
+    legacy call path reached it first.
+    """
+
+    from app.services.runtime_schema_contracts import (
+        DATA_CENTER_FOUNDATION_SCHEMA,
+        RuntimeSchemaContractError,
+        require_runtime_schema_contract,
+    )
+
+    required_tables = tuple(DATA_CENTER_FOUNDATION_SCHEMA.tables)
+    present = sorted(table for table in required_tables if _table_exists(db, table))
+    missing = sorted(set(required_tables) - set(present))
+    errors: list[str] = []
+    try:
+        require_runtime_schema_contract(db, DATA_CENTER_FOUNDATION_SCHEMA)
+    except RuntimeSchemaContractError as exc:
+        errors.append(str(exc))
+    return DataCenterSchemaStatusRecord(
+        generatedAt=_now_iso(),
+        ensuredTables=present,
+        missingTables=missing,
+        errors=errors,
+        permissionDiagnostics=_permission_diagnostics(db),
+    ).model_dump(mode="json")
+
+
+def require_data_center_foundation_schema(db: Database) -> None:
+    """Fail closed when the shared data-center foundation was not bootstrapped."""
+
+    from app.services.runtime_schema_contracts import (
+        DATA_CENTER_FOUNDATION_SCHEMA,
+        require_runtime_schema_contract,
+    )
+
+    require_runtime_schema_contract(db, DATA_CENTER_FOUNDATION_SCHEMA)

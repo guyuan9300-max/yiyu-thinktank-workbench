@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "rootDir": "src",
+    "outDir": "tmp/smart-task-tests"
+  },
+  "include": [
+    "src/shared/smartTaskDraft.ts",
+    "src/shared/smartTaskDraft.test.ts",
+    "src/shared/smartTaskExtractionProposal.ts",
+    "src/shared/smartTaskExtractionProposal.test.ts",
+    "src/shared/batchTaskParse.ts",
+    "src/shared/batchTaskParse.test.ts",
+    "src/shared/smartTaskDocument.ts",
+    "src/shared/smartTaskDocument.test.ts",
+    "src/shared/dataCenterContextSnapshot.ts",
+    "src/shared/dataCenterContextSnapshot.test.ts"
+  ],
+  "exclude": []
+}

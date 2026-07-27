@@ -77,12 +77,14 @@ _AMOUNT_PATTERN: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-# 日期：YYYY-MM-DD / YYYY年M月D日 / YYYY年M月 / M月D日
+# 日期：YYYY-MM-DD / YYYY年M月D日 / YYYY年M月 / M月D日。
+# 中文正式材料常在数字与“年/月/日”之间留空格；这些空格只是排版，不能
+# 导致事实层漏掉明确日期。
 _DATE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?P<date>"
-    r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?"
-    r"|\d{4}[-/年]\d{1,2}月?"
-    r"|\d{1,2}月\d{1,2}日"
+    r"\d{4}\s*(?:[-/]\s*|年\s*)\d{1,2}\s*(?:[-/]\s*|月\s*)\d{1,2}\s*日?"
+    r"|\d{4}\s*(?:[-/]\s*|年\s*)\d{1,2}\s*月?"
+    r"|\d{1,2}\s*月\s*\d{1,2}\s*日"
     r")"
 )
 
@@ -100,6 +102,18 @@ _CHINESE_SURNAMES: Final[str] = (
 _PERSON_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?P<name>[" + _CHINESE_SURNAMES + r"][一-龥]{0,2}?)"
     r"(?P<title>总监|总裁|总经理|董事长|经理|老板|老师|教授|总|工|CEO|CTO|CFO|COO)"
+)
+
+# 正式项目材料里的姓名通常不是“张总”，而是由明确职责标签引出，例如
+# “项目负责人：林晓岚”。这类结构比自由文本中的裸姓名更确定，可以在不
+# 依赖异步 LLM 的情况下安全沉淀。仅接受有限职责标签 + 常见姓氏 + 2~4 字
+# 中文姓名，避免把普通句子误判成人名。
+_ROLE_PERSON_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?P<role>项目负责人|财务负责人|课程负责人|执行负责人|业务负责人|"
+    r"部门负责人|总负责人|负责人|联系人|主理人|项目经理)"
+    r"\s*[：:]\s*"
+    r"(?P<name>[" + _CHINESE_SURNAMES + r"][一-龥]{1,3})"
+    r"(?=[，,。；;、\s]|$)"
 )
 
 # 公司后缀：1-15 个汉字/字母/数字 + 后缀。长后缀优先（科技有限公司 > 有限公司 > 公司）。
@@ -220,6 +234,31 @@ def extract_persons_by_title(text: str) -> list[ExtractedEntity]:
     return out
 
 
+def extract_persons_by_role_label(text: str) -> list[ExtractedEntity]:
+    """抽取由明确职责标签引出的中文姓名。"""
+
+    out: list[ExtractedEntity] = []
+    seen_names: set[str] = set()
+    for match in _ROLE_PERSON_PATTERN.finditer(text):
+        name = match.group("name")
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        out.append(
+            ExtractedEntity(
+                entity_type="person",
+                text=name,
+                normalized_name=name,
+                display_name=name,
+                confidence=0.95,
+                position_start=match.start("name"),
+                position_end=match.end("name"),
+                attributes={"role": match.group("role")},
+            )
+        )
+    return out
+
+
 def extract_companies_by_suffix(text: str) -> list[ExtractedEntity]:
     """规则层 company 抽取：识别"名+后缀"（XX 科技 / XX 公司 / XX 集团）。
 
@@ -258,11 +297,12 @@ def extract_companies_by_suffix(text: str) -> list[ExtractedEntity]:
 
 
 def extract_by_rules(text: str) -> list[ExtractedEntity]:
-    """规则层一站式：amount + date + person(称谓) + company(后缀)。"""
+    """规则层一站式：amount + date + person(称谓/职责标签) + company。"""
     return [
         *extract_amounts(text),
         *extract_dates(text),
         *extract_persons_by_title(text),
+        *extract_persons_by_role_label(text),
         *extract_companies_by_suffix(text),
     ]
 
@@ -410,6 +450,7 @@ __all__ = [
     "extract_companies_by_suffix",
     "extract_dates",
     "extract_entities_from_chunk",
+    "extract_persons_by_role_label",
     "extract_persons_by_title",
     "merge_extractions",
     "parse_llm_output",

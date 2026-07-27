@@ -12,7 +12,24 @@
  *   alertWithLog('某操作失败');                       // 弹窗 + 上报
  */
 
-const CLIENT_ERROR_ENDPOINT = 'http://127.0.0.1:47829/api/v1/system/client-error';
+function currentClientErrorEndpoint(): string | null {
+  if (typeof window === 'undefined') return null;
+  const rawBaseUrl = String(window.yiyuWorkbench?.backendBaseUrl || '').trim();
+  try {
+    const parsed = new URL(rawBaseUrl);
+    if (
+      parsed.protocol !== 'http:'
+      || !['127.0.0.1', 'localhost'].includes(parsed.hostname)
+      || parsed.username
+      || parsed.password
+    ) {
+      return null;
+    }
+    return `${parsed.origin}/api/v1/system/client-error`;
+  } catch {
+    return null;
+  }
+}
 
 export type ClientErrorLevel = 'error' | 'warn';
 
@@ -40,12 +57,16 @@ export function reportClientError(
       extra: options?.extra,
     };
     const body = JSON.stringify(payload);
+    const endpoint = currentClientErrorEndpoint();
+    // Missing/invalid runtime authority must fail closed. Never guess the
+    // production DEV port from a renderer that may belong to an isolated lab.
+    if (!endpoint) return;
     // sendBeacon 优先 (浏览器卸载时也能送达); 失败 / 不支持时降级到 fetch keepalive.
     if (typeof navigator !== 'undefined' && 'sendBeacon' in navigator) {
       const blob = new Blob([body], { type: 'application/json' });
-      if (navigator.sendBeacon(CLIENT_ERROR_ENDPOINT, blob)) return;
+      if (navigator.sendBeacon(endpoint, blob)) return;
     }
-    void fetch(CLIENT_ERROR_ENDPOINT, {
+    void fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,

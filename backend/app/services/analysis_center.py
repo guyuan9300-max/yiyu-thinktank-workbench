@@ -10,6 +10,10 @@ from typing import Any
 from uuid import uuid4
 
 from app.db import Database, from_json, to_json
+from app.services.judgment_projection_authority import (
+    current_context_pack_predicate,
+    current_judgment_version_predicate,
+)
 from app.services.async_job_scope import (
     AsyncJobScopeError,
     load_persisted_job_workspace_context,
@@ -188,6 +192,11 @@ _INTENT_SCOPE_ORDER: dict[AnalysisIntentProfile, tuple[AnalysisScopeType, ...]] 
     "client_overview": ("client", "module", "flow", "event_line"),
     "dna_summary": ("client", "module", "flow", "event_line"),
     "strategic_cockpit": ("client", "event_line", "module", "flow"),
+    # 页面上下文使用独立意图名，但仍必须通过同一条判断/上下文解析主干。
+    # 细粒度页面优先读取自身范围，再逐级退回相邻结构与客户背景。
+    "event_line_progress": ("event_line", "flow", "module", "client"),
+    "module_focus": ("module", "flow", "event_line", "client"),
+    "flow_execution": ("flow", "module", "event_line", "client"),
 }
 
 _SCOPE_GRANULARITY: dict[AnalysisScopeType, int] = {
@@ -1165,7 +1174,11 @@ def list_theme_clusters(
         params.append(scope_id)
     params.append(limit)
     query = f"SELECT * FROM theme_clusters WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?"
-    return [_build_theme_cluster_record(row) for row in db.fetchall(query, tuple(params))]
+    return [
+        record
+        for record in (_build_theme_cluster_record(row) for row in db.fetchall(query, tuple(params)))
+        if _analysis_record_sources_readable(db, client_id, record)
+    ]
 
 
 def list_conflict_groups(
@@ -1185,7 +1198,11 @@ def list_conflict_groups(
         params.append(scope_id)
     params.append(limit)
     query = f"SELECT * FROM conflict_groups WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?"
-    return [_build_conflict_group_record(row) for row in db.fetchall(query, tuple(params))]
+    return [
+        record
+        for record in (_build_conflict_group_record(row) for row in db.fetchall(query, tuple(params)))
+        if _analysis_record_sources_readable(db, client_id, record)
+    ]
 
 
 def list_open_questions(
@@ -1205,7 +1222,11 @@ def list_open_questions(
         params.append(scope_id)
     params.append(limit)
     query = f"SELECT * FROM open_questions WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?"
-    return [_build_open_question_record(row) for row in db.fetchall(query, tuple(params))]
+    return [
+        record
+        for record in (_build_open_question_record(row) for row in db.fetchall(query, tuple(params)))
+        if _analysis_record_sources_readable(db, client_id, record)
+    ]
 
 
 def list_judgment_versions(
@@ -1217,7 +1238,7 @@ def list_judgment_versions(
     minimum_authority: AnalysisAuthorityLevel = "fallback",
     include_fallback: bool = True,
 ) -> list[JudgmentVersionRecord]:
-    clauses = ["client_id = ?"]
+    clauses = ["client_id = ?", current_judgment_version_predicate("judgment_versions")]
     params: list[Any] = [client_id]
     if target_type:
         clauses.append("target_type = ?")
@@ -1242,12 +1263,151 @@ def list_judgment_versions(
         FROM judgment_versions
         WHERE {' AND '.join(clauses)}
         ORDER BY
-            CASE WHEN COALESCE(invalidated_by, '') = '' THEN 0 ELSE 1 END ASC,
             {authority_clause} DESC,
             updated_at DESC
         LIMIT ?
     """
-    return [_build_judgment_version_record(row) for row in db.fetchall(query, tuple(params))]
+    return [
+        record
+        for record in (_build_judgment_version_record(row) for row in db.fetchall(query, tuple(params)))
+        if _analysis_record_sources_readable(db, client_id, record)
+    ]
+
+
+def _analysis_authorized_document_refs(db: Database, client_id: str) -> dict[str, set[str]]:
+    """当前分析中心可读取的资料底座。
+
+    分析中心是二次投影层，不能只相信 theme/judgment 自己的 current 状态；
+    只要它引用了资料、资料卡或证据卡，就必须回到当前 active + queryable
+    的 source_registry / documents / v2_documents 主线重新验票。
+    """
+
+    client = str(client_id or "").strip()
+    if not client:
+        return {"documents": set(), "v2_documents": set(), "cards": set(), "sources": set()}
+    try:
+        rows = db.fetchall(
+            """
+            SELECT d.id AS document_id,
+                   vd.id AS v2_document_id,
+                   dc.id AS card_id,
+                   sr.source_id AS source_id
+            FROM source_registry sr
+            JOIN v2_documents vd
+              ON vd.id = sr.raw_reference
+             AND vd.client_id = sr.client_id
+            JOIN documents d
+              ON d.id = vd.document_id
+             AND d.client_id = vd.client_id
+            LEFT JOIN knowledge_documents kd
+              ON kd.document_id = d.id
+             AND kd.client_id = d.client_id
+             AND COALESCE(kd.lifecycle_status, 'current') = 'current'
+            LEFT JOIN document_cards dc
+              ON dc.knowledge_document_id = kd.id
+            JOIN clients c
+              ON c.id = sr.client_id
+             AND c.sandbox_id = sr.sandbox_id
+            JOIN sandboxes s
+              ON s.id = c.sandbox_id
+            WHERE sr.client_id = ?
+              AND sr.status = 'active'
+              AND vd.lifecycle_status = 'active'
+              AND d.lifecycle_status = 'active'
+              AND vd.is_searchable = 1
+              AND d.is_searchable = 1
+              AND s.status = 'active'
+              AND COALESCE(sr.org_id, '') = COALESCE(s.organization_id, '')
+              AND COALESCE(vd.organization_id, '') = COALESCE(s.organization_id, '')
+              AND COALESCE(d.organization_id, '') = COALESCE(s.organization_id, '')
+            """,
+            (client,),
+        )
+    except Exception:
+        return {"documents": set(), "v2_documents": set(), "cards": set(), "sources": set()}
+    return {
+        "documents": {str(row["document_id"] or "") for row in rows if row["document_id"]},
+        "v2_documents": {str(row["v2_document_id"] or "") for row in rows if row["v2_document_id"]},
+        "cards": {str(row["card_id"] or "") for row in rows if row["card_id"]},
+        "sources": {str(row["source_id"] or "") for row in rows if row["source_id"]},
+    }
+
+
+def _document_card_id_from_evidence_source(value: str) -> str:
+    # document_finding 的 source_id 形如 "<document_card_id>:<finding-snippet>"。
+    return str(value or "").split(":", 1)[0].strip()
+
+
+def _evidence_cards_readable(db: Database, client_id: str, evidence_ids: list[str]) -> bool:
+    ids = sorted({str(item or "").strip() for item in evidence_ids if str(item or "").strip()})
+    if not ids:
+        return False
+    refs = _analysis_authorized_document_refs(db, client_id)
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        rows = db.fetchall(
+            f"""
+            SELECT id, source_type, source_id, source_ref, document_id
+            FROM evidence_cards
+            WHERE client_id = ? AND id IN ({placeholders})
+            """,
+            (client_id, *ids),
+        )
+    except Exception:
+        return False
+    if len(rows) != len(ids):
+        return False
+    for row in rows:
+        source_type = str(row["source_type"] or "").strip()
+        source_id = str(row["source_id"] or "").strip()
+        source_ref = str(row["source_ref"] or "").strip()
+        document_id = str(row["document_id"] or "").strip()
+        if document_id and document_id not in refs["documents"]:
+            return False
+        if source_type in {"document_card", "document_finding"}:
+            if _document_card_id_from_evidence_source(source_id) not in refs["cards"]:
+                return False
+        elif source_type in {"document", "v2_document", "source_registry"}:
+            candidates = {source_id, source_ref}
+            if source_type == "document" and not (candidates & refs["documents"]):
+                return False
+            if source_type == "v2_document" and not (candidates & refs["v2_documents"]):
+                return False
+            if source_type == "source_registry" and not (candidates & refs["sources"]):
+                return False
+    return True
+
+
+def _analysis_record_sources_readable(
+    db: Database,
+    client_id: str,
+    record: ThemeClusterRecord | ConflictGroupRecord | OpenQuestionRecord | JudgmentVersionRecord,
+) -> bool:
+    if isinstance(record, JudgmentVersionRecord):
+        if record.invalidatedBy or record.status in {"rejected", "superseded"}:
+            return False
+        if record.evidenceIds:
+            return _evidence_cards_readable(db, client_id, record.evidenceIds)
+        # judgment_versions is its own business authority.  A current judgment
+        # may be born from a conversation/review before it has evidence-card
+        # projections; do not confuse that with a stale secondary projection.
+        return record.authorityLevel in {"candidate", "approved"}
+    if getattr(record, "originType", "projection") == "human_override" and getattr(record, "qualityTier", "") == "reviewed":
+        return True
+    evidence_ids = list(getattr(record, "supportIds", []) or getattr(record, "evidenceIds", []) or [])
+    if evidence_ids:
+        return _evidence_cards_readable(db, client_id, evidence_ids)
+    scope_type = str(getattr(record, "scopeType", getattr(record, "targetType", "")) or "")
+    scope_id = str(getattr(record, "scopeId", getattr(record, "targetId", "")) or "")
+    if scope_type in {"document", "v2_document", "document_card"}:
+        refs = _analysis_authorized_document_refs(db, client_id)
+        if scope_type == "document":
+            return scope_id in refs["documents"]
+        if scope_type == "v2_document":
+            return scope_id in refs["v2_documents"]
+        return scope_id in refs["cards"]
+    # 没有证据链的旧 projection 不能继续作为当前可读结论。
+    return getattr(record, "originType", "projection") != "projection"
 
 
 def list_dna_deltas(db: Database, client_id: str, limit: int = 12) -> list[DnaDeltaRecord]:
@@ -2479,10 +2639,11 @@ def _sync_context_pack(
     if target_type != "client":
         evidence_ids = evidence_ids + _list_evidence_ids_by_scope(db, workspace.client.id, "client", workspace.client.id)
     current_row = db.fetchone(
-        """
+        f"""
         SELECT id
         FROM context_packs
         WHERE client_id = ? AND target_type = ? AND target_id = ? AND source_snapshot_hash = ?
+          AND {current_context_pack_predicate('context_packs')}
         ORDER BY updated_at DESC
         LIMIT 1
         """,
@@ -2492,7 +2653,7 @@ def _sync_context_pack(
         """
         SELECT id
         FROM context_packs
-        WHERE client_id = ? AND target_type = ? AND target_id = ? AND COALESCE(invalidated_by, '') = ''
+        WHERE client_id = ? AND target_type = ? AND target_id = ?
         ORDER BY updated_at DESC
         LIMIT 1
         """,
@@ -2717,10 +2878,11 @@ def _sync_judgment_versions(
         fallback=f"{workspace.client.name} 当前还处于资料与判断收束阶段。",
     )
     current_client_row = db.fetchone(
-        """
+        f"""
         SELECT id, version
         FROM judgment_versions
         WHERE client_id = ? AND target_type = 'client' AND target_id = ? AND topic = ? AND source_snapshot_hash = ?
+          AND {current_judgment_version_predicate('judgment_versions')}
         ORDER BY updated_at DESC
         LIMIT 1
         """,
@@ -2730,8 +2892,8 @@ def _sync_judgment_versions(
         """
         SELECT id, version
         FROM judgment_versions
-        WHERE client_id = ? AND target_type = 'client' AND target_id = ? AND topic = ? AND COALESCE(invalidated_by, '') = ''
-        ORDER BY updated_at DESC
+        WHERE client_id = ? AND target_type = 'client' AND target_id = ? AND topic = ?
+        ORDER BY version DESC, updated_at DESC
         LIMIT 1
         """,
         (workspace.client.id, workspace.client.id, "client_overview"),
@@ -2781,10 +2943,11 @@ def _sync_judgment_versions(
             fallback=f"{group['name']} 当前还缺少稳定的事件线判断。",
         )
         current_row = db.fetchone(
-            """
+            f"""
             SELECT id, version
             FROM judgment_versions
             WHERE client_id = ? AND target_type = 'event_line' AND target_id = ? AND topic = ? AND source_snapshot_hash = ?
+              AND {current_judgment_version_predicate('judgment_versions')}
             ORDER BY updated_at DESC
             LIMIT 1
             """,
@@ -2794,8 +2957,8 @@ def _sync_judgment_versions(
             """
             SELECT id, version
             FROM judgment_versions
-            WHERE client_id = ? AND target_type = 'event_line' AND target_id = ? AND topic = ? AND COALESCE(invalidated_by, '') = ''
-            ORDER BY updated_at DESC
+            WHERE client_id = ? AND target_type = 'event_line' AND target_id = ? AND topic = ?
+            ORDER BY version DESC, updated_at DESC
             LIMIT 1
             """,
             (workspace.client.id, event_line_id, group["name"]),

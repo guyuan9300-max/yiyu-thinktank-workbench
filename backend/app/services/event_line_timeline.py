@@ -106,7 +106,12 @@ def _is_system_activity(activity: dict[str, Any]) -> bool:
     metadata = _metadata(activity)
     event_type = _text(metadata.get("eventType") or metadata.get("event_type")).lower()
     text = f"{_activity_title(activity)} {_activity_summary(activity)}"
-    return event_type in {"updated", "attachment_uploaded", "event_line_updated"} or bool(_SYSTEM_RE.search(text))
+    return event_type in {
+        "updated",
+        "attachment_uploaded",
+        "event_line_updated",
+        "report_export",
+    } or bool(_SYSTEM_RE.search(text))
 
 
 def _is_test_attachment(attachment: dict[str, Any]) -> bool:

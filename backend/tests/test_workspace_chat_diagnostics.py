@@ -9,6 +9,12 @@ from fastapi.testclient import TestClient
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.main import create_app
+from app.services.derived_projection_access import (
+    SOURCE_GROUNDED_PURPOSE,
+    chat_message_projection_dependency,
+    replace_projection_dependencies_in_transaction,
+)
+from app.services.source_registry_store import register_source
 from app.services.workspace_chat_diagnostics import build_workspace_chat_diagnostics
 
 
@@ -189,3 +195,104 @@ def test_system_failure_with_kernel_evidence_is_not_zero_evidence(tmp_path: Path
     assert retrieval["zeroEvidenceCount"] == 0
     assert retrieval["selectedEvidenceCountTotal"] == 2
     assert result["systemFailureRate"] == 1.0
+
+
+def test_diagnostics_excludes_revoked_exact_dependency_samples(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    client_id = create_test_client_record(client)
+    db = client.app.state.app_state.db
+    scope = db.fetchone(
+        """
+        SELECT c.sandbox_id, COALESCE(s.organization_id, '') AS organization_id
+        FROM clients c JOIN sandboxes s ON s.id = c.sandbox_id
+        WHERE c.id = ?
+        """,
+        (client_id,),
+    )
+    assert scope is not None
+    sandbox_id = str(scope["sandbox_id"])
+    organization_id = str(scope["organization_id"] or "")
+    db.execute(
+        """
+        INSERT INTO documents(
+            id, client_id, title, path, kind, source, excerpt, tags_json, created_at,
+            organization_id, owner_user_id, source_entity_type, source_entity_id,
+            visibility_scope, content_domain, lifecycle_status, is_searchable
+        ) VALUES('diag-document', ?, '诊断来源', '/tmp/diag.md', 'md', 'upload',
+                 '将被撤销的诊断样本来源', '[]', '2026-05-03T00:00:01', ?,
+                 'diagnostics-owner', 'document', 'diag-document',
+                 'project_public', 'work', 'active', 1)
+        """,
+        (client_id, organization_id),
+    )
+    db.execute(
+        """
+        INSERT INTO v2_documents(
+            id, client_id, document_id, original_path, managed_path, file_name, kind,
+            parse_status, preview_text, imported_at, updated_at, organization_id,
+            owner_user_id, source_entity_type, source_entity_id, visibility_scope,
+            content_domain, lifecycle_status, is_searchable
+        ) VALUES('diag-v2-document', ?, 'diag-document', '/tmp/diag.md', '/tmp/diag.md',
+                 'diag.md', 'md', 'ready', '将被撤销的诊断样本来源',
+                 '2026-05-03T00:00:01', '2026-05-03T00:00:01', ?,
+                 'diagnostics-owner', 'document', 'diag-document',
+                 'project_public', 'work', 'active', 1)
+        """,
+        (client_id, organization_id),
+    )
+    source_id = register_source(
+        db,
+        source_type="file_import",
+        source_channel="local_workspace",
+        source_owner="diagnostics-owner",
+        client_id=client_id,
+        user_id="diagnostics-owner",
+        org_id=organization_id,
+        sandbox_id=sandbox_id,
+        visibility_scope="project_public",
+        content="将被撤销的诊断样本来源",
+        source_role="file",
+        raw_reference="diag-v2-document",
+        strict_4_required=False,
+    )
+    seed_assistant_message(
+        client,
+        client_id,
+        suffix="01",
+        retrieval_summary={"kernelSelectedEvidenceCount": 9},
+        evidence=[],
+    )
+    db.run_in_transaction(
+        lambda connection: replace_projection_dependencies_in_transaction(
+            db,
+            connection,
+            projection_type="chat_message",
+            projection_id="msg_assistant_diag_01",
+            client_id=client_id,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+            authorized_at="2026-05-03T00:00:01",
+            source_dependencies=(source_id,),
+            authorization_purpose=SOURCE_GROUNDED_PURPOSE,
+            entity_dependencies=(
+                chat_message_projection_dependency(
+                    db,
+                    message_id="msg_user_diag_01",
+                    client_id=client_id,
+                ),
+            ),
+        )
+    )
+    db.execute(
+        """
+        UPDATE source_registry
+        SET status = 'revoked', lifecycle_version = lifecycle_version + 1
+        WHERE source_id = ?
+        """,
+        (source_id,),
+    )
+
+    retrieval = diagnostics_for(client, client_id)["breakdown"]["retrieval"]["details"]  # type: ignore[index]
+
+    assert retrieval["selectedEvidenceCountTotal"] == 0
+    assert retrieval["selectedEvidenceCountSources"] == {}

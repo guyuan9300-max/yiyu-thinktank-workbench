@@ -19,6 +19,14 @@ from app.services.evidence_quality_feedback import (
     get_human_quality_adjustment,
 )
 from app.services.evidence_quality import classify_evidence_quality
+from app.services.grounded_answer_truth import (
+    evidence_selection_slot_key,
+    is_original_file_evidence,
+    is_strict_original_file_prompt,
+    is_strict_source_grounding_prompt,
+    requires_exhaustive_evidence_coverage,
+    resolve_strict_document_allowlist,
+)
 from app.services.question_focus import (
     build_question_focus_frame,
     coverage_targets_for_focus,
@@ -34,6 +42,7 @@ class SelectedEvidenceAuditResult:
     decision_trace: list[EvidenceDecisionTraceRecord]
     selected_roles: list[SemanticSourceRole]
     unselected_high_priority_sources: list[dict[str, object]]
+    identity_conflict_document_ids: list[str]
 
 
 @dataclass
@@ -335,7 +344,8 @@ def _score_item(
 
 
 def _dedup_key(item: EvidenceItem) -> str:
-    return f"{item.documentId or ''}:{item.path or ''}:{_normalize(item.excerpt)[:120]}"
+    canonical_kind = str(item.canonicalKind or "unknown").strip().lower() or "unknown"
+    return f"{canonical_kind}:{item.documentId or ''}:{item.path or ''}:{_normalize(item.excerpt)[:120]}"
 
 
 def _build_decision_trace(
@@ -389,12 +399,36 @@ def select_answer_evidence_with_trace(
             decision_trace=[],
             selected_roles=[],
             unselected_high_priority_sources=[],
+            identity_conflict_document_ids=[],
         )
 
     focus_frame = build_question_focus_frame(prompt=prompt, route_decision=route_decision, page_context=page_context)
     # P2.15 V2(answer-reading-selection): question_focus_frame 仅保留为诊断字段，
     # 不再参与 workspace/chat 主回答供料扩充或排序。
     evidence_pool = list(evidence)
+    identity_kinds_by_document: dict[str, set[str]] = {}
+    for item in evidence_pool:
+        document_id = str(item.documentId or "").strip()
+        if not document_id:
+            continue
+        canonical_kind = str(item.canonicalKind or "unknown").strip().lower() or "unknown"
+        identity_kinds_by_document.setdefault(document_id, set()).add(canonical_kind)
+    identity_conflict_document_ids = sorted(
+        document_id
+        for document_id, canonical_kinds in identity_kinds_by_document.items()
+        if len(canonical_kinds) > 1
+    )
+    if identity_conflict_document_ids:
+        conflicted = set(identity_conflict_document_ids)
+        # Identity is an invariant over the full candidate pool.  Quarantine
+        # before scoring, top-N clipping, and de-duplication so a low-ranked
+        # conflicting representation cannot be hidden outside the window.
+        evidence_pool = [
+            item
+            for item in evidence_pool
+            if not str(item.documentId or "").strip()
+            or str(item.documentId or "").strip() not in conflicted
+        ]
     feedback_enabled = bool(
         db is not None
         and source_type
@@ -439,9 +473,15 @@ def select_answer_evidence_with_trace(
 
     selected: list[EvidenceItem] = []
     seen: set[str] = set()
+    occupied_slots: set[str] = set()
     # P2.14 FREEZE(answer-shaping-evidence-selection): selected_limit / max_per_doc 仍然是旧回答塑形半层
     # 对“读多少资料”的硬裁剪。当前先冻结为待拆规则，不再继续追加新的 top-N / per-doc 限流口径。
-    selected_limit = 10 if route_decision.intent == "official_judgment_registry" else 24
+    exhaustive_coverage = requires_exhaustive_evidence_coverage(prompt)
+    selected_limit = (
+        max(1, len(scored))
+        if exhaustive_coverage
+        else 10 if route_decision.intent == "official_judgment_registry" else 24
+    )
 
     def _append(candidate: _CandidateScore) -> bool:
         if len(selected) >= selected_limit:
@@ -449,12 +489,49 @@ def select_answer_evidence_with_trace(
         key = _dedup_key(candidate.item)
         if key in seen:
             return False
+        slot_key = evidence_selection_slot_key(candidate.item)
+        if slot_key in occupied_slots:
+            return False
         seen.add(key)
+        occupied_slots.add(slot_key)
         selected.append(candidate.item)
         return True
 
     fill_candidates = list(scored)
-    fill_candidates.sort(key=lambda candidate: candidate.score, reverse=True)
+    if is_strict_original_file_prompt(prompt):
+        # "只根据已导入的某文件" is a source boundary, not merely a rank
+        # preference.  Generated profiles must not re-enter the answer or its
+        # visible evidence cards through spare selection slots.
+        strict_allowlist = resolve_strict_document_allowlist(
+            prompt=prompt,
+            evidence=(candidate.item for candidate in fill_candidates),
+        )
+        if strict_allowlist.status == "resolved":
+            fill_candidates = [
+                candidate
+                for candidate in fill_candidates
+                if is_original_file_evidence(candidate.item)
+                and str(candidate.item.documentId or "").strip() in strict_allowlist.document_ids
+            ]
+        elif strict_allowlist.status == "not_applicable":
+            # A strict request that names no particular filename keeps the old
+            # original-file boundary, but still excludes generated documents.
+            fill_candidates = [candidate for candidate in fill_candidates if is_original_file_evidence(candidate.item)]
+        else:
+            # Not found / ambiguous / missing stable ID are fail-closed.  Never
+            # widen to a same-title or same-content generated document.
+            fill_candidates = []
+        fill_candidates.sort(key=lambda candidate: candidate.score, reverse=True)
+    elif is_strict_source_grounding_prompt(prompt):
+        fill_candidates.sort(
+            key=lambda candidate: (
+                1 if is_original_file_evidence(candidate.item) else 0,
+                candidate.score,
+            ),
+            reverse=True,
+        )
+    else:
+        fill_candidates.sort(key=lambda candidate: candidate.score, reverse=True)
 
     for candidate in fill_candidates:
         if len(selected) >= selected_limit:
@@ -464,7 +541,10 @@ def select_answer_evidence_with_trace(
         _append(candidate)
 
     selected_keys = {_dedup_key(item) for item in selected}
-    decision_trace = _build_decision_trace(scored[:24], selected_keys=selected_keys)
+    decision_trace = _build_decision_trace(
+        scored if exhaustive_coverage else scored[:24],
+        selected_keys=selected_keys,
+    )
     selected_roles = list(
         dict.fromkeys(
             role
@@ -493,6 +573,7 @@ def select_answer_evidence_with_trace(
         decision_trace=decision_trace,
         selected_roles=selected_roles,
         unselected_high_priority_sources=unselected_high_priority_sources,
+        identity_conflict_document_ids=identity_conflict_document_ids,
     )
 
 

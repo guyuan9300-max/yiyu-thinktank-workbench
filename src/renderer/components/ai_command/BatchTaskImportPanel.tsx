@@ -20,6 +20,7 @@ import { buildTaskScheduleFromStartEnd } from '../../lib/taskTimeline';
 import {
   resolveBatchTask,
   appendUnmatchedToDesc,
+  getBatchAuthorityBlockers,
   isBatchReusableEventLineStatus,
   type BatchDirectories,
   type ResolvedBatchTask,
@@ -27,6 +28,7 @@ import {
 import {
   appendUnmatchedEventLineToDesc,
   buildBatchEventLineIdempotencyKey,
+  buildBatchTaskIdempotencyKey,
   buildBatchEventLinePlan,
   canSubmitBatchImport,
   normalizeBatchEventLineName,
@@ -39,6 +41,11 @@ interface BatchTaskImportPanelProps {
   defaultListId: string | null;
   currentUserId: string | null;
   currentOwnerName: string;
+  /** 从打开入口带入的客户/事件线；只给未显式填写归属的行作默认值。 */
+  defaultClientId: string | null;
+  defaultEventLineId: string | null;
+  /** AI 指令入口打开时冻结的工作区；每一行写入都必须携带。 */
+  sandboxId: string;
   /** 落库成功后把新任务抬回 App 列表(一次性, 避免 N 次重渲染)。 */
   onCreated: (created: Task[]) => void;
   /** 返回普通 AI 指令视图。 */
@@ -77,6 +84,9 @@ export function BatchTaskImportPanel({
   defaultListId,
   currentUserId,
   currentOwnerName,
+  defaultClientId,
+  defaultEventLineId,
+  sandboxId,
   onCreated,
   onBack,
   onClose,
@@ -96,6 +106,8 @@ export function BatchTaskImportPanel({
   const importSessionIdRef = useRef('');
 
   const listId = defaultListId || taskLists[0]?.id || 'list-0';
+  const isSaving = stage === 'saving';
+  const frozenSandboxId = sandboxId.trim();
 
   const validRows = rows.filter((r) => r.include && r.title.trim() && r.startDate);
 
@@ -115,7 +127,15 @@ export function BatchTaskImportPanel({
   const reuseEventLines = eventLinePlan.filter((item) => item.decision === 'reuse');
   const createEventLines = eventLinePlan.filter((item) => item.decision === 'create');
   const unmatchedEventLines = eventLinePlan.filter((item) => item.decision === 'unmatched');
-  const canConfirmImport = validRows.length > 0 && canSubmitBatchImport(
+  const authorityBlockingRows = validRows.flatMap((row) => {
+    const resolved = resolvedByLocalId.get(row.localId);
+    return resolved
+      ? getBatchAuthorityBlockers(resolved).map((blocker) => ({ row, blocker }))
+      : [];
+  });
+  const canConfirmImport = validRows.length > 0
+    && authorityBlockingRows.length === 0
+    && canSubmitBatchImport(
     eventLineDirectoryState,
     eventLinePlan,
     eventLineCreationConfirmed,
@@ -197,6 +217,17 @@ export function BatchTaskImportPanel({
     const toCreate = validRows;
     setStage('saving');
     setProgress({ done: 0, total: toCreate.length });
+    if (!frozenSandboxId) {
+      setOutcome({
+        total: toCreate.length,
+        created: 0,
+        failed: toCreate.map((row) => ({ title: row.title, error: '工作区快照缺失，已停止写入' })),
+      });
+      setStage('done');
+      return;
+    }
+    const importSessionId = importSessionIdRef.current || newBatchImportSessionId();
+    importSessionIdRef.current = importSessionId;
     const created: Task[] = [];
     const failed: Array<{ title: string; error: string }> = [];
     // 同名事件线只新建一次(name → 新建后的 id)。
@@ -207,22 +238,30 @@ export function BatchTaskImportPanel({
       const r = toCreate[i];
       const resolved = resolvedByLocalId.get(r.localId);
       try {
+        const authorityBlockers = resolved ? getBatchAuthorityBlockers(resolved) : [];
+        if (authorityBlockers.length > 0) {
+          throw new Error(`权威归属未匹配：${authorityBlockers.map((item) => `${item.kind === 'owner' ? '负责人' : '客户'}“${item.name}”`).join('、')}`);
+        }
         // 事件线: 已有的直接复用；未匹配的只有在逐项勾选并二次确认后才允许新建。
         const eventLineId = await resolveEventLineIdForSave({
           candidate: {
             eventLineName: r.eventLineName ?? null,
-            eventLineId: resolved?.eventLineId ?? null,
+            eventLineId: resolved?.eventLineId
+              ?? (r.eventLineName?.trim() ? null : defaultEventLineId),
           },
           directoryState: eventLineDirectoryState,
           approvedCreateNames: approvedEventLineNames,
           creationConfirmed: eventLineCreationConfirmed,
           cache: eventLineCache,
           createEventLine: (payload) => createEventLine(payload, {
+            sandboxId: frozenSandboxId,
             idempotencyKey: buildBatchEventLineIdempotencyKey(importSessionIdRef.current, payload.name),
           }),
         });
-        // 负责人: 命中→其 id; 没命中→默认当前用户。协作者含 owner(编辑器语义: collaborators[0]=负责人)。
-        const ownerId = resolved?.ownerId || currentUserId;
+        // 明确负责人必须来自可验证名册；没有明确负责人时不由 renderer 猜一个人，
+        // 留空交给任务写入主干按当前 workspace 的权威 actor 补全。
+        const ownerId = resolved?.ownerId || null;
+        if (r.ownerName?.trim() && !ownerId) throw new Error('负责人未匹配，已停止创建');
         const collaboratorIds = Array.from(
           new Set([ownerId, ...(resolved?.collaborators.map((c) => c.id) ?? [])].filter(Boolean) as string[]),
         );
@@ -243,6 +282,7 @@ export function BatchTaskImportPanel({
           endDate: r.endDate || '',
           endTime,
         });
+        const taskMutationId = buildBatchTaskIdempotencyKey(importSessionId, r.localId);
         const task = await createTask({
           title: r.title.trim(),
           desc,
@@ -256,13 +296,20 @@ export function BatchTaskImportPanel({
           startDate: sched.scheduledStartAt,
           durationMinutes: sched.durationMinutes ?? 60,
           ddl: r.startDate || '待确认',
-          clientId: resolved?.clientId || null,
+          clientId: resolved?.clientId
+            || (r.clientName?.trim() ? null : defaultClientId),
           eventLineId: eventLineId || null,
           ownerId,
-          ownerName: resolved?.ownerMatched || currentOwnerName,
+          ownerName: resolved?.ownerMatched || (ownerId ? currentOwnerName : ''),
           collaboratorIds,
           tagIds: [],
           sourceType: 'batch_import',
+        }, {
+          sandboxId: frozenSandboxId,
+          idempotencyKey: taskMutationId,
+          clientMutationId: taskMutationId,
+          clientMutationSession: importSessionId,
+          clientMutationOrder: i + 1,
         });
         created.push(task);
       } catch (e) {
@@ -285,8 +332,9 @@ export function BatchTaskImportPanel({
             <button
               type="button"
               onClick={onBack}
-              className="rounded-lg p-1 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
-              title="返回 AI 指令"
+              disabled={isSaving}
+              className="rounded-lg p-1 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+              title={isSaving ? '任务正在写入，请等待完成回执' : '返回 AI 指令'}
             >
               <ArrowLeft size={18} />
             </button>
@@ -299,7 +347,9 @@ export function BatchTaskImportPanel({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
+            disabled={isSaving}
+            className="rounded-lg p-1 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+            title={isSaving ? '任务正在写入，请等待完成回执' : '关闭'}
           >
             <X size={18} />
           </button>
@@ -442,6 +492,19 @@ export function BatchTaskImportPanel({
                       )}
                     </div>
                   )}
+                  {authorityBlockingRows.length > 0 && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-[11px] text-rose-700">
+                      <div className="font-medium">负责人或客户未精确匹配，已停止整批创建</div>
+                      <div className="mt-1">
+                        {authorityBlockingRows.map(({ row, blocker }) => (
+                          <div key={`${row.localId}-${blocker.kind}`}>
+                            · {row.title || '未命名任务'}：{blocker.kind === 'owner' ? '负责人' : '客户'}“{blocker.name}”
+                          </div>
+                        ))}
+                      </div>
+                      <div className="mt-1 text-rose-600">请改回文本重新解析，或从本批删除对应任务；系统不会静默改派给当前用户，也不会丢失客户归属。</div>
+                    </div>
+                  )}
                   <div className="overflow-hidden rounded-xl border border-gray-150 ring-1 ring-gray-100">
                     <table className="w-full border-collapse text-[12px]">
                       <thead>
@@ -487,8 +550,8 @@ export function BatchTaskImportPanel({
                                   const chips: Array<{ t: string; c: string }> = [];
                                   // 负责人
                                   if (rv?.ownerMatched) chips.push({ t: `负责人 ${rv.ownerMatched}✓`, c: 'bg-emerald-50 text-emerald-600' });
-                                  else if (r.ownerName) chips.push({ t: `负责人 ${r.ownerName}→背景`, c: 'bg-amber-50 text-amber-600' });
-                                  else chips.push({ t: `负责人 ${currentOwnerName || '我'}`, c: 'bg-gray-100 text-gray-500' });
+                                  else if (r.ownerName) chips.push({ t: `负责人 ${r.ownerName} 未匹配·停止创建`, c: 'bg-rose-50 text-rose-600' });
+                                  else chips.push({ t: '负责人：当前本人（创建时由工作区确认）', c: 'bg-gray-100 text-gray-500' });
                                   // 协作者
                                   rv?.collaborators.forEach((c) => chips.push({ t: `协作 ${c.name}✓`, c: 'bg-emerald-50 text-emerald-600' }));
                                   // 事件线
@@ -503,7 +566,7 @@ export function BatchTaskImportPanel({
                                   else if (r.eventLineName) chips.push({ t: `事件线 ${r.eventLineName} 待核对`, c: 'bg-gray-100 text-gray-500' });
                                   // 客户
                                   if (rv?.clientMatched) chips.push({ t: `客户 ${rv.clientMatched}✓`, c: 'bg-violet-50 text-violet-600' });
-                                  else if (r.clientName) chips.push({ t: `客户 ${r.clientName}?`, c: 'bg-amber-50 text-amber-600' });
+                                  else if (r.clientName) chips.push({ t: `客户 ${r.clientName} 未匹配·停止创建`, c: 'bg-rose-50 text-rose-600' });
                                   // 优先级
                                   if (r.priority && r.priority !== 'normal') chips.push({ t: r.priority === 'high' ? '高优' : '低优', c: 'bg-rose-50 text-rose-500' });
                                   // 未关联(协作者里落背景的)

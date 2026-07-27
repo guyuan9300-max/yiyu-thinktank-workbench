@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.db import from_json, to_json
+from app.services.doubao_stage_receipts import try_record_doubao_stage_run
 
 THREAD_CONTEXT_VERSION = "thread_context_pack_v1"
+DOU11_PROMPT_VERSION = "workspace-thread-memory-maintainer-v1"
+DOU11_TEMPLATE_VERSION = THREAD_CONTEXT_VERSION
 MAX_RENDERED_CONTEXT_CHARS = 6000
 REFERENCE_TOKENS = ("这些", "这个", "这一个", "它", "上面", "刚才", "前面", "继续", "该项目")
 
@@ -61,6 +65,19 @@ def load_thread_context_pack(db, client_id: str, thread_id: str, *, bootstrap: b
         (client_id, thread_id),
     )
     if row:
+        try:
+            from app.services.derived_projection_access import authorize_derived_projection
+
+            authorization = authorize_derived_projection(
+                db,
+                projection_type="chat_thread_memory_pack",
+                projection_id=thread_id,
+                client_id=client_id,
+            )
+            if not authorization.allowed:
+                return empty_thread_context_pack(client_id, thread_id)
+        except Exception:
+            return empty_thread_context_pack(client_id, thread_id)
         payload = from_json(str(row["context_pack_json"] or "{}"), {})
         if isinstance(payload, dict):
             return normalize_thread_context_pack(
@@ -102,7 +119,7 @@ def save_thread_context_pack(db, pack: WorkspaceThreadContextPack, *, timestamp:
 def bootstrap_thread_context_pack(db, client_id: str, thread_id: str) -> WorkspaceThreadContextPack:
     rows = db.fetchall(
         """
-        SELECT m.role, m.content, m.answer_mode, m.status, m.created_at
+        SELECT m.id, m.role, m.content, m.answer_mode, m.status, m.created_at
         FROM chat_messages m
         JOIN chat_threads t ON t.id = m.thread_id
         WHERE t.client_id = ? AND m.thread_id = ?
@@ -125,6 +142,21 @@ def bootstrap_thread_context_pack(db, client_id: str, thread_id: str) -> Workspa
         answer_mode = str(row["answer_mode"] or "")
         status = str(row["status"] or "")
         if status != "success" or answer_mode == "system_failure":
+            continue
+        try:
+            from app.services.derived_projection_access import authorize_derived_projection
+
+            authorization = authorize_derived_projection(
+                db,
+                projection_type="chat_message",
+                projection_id=str(row["id"] or ""),
+                client_id=client_id,
+            )
+            if not authorization.allowed:
+                pending_question = None
+                continue
+        except Exception:
+            pending_question = None
             continue
         question, created_at = pending_question
         pack.turns.append(
@@ -257,8 +289,79 @@ def update_thread_context_after_answer(
     timestamp: str,
     allow_model: bool = True,
 ) -> tuple[WorkspaceThreadContextPack, str]:
+    started_monotonic = time.perf_counter()
     current = load_thread_context_pack(db, client_id, thread_id, bootstrap=True)
+
+    def _record(
+        pack: WorkspaceThreadContextPack,
+        path: str,
+        *,
+        status: str,
+        write_status: str,
+        error_code: str = "",
+        error_message: str = "",
+    ) -> None:
+        summary = retrieval_summary or {}
+        evidence_ids = [
+            str(value).strip()
+            for value in (summary.get("answerUsedEvidenceIds") or [])
+            if str(value).strip()
+        ]
+        input_sources = [
+            {
+                "source_type": "chat_thread_memory_pack",
+                "source_id": thread_id,
+                "source_version": current.version,
+            }
+        ]
+        input_sources.extend(
+            {
+                "source_type": "retrieval_evidence",
+                "source_id": evidence_id,
+                "source_version": "authorized-at-answer-time",
+            }
+            for evidence_id in evidence_ids
+        )
+        try_record_doubao_stage_run(
+            db,
+            stage_id="DOU-11",
+            prompt_version=DOU11_PROMPT_VERSION,
+            template_version=DOU11_TEMPLATE_VERSION,
+            ai_service=ai_service,
+            client_id=client_id,
+            input_sources=input_sources,
+            output=pack.model_dump(mode="json"),
+            quality_gate_status=(
+                "passed"
+                if list(pack.confirmedJudgments) == list(current.confirmedJudgments)
+                else "confirmation_boundary_failed"
+            ),
+            quality_gate={
+                "path": path,
+                "confirmation_count_before": len(current.confirmedJudgments),
+                "confirmation_count_after": len(pack.confirmedJudgments),
+                "model_cannot_mint_confirmation": (
+                    list(pack.confirmedJudgments) == list(current.confirmedJudgments)
+                ),
+                "evidence_anchor_count": len(evidence_ids),
+            },
+            write_action="upsert_thread_memory_pack" if write_status == "committed" else "none",
+            write_status=write_status,
+            write_receipt={"thread_id": thread_id, "pack_version": pack.version},
+            status=status,
+            error_code=error_code,
+            error_message=error_message,
+            started_monotonic=started_monotonic,
+        )
+
     if answer_mode == "system_failure":
+        _record(
+            current,
+            "skipped_system_failure",
+            status="refused",
+            write_status="not_applicable",
+            error_code="system_failure_answer",
+        )
         return current, "skipped_system_failure"
 
     model_pack: WorkspaceThreadContextPack | None = None
@@ -273,6 +376,7 @@ def update_thread_context_after_answer(
         )
     if model_pack is not None:
         saved = save_thread_context_pack(db, model_pack, timestamp=timestamp)
+        _record(saved, "model", status="completed", write_status="committed")
         return saved, "model"
 
     fallback = fallback_update_thread_context(
@@ -283,7 +387,16 @@ def update_thread_context_after_answer(
         created_at=timestamp,
     )
     saved = save_thread_context_pack(db, fallback, timestamp=timestamp)
-    return saved, "fallback_after_model_error" if model_error else "fallback"
+    path = "fallback_after_model_error" if model_error else "fallback"
+    _record(
+        saved,
+        path,
+        status="fallback",
+        write_status="committed",
+        error_code="model_update_failed" if model_error else "",
+        error_message=model_error or "",
+    )
+    return saved, path
 
 
 def fallback_update_thread_context(
@@ -317,7 +430,11 @@ def fallback_update_thread_context(
         limit=20,
     )
     if answer_summary:
-        next_pack.confirmedJudgments = _merge_unique(next_pack.confirmedJudgments, [answer_summary], limit=12)
+        # An assistant answer is generated context, not a user confirmation.
+        # Keep it in ``turns`` / ``threadSummary`` for conversational continuity,
+        # but never promote it into the authoritative-sounding
+        # ``confirmedJudgments`` lane without a separate confirmation receipt.
+        next_pack.confirmedJudgments = list(pack.confirmedJudgments)
     source_labels = []
     material_summary = retrieval_summary.get("answerMaterialSummary")
     if isinstance(material_summary, dict):
@@ -460,6 +577,11 @@ def _try_model_update_thread_context(
         next_pack = WorkspaceThreadContextPack(**payload)
         next_pack.clientId = pack.clientId
         next_pack.threadId = pack.threadId
+        # The model may summarize generated material, but it has no authority to
+        # mint a confirmation.  Confirmation must come from a separately
+        # audited user action/receipt, so this maintenance pass can only carry
+        # forward confirmations that already existed before the AI call.
+        next_pack.confirmedJudgments = list(pack.confirmedJudgments)
         return normalize_thread_context_pack(next_pack, client_id=pack.clientId, thread_id=pack.threadId), None
     except Exception as error:
         return None, str(error)

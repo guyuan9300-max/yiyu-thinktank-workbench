@@ -25,6 +25,305 @@ def _create_current_database(path: Path) -> None:
     db.conn.close()
 
 
+def test_legacy_clarification_table_adds_scope_columns_before_indexes(
+    tmp_path: Path,
+) -> None:
+    """An old physical table must boot before any new-column index is built."""
+
+    db_path = tmp_path / "legacy-clarification.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE clarification_records(
+                id TEXT PRIMARY KEY,
+                scope_id TEXT NOT NULL,
+                slot_key TEXT NOT NULL,
+                question TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                answer_text TEXT,
+                write_scope_json TEXT NOT NULL DEFAULT '[]',
+                resolved_fact_ids_json TEXT NOT NULL DEFAULT '[]',
+                reusable INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                answered_at TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO clarification_records(
+                id, scope_id, slot_key, question, status, created_at, updated_at
+            ) VALUES(
+                'legacy-question', 'legacy-client', 'budget', '旧记录必须保留',
+                'pending', '2026-06-01T00:00:00', '2026-06-01T00:00:00'
+            )
+            """
+        )
+
+    db = Database(db_path)
+    try:
+        columns = {
+            str(row["name"])
+            for row in db.conn.execute("PRAGMA table_info(clarification_records)")
+        }
+        indexes = {
+            str(row["name"])
+            for row in db.conn.execute("PRAGMA index_list(clarification_records)")
+        }
+        row = db.conn.execute(
+            """
+            SELECT id, scope_type, scope_id, sandbox_id, organization_id, question
+              FROM clarification_records
+             WHERE id = 'legacy-question'
+            """
+        ).fetchone()
+
+        assert {"scope_type", "sandbox_id", "organization_id"}.issubset(columns)
+        assert {"idx_clarification_scope", "idx_clarification_tenant_scope"}.issubset(indexes)
+        assert row is not None
+        assert tuple(row) == (
+            "legacy-question",
+            "",
+            "legacy-client",
+            "",
+            "",
+            "旧记录必须保留",
+        )
+    finally:
+        db.conn.close()
+
+
+def test_weekly_review_legacy_duplicates_do_not_block_startup_or_get_silently_merged(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "app.db"
+    _create_current_database(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("DROP INDEX idx_weekly_reviews_scope_user_week_unique")
+        conn.executemany(
+            """
+            INSERT INTO weekly_reviews(
+                id, sandbox_id, organization_id, week_label, operator_id, user_id,
+                summary, created_at, updated_at
+            ) VALUES(?, 'sandbox-a', 'org-a', '2026-W29', 'shared-device', 'user-a',
+                     ?, '2026-07-19T00:00:00Z', ?)
+            """,
+            (
+                ("review-old", "历史内容甲", "2026-07-19T01:00:00Z"),
+                ("review-new", "历史内容乙", "2026-07-19T02:00:00Z"),
+            ),
+        )
+
+    db = Database(db_path)
+    try:
+        rows = db.conn.execute(
+            """
+            SELECT id, summary FROM weekly_reviews
+             WHERE sandbox_id = 'sandbox-a' AND organization_id = 'org-a'
+               AND user_id = 'user-a' AND week_label = '2026-W29'
+             ORDER BY id
+            """
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("review-new", "历史内容乙"),
+            ("review-old", "历史内容甲"),
+        ]
+        indexes = {
+            str(row["name"])
+            for row in db.conn.execute("PRAGMA index_list(weekly_reviews)").fetchall()
+        }
+        assert "idx_weekly_reviews_scope_user_week_unique" not in indexes
+        assert "idx_weekly_reviews_scope_user_week_conflict_scan" in indexes
+    finally:
+        db.conn.close()
+
+    # An explicit conflict-resolution step may later select the authoritative
+    # row.  On the next ordinary startup the hard constraint then installs
+    # automatically, without changing either historical row during detection.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("DELETE FROM weekly_reviews WHERE id = 'review-old'")
+
+    db = Database(db_path)
+    try:
+        indexes = {
+            str(row["name"])
+            for row in db.conn.execute("PRAGMA index_list(weekly_reviews)").fetchall()
+        }
+        assert "idx_weekly_reviews_scope_user_week_unique" in indexes
+        with pytest.raises(sqlite3.IntegrityError):
+            db.conn.execute(
+                """
+                INSERT INTO weekly_reviews(
+                    id, sandbox_id, organization_id, week_label, operator_id, user_id,
+                    summary, created_at, updated_at
+                ) VALUES(
+                    'review-duplicate', 'sandbox-a', 'org-a', '2026-W29',
+                    'shared-device', 'user-a', '不得插入', '2026-07-19T03:00:00Z',
+                    '2026-07-19T03:00:00Z'
+                )
+                """
+            )
+    finally:
+        db.conn.close()
+
+
+def test_event_line_tombstone_legacy_rows_are_quarantined_and_scope_is_composite(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "app.db"
+    _create_current_database(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("DROP TABLE IF EXISTS event_line_delete_tombstones")
+        conn.execute(
+            """
+            CREATE TABLE event_line_delete_tombstones(
+                cloud_id TEXT PRIMARY KEY,
+                local_id TEXT NOT NULL DEFAULT '',
+                deleted_at TEXT NOT NULL DEFAULT '',
+                last_sync_error TEXT NOT NULL DEFAULT '',
+                merged_to_id TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO event_line_delete_tombstones(
+                cloud_id, local_id, deleted_at, last_sync_error, merged_to_id
+            ) VALUES('shared-cloud-line', 'source-local', '2026-07-16T00:00:00Z', '', 'target-local')
+            """
+        )
+        conn.execute("PRAGMA user_version=0")
+
+    db = Database(db_path)
+    try:
+        table_info = db.conn.execute(
+            "PRAGMA table_info(event_line_delete_tombstones)"
+        ).fetchall()
+        primary_key_order = {
+            str(row["name"]): int(row["pk"] or 0)
+            for row in table_info
+            if int(row["pk"] or 0) > 0
+        }
+        assert primary_key_order == {
+            "sandbox_id": 1,
+            "organization_id": 2,
+            "cloud_instance_id": 3,
+            "cloud_id": 4,
+        }
+        assert [
+            str(row["name"])
+            for row in db.conn.execute(
+                "PRAGMA index_info(idx_event_line_delete_tombstones_local)"
+            ).fetchall()
+        ] == [
+            "sandbox_id",
+            "organization_id",
+            "cloud_instance_id",
+            "local_id",
+        ]
+        legacy_row = db.conn.execute(
+            """
+            SELECT sandbox_id, organization_id, cloud_instance_id, cloud_id,
+                   local_id, merged_to_id
+            FROM event_line_delete_tombstones
+            WHERE cloud_id = 'shared-cloud-line'
+            """
+        ).fetchone()
+        assert legacy_row is not None
+        assert tuple(legacy_row) == (
+            "",
+            "",
+            "",
+            "shared-cloud-line",
+            "source-local",
+            "target-local",
+        )
+
+        db.conn.executemany(
+            """
+            INSERT INTO event_line_delete_tombstones(
+                sandbox_id, organization_id, cloud_instance_id, cloud_id,
+                local_id, deleted_at, last_sync_error, merged_to_id
+            ) VALUES(?, 'shared-org', ?, 'shared-cloud-line', ?, '', '', '')
+            """,
+            (
+                ("sandbox-a", "cloud-a", "source-a"),
+                ("sandbox-b", "cloud-b", "source-b"),
+            ),
+        )
+        scoped_rows = db.conn.execute(
+            """
+            SELECT sandbox_id, cloud_instance_id
+            FROM event_line_delete_tombstones
+            WHERE cloud_id = 'shared-cloud-line' AND organization_id = 'shared-org'
+            ORDER BY sandbox_id
+            """
+        ).fetchall()
+        assert [tuple(row) for row in scoped_rows] == [
+            ("sandbox-a", "cloud-a"),
+            ("sandbox-b", "cloud-b"),
+        ]
+    finally:
+        db.conn.close()
+
+
+def test_event_line_tombstone_migration_rejects_empty_cloud_id_without_data_loss(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "app.db"
+    _create_current_database(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("DROP TABLE IF EXISTS event_line_delete_tombstones")
+        conn.execute(
+            """
+            CREATE TABLE event_line_delete_tombstones(
+                cloud_id TEXT PRIMARY KEY,
+                local_id TEXT NOT NULL DEFAULT '',
+                deleted_at TEXT NOT NULL DEFAULT '',
+                last_sync_error TEXT NOT NULL DEFAULT '',
+                merged_to_id TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO event_line_delete_tombstones(
+                cloud_id, local_id, deleted_at, last_sync_error, merged_to_id
+            ) VALUES(NULL, 'source-without-cloud-id', '', '', '')
+            """
+        )
+        conn.execute("PRAGMA user_version=0")
+
+    with pytest.raises(sqlite3.IntegrityError, match="empty cloud_id"):
+        Database(db_path)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        columns = [
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(event_line_delete_tombstones)"
+            ).fetchall()
+        ]
+        assert columns == [
+            "cloud_id",
+            "local_id",
+            "deleted_at",
+            "last_sync_error",
+            "merged_to_id",
+        ]
+        assert conn.execute(
+            "SELECT local_id FROM event_line_delete_tombstones"
+        ).fetchone()[0] == "source-without-cloud-id"
+        assert conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'event_line_delete_tombstones__scope_rebuild_new'
+            """
+        ).fetchone() is None
+
+
 def _insert_scope_parents(conn: sqlite3.Connection) -> None:
     for sandbox_id, legacy, last_active in (
         ("sbx_active", 0, "2026-07-10T02:00:00Z"),

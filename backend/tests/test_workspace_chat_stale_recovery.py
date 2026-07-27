@@ -192,10 +192,22 @@ def test_stale_recovery_preserves_partial_loading_content(tmp_path: Path):
     assert payload["answerMode"] == "grounded_fallback"
     assert payload["failureReason"] == "llm_partial_preserved_after_stale_recovery"
     message = client.get(f"/api/v1/clients/{client_id}/workspace/chat/messages/{ids['assistantMessageId']}").json()
-    assert message["content"] == partial
+    # The raw partial is retained for audit/recovery, but it never completed a
+    # truth review and therefore cannot be published or used for derivatives.
+    assert message["content"] != partial
     assert message["answerMode"] == "grounded_fallback"
-    assert message["failureReason"] == "llm_partial_preserved_after_stale_recovery"
-    assert message["retrievalSummary"]["partialGenerationPreserved"] is True
+    assert message["failureReason"] == "answer_truth_unavailable"
+    assert message["evidence"] == []
+    assert message["retrievalSummary"]["answerUsability"]["usableForDerivative"] is False
+    stored = client.app.state.app_state.db.fetchone(
+        "SELECT content, retrieval_summary_json FROM chat_messages WHERE id = ?",
+        (ids["assistantMessageId"],),
+    )
+    assert stored is not None
+    assert str(stored["content"]) == partial
+    stored_summary = json.loads(str(stored["retrieval_summary_json"]))
+    assert stored_summary["partialGenerationPreserved"] is True
+    assert stored_summary["answerTruthContract"]["verdict"] == "unavailable"
 
 
 def test_analysis_run_poll_only_recovers_requested_run(tmp_path: Path):

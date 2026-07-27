@@ -62,6 +62,8 @@ def compute_strategic_pulse(
     client_id: str,
     *,
     now: datetime | None = None,
+    allowed_task_ids: frozenset[str] | None = None,
+    allowed_event_line_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """计算指定客户的战略脉搏数据.
 
@@ -85,10 +87,26 @@ def compute_strategic_pulse(
     now = now or datetime.now(timezone.utc)
     week_start = now - timedelta(days=7)
     today = now.date()
+    sandbox_id, organization_id = _client_workspace_scope(db, client_id)
 
-    weekly_events = _fetch_weekly_events(db, client_id, week_start)
-    upcoming_todos = _fetch_upcoming_todos(db, client_id, today)
-    current_blockers = _fetch_current_blockers(db, client_id, now)
+    weekly_events = _fetch_weekly_events(db, client_id, week_start, sandbox_id, organization_id)
+    upcoming_todos = _fetch_upcoming_todos(
+        db,
+        client_id,
+        today,
+        sandbox_id,
+        organization_id,
+        allowed_task_ids=allowed_task_ids,
+        allowed_event_line_ids=allowed_event_line_ids,
+    )
+    current_blockers = _fetch_current_blockers(
+        db,
+        client_id,
+        now,
+        sandbox_id,
+        organization_id,
+        allowed_event_line_ids=allowed_event_line_ids,
+    )
 
     # P3 · 字典反哺 — 把 task title / event summary 用 canonical name 替换别名
     # 例: "兴盛计划方案" → "测试项目A方案"
@@ -109,6 +127,98 @@ def compute_strategic_pulse(
         "currentBlockers": [_blocker_to_dict(b) for b in current_blockers],
         "generatedAt": now.isoformat(),
     }
+
+
+def _client_workspace_scope(db: sqlite3.Connection, client_id: str) -> tuple[str, str]:
+    """Return active sandbox/org scope for strategic reads.
+
+    Strategic pulse is a public front-end surface.  It must not rebuild its own
+    client-only spider web; every row that can carry workspace scope is read
+    through this active scope.
+    """
+
+    try:
+        row = db.execute(
+            """
+            SELECT c.sandbox_id AS sandbox_id, COALESCE(s.organization_id, '') AS organization_id
+            FROM clients c
+            JOIN sandboxes s ON s.id = c.sandbox_id
+            WHERE c.id = ? AND s.status = 'active'
+            LIMIT 1
+            """,
+            (client_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        return "", ""
+    return str(row["sandbox_id"] or ""), str(row["organization_id"] or "")
+
+
+def _evidence_row_readable(
+    db: sqlite3.Connection,
+    *,
+    client_id: str,
+    row: sqlite3.Row,
+    sandbox_id: str,
+    organization_id: str,
+) -> bool:
+    source_type = str(row["source_type"] or "").strip()
+    source_id = str(row["source_id"] or "").strip()
+    document_id = str(row["document_id"] or "").strip() if "document_id" in row.keys() else ""
+    if not document_id and source_type not in {"document", "v2_document", "source_registry", "document_card", "document_finding"}:
+        return True
+    try:
+        if document_id:
+            doc = db.execute(
+                """
+                SELECT 1
+                FROM documents d
+                JOIN v2_documents vd ON vd.document_id = d.id AND vd.client_id = d.client_id
+                JOIN source_registry sr ON sr.raw_reference = vd.id AND sr.client_id = vd.client_id
+                WHERE d.client_id = ?
+                  AND d.id = ?
+                  AND d.lifecycle_status = 'active'
+                  AND d.is_searchable = 1
+                  AND vd.lifecycle_status = 'active'
+                  AND vd.is_searchable = 1
+                  AND sr.status = 'active'
+                  AND sr.sandbox_id = ?
+                  AND COALESCE(sr.org_id, '') = ?
+                LIMIT 1
+                """,
+                (client_id, document_id, sandbox_id, organization_id),
+            ).fetchone()
+            if doc is None:
+                return False
+        if source_type in {"document_card", "document_finding"}:
+            card_id = source_id.split(":", 1)[0]
+            card = db.execute(
+                """
+                SELECT 1
+                FROM document_cards dc
+                JOIN knowledge_documents kd ON kd.id = dc.knowledge_document_id
+                JOIN documents d ON d.id = kd.document_id AND d.client_id = kd.client_id
+                JOIN v2_documents vd ON vd.document_id = d.id AND vd.client_id = d.client_id
+                JOIN source_registry sr ON sr.raw_reference = vd.id AND sr.client_id = vd.client_id
+                WHERE kd.client_id = ?
+                  AND dc.id = ?
+                  AND COALESCE(kd.lifecycle_status, 'current') = 'current'
+                  AND d.lifecycle_status = 'active'
+                  AND d.is_searchable = 1
+                  AND vd.lifecycle_status = 'active'
+                  AND vd.is_searchable = 1
+                  AND sr.status = 'active'
+                  AND sr.sandbox_id = ?
+                  AND COALESCE(sr.org_id, '') = ?
+                LIMIT 1
+                """,
+                (client_id, card_id, sandbox_id, organization_id),
+            ).fetchone()
+            return card is not None
+    except sqlite3.Error:
+        return False
+    return True
 
 
 def _canonicalize_event(db, client_id: str, event, canon_fn):
@@ -180,13 +290,15 @@ def _fetch_weekly_events(
     db: sqlite3.Connection,
     client_id: str,
     week_start: datetime,
+    sandbox_id: str,
+    organization_id: str,
 ) -> list[PulseEvent]:
     """读 evidence_cards 近 7 天的事实, 过滤测试垃圾."""
     week_start_iso = week_start.isoformat()
     try:
         rows = db.execute(
             """
-            SELECT id, source_type, source_id, normalized_claim, quote,
+            SELECT id, source_type, source_id, document_id, normalized_claim, quote,
                    polarity, time_anchor, updated_at
             FROM evidence_cards
             WHERE client_id = ?
@@ -203,6 +315,14 @@ def _fetch_weekly_events(
     seen_titles: set[str] = set()
 
     for row in rows:
+        if not _evidence_row_readable(
+            db,
+            client_id=client_id,
+            row=row,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        ):
+            continue
         quote = (row["quote"] or "").strip()
         normalized = (row["normalized_claim"] or "").strip()
         if _is_test_quote(quote) and _is_test_quote(normalized):
@@ -263,6 +383,11 @@ def _fetch_upcoming_todos(
     db: sqlite3.Connection,
     client_id: str,
     today: date,
+    sandbox_id: str,
+    organization_id: str,
+    *,
+    allowed_task_ids: frozenset[str] | None = None,
+    allowed_event_line_ids: frozenset[str] | None = None,
 ) -> list[PulseTodo]:
     """从 tasks 拉未完成任务, 按到期紧迫度排."""
     try:
@@ -274,30 +399,40 @@ def _fetch_upcoming_todos(
             FROM tasks t
             LEFT JOIN event_lines el ON t.event_line_id = el.id
             WHERE t.client_id = ?
+              AND COALESCE(t.sandbox_id, '') = ?
+              AND COALESCE(t.organization_id, '') = ?
               AND t.status NOT IN ('done', 'completed', 'cancelled', 'archived')
               AND COALESCE(t.kind, 'task') IN ('task', 'todo', '')
+              AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
             ORDER BY COALESCE(t.deadline_at, t.due_date) ASC NULLS LAST
             LIMIT 30
             """,
-            (client_id,),
+            (client_id, sandbox_id, organization_id),
         ).fetchall()
     except sqlite3.Error:
         rows = []
 
     todos: list[PulseTodo] = []
     for row in rows:
+        task_id = str(row["id"] or "").strip()
+        if allowed_task_ids is not None and task_id not in allowed_task_ids:
+            continue
         due_raw = row["deadline_at"] or row["due_date"] or ""
         due_date_iso, days, urgency = _compute_urgency(due_raw, today)
         title = (row["title"] or "(无标题)").strip()
+        event_line_id = str(row["event_line_id"] or "").strip()
+        event_line_is_readable = bool(event_line_id) and (
+            allowed_event_line_ids is None or event_line_id in allowed_event_line_ids
+        )
         todos.append(
             PulseTodo(
                 title=title[:120],
                 due_date=due_date_iso,
                 days_until_due=days,
                 urgency=urgency,
-                source_task_id=row["id"],
-                event_line_id=row["event_line_id"],
-                event_line_name=(row["event_line_name"] or "").strip(),
+                source_task_id=task_id,
+                event_line_id=event_line_id if event_line_is_readable else None,
+                event_line_name=(row["event_line_name"] or "").strip() if event_line_is_readable else "",
             )
         )
 
@@ -305,7 +440,9 @@ def _fetch_upcoming_todos(
     try:
         for row in db.execute(
             """SELECT id, committer, recipient, content, deadline FROM commitments
-               WHERE client_id=? AND COALESCE(status,'pending') NOT IN ('fulfilled','cancelled','done')""",
+               WHERE client_id=?
+                 AND COALESCE(status,'pending') NOT IN ('fulfilled','cancelled','done','candidate')
+                 AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'""",
             (client_id,),
         ).fetchall():
             due_iso, days, urgency = _compute_urgency(row["deadline"] or "", today)
@@ -338,14 +475,19 @@ def _fetch_upcoming_todos(
         for row in db.execute(
             """SELECT id, name, next_step FROM event_lines
                WHERE primary_client_id=? AND next_step IS NOT NULL AND TRIM(next_step)!=''
-                 AND COALESCE(status,'')!='closed' AND closed_at IS NULL""",
-            (client_id,),
+                 AND COALESCE(status,'')!='closed' AND closed_at IS NULL
+                 AND COALESCE(sandbox_id, '')=?
+                 AND COALESCE(organization_id, '')=?""",
+            (client_id, sandbox_id, organization_id),
         ).fetchall():
+            event_line_id = str(row["id"] or "").strip()
+            if allowed_event_line_ids is not None and event_line_id not in allowed_event_line_ids:
+                continue
             due_iso, days, urgency = _compute_urgency("", today)
             todos.append(PulseTodo(
                 title=f"[主线:{row['name']}] {str(row['next_step'] or '').strip()[:90]}"[:120],
                 due_date=due_iso, days_until_due=days, urgency=urgency,
-                source_task_id=f"eventline:{row['id']}", event_line_id=str(row["id"]),
+                source_task_id=f"eventline:{event_line_id}", event_line_id=event_line_id,
                 event_line_name=str(row["name"] or ""),
             ))
     except sqlite3.Error:
@@ -398,6 +540,10 @@ def _fetch_current_blockers(
     db: sqlite3.Connection,
     client_id: str,
     now: datetime,
+    sandbox_id: str,
+    organization_id: str,
+    *,
+    allowed_event_line_ids: frozenset[str] | None = None,
 ) -> list[PulseBlocker]:
     """主线层面的阻塞: status='active' 且 30 天以上无活动, 或 current_blocker 有真内容."""
     try:
@@ -412,15 +558,20 @@ def _fetch_current_blockers(
             WHERE el.primary_client_id = ?
               AND el.status = 'active'
               AND (el.closed_at IS NULL OR el.closed_at = '')
+              AND COALESCE(el.sandbox_id, '') = ?
+              AND COALESCE(el.organization_id, '') = ?
             ORDER BY el.updated_at DESC
             """,
-            (client_id,),
+            (client_id, sandbox_id, organization_id),
         ).fetchall()
     except sqlite3.Error:
         return []
 
     blockers: list[PulseBlocker] = []
     for row in rows:
+        event_line_id = str(row["id"] or "").strip()
+        if allowed_event_line_ids is not None and event_line_id not in allowed_event_line_ids:
+            continue
         last_iso = row["last_activity_at"] or row["updated_at"] or ""
         if not last_iso:
             continue
@@ -452,7 +603,7 @@ def _fetch_current_blockers(
                 title=title[:120],
                 reason=reason,
                 stuck_days=delta_days,
-                event_line_id=row["id"],
+                event_line_id=event_line_id,
                 suggested_action="",
             )
         )
@@ -488,6 +639,8 @@ def compute_pulse_summary_for_clients(
     now: datetime | None = None,
     exclude_smoke: bool = True,
     sandbox_id: str | None = None,
+    allowed_task_ids_by_client: dict[str, frozenset[str]] | None = None,
+    allowed_event_line_ids_by_client: dict[str, frozenset[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """计算所有客户的本周脉搏摘要 - 用于本周概览顶部.
 
@@ -549,6 +702,16 @@ def compute_pulse_summary_for_clients(
             week_start=week_start,
             now=now,
             today=today,
+            allowed_task_ids=(
+                allowed_task_ids_by_client.get(str(client_id), frozenset())
+                if allowed_task_ids_by_client is not None
+                else None
+            ),
+            allowed_event_line_ids=(
+                allowed_event_line_ids_by_client.get(str(client_id), frozenset())
+                if allowed_event_line_ids_by_client is not None
+                else None
+            ),
         )
         summaries.append(summary)
 
@@ -573,19 +736,32 @@ def _build_single_client_summary(
     week_start: datetime,
     now: datetime,
     today: date,
+    allowed_task_ids: frozenset[str] | None = None,
+    allowed_event_line_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     week_start_iso = week_start.isoformat()
+    sandbox_id, organization_id = _client_workspace_scope(db, client_id)
 
     # 本周新文档
     try:
         new_docs = db.execute(
             """
-            SELECT COUNT(*) AS c FROM documents
-            WHERE client_id = ?
-              AND created_at >= ?
-              AND id NOT LIKE 'sysdoc_%'
+            SELECT COUNT(DISTINCT d.id) AS c
+            FROM documents d
+            JOIN v2_documents vd ON vd.document_id = d.id AND vd.client_id = d.client_id
+            JOIN source_registry sr ON sr.raw_reference = vd.id AND sr.client_id = vd.client_id
+            WHERE d.client_id = ?
+              AND d.created_at >= ?
+              AND d.id NOT LIKE 'sysdoc_%'
+              AND d.lifecycle_status = 'active'
+              AND d.is_searchable = 1
+              AND vd.lifecycle_status = 'active'
+              AND vd.is_searchable = 1
+              AND sr.status = 'active'
+              AND sr.sandbox_id = ?
+              AND COALESCE(sr.org_id, '') = ?
             """,
-            (client_id, week_start_iso),
+            (client_id, week_start_iso, sandbox_id, organization_id),
         ).fetchone()
         new_doc_count = int(new_docs["c"]) if new_docs else 0
     except sqlite3.Error:
@@ -593,28 +769,56 @@ def _build_single_client_summary(
 
     # 本周新建任务 (created_at 在本周内)
     try:
-        new_tasks = db.execute(
-            """
-            SELECT COUNT(*) AS c FROM tasks
-            WHERE client_id = ?
-              AND created_at >= ?
-            """,
-            (client_id, week_start_iso),
-        ).fetchone()
-        new_task_count = int(new_tasks["c"]) if new_tasks else 0
+        if allowed_task_ids is not None and not allowed_task_ids:
+            new_task_count = 0
+        else:
+            allowed_clause = ""
+            task_params: list[object] = [client_id, week_start_iso, sandbox_id, organization_id]
+            if allowed_task_ids is not None:
+                placeholders = ",".join("?" for _ in allowed_task_ids)
+                allowed_clause = f"AND id IN ({placeholders})"
+                task_params.extend(sorted(allowed_task_ids))
+            new_tasks = db.execute(
+                f"""
+                SELECT COUNT(*) AS c FROM tasks
+                WHERE client_id = ?
+                  AND created_at >= ?
+                  AND COALESCE(sandbox_id, '') = ?
+                  AND COALESCE(organization_id, '') = ?
+                  AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+                  {allowed_clause}
+                """,
+                tuple(task_params),
+            ).fetchone()
+            new_task_count = int(new_tasks["c"]) if new_tasks else 0
     except sqlite3.Error:
         new_task_count = 0
 
     # 本周新 evidence (调用现有过滤函数)
-    new_evidence = _fetch_weekly_events(db, client_id, week_start)
+    new_evidence = _fetch_weekly_events(db, client_id, week_start, sandbox_id, organization_id)
     new_evidence_count = len(new_evidence)
 
     # 当前卡点 (调用现有函数)
-    blockers = _fetch_current_blockers(db, client_id, now)
+    blockers = _fetch_current_blockers(
+        db,
+        client_id,
+        now,
+        sandbox_id,
+        organization_id,
+        allowed_event_line_ids=allowed_event_line_ids,
+    )
     blocker_count = len(blockers)
 
     # 已逾期待办
-    todos = _fetch_upcoming_todos(db, client_id, today)
+    todos = _fetch_upcoming_todos(
+        db,
+        client_id,
+        today,
+        sandbox_id,
+        organization_id,
+        allowed_task_ids=allowed_task_ids,
+        allowed_event_line_ids=allowed_event_line_ids,
+    )
     overdue_count = sum(1 for t in todos if t.urgency == "overdue")
 
     has_activity = (

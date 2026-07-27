@@ -12,7 +12,7 @@
  *  - 按钮 ghost / outline 风格, 不用实色填充
  *  - chip / pill 统一 text-[10px] font-medium rounded-full
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CircleDollarSign,
   CalendarDays,
@@ -41,6 +41,7 @@ import {
   type GlossaryAttributeRecord,
   type GlossaryAttributeClarifyPayload,
 } from '../../lib/api';
+import { openAuthoritativeDocumentById } from '../../lib/documentAuthorityOpen';
 
 interface GlossaryAttributeReviewSectionProps {
   clientId: string;
@@ -76,52 +77,96 @@ export function GlossaryAttributeReviewSection({
 }: GlossaryAttributeReviewSectionProps) {
   const [attrs, setAttrs] = useState<GlossaryAttributeRecord[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [acting, setActing] = useState<Set<string>>(new Set());
+  const [batchActing, setBatchActing] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showSection, setShowSection] = useState(true);
   const [editingAttr, setEditingAttr] = useState<GlossaryAttributeRecord | null>(null);
+  const scopeVersionRef = useRef(0);
+  const clientIdRef = useRef(clientId);
 
-  const load = async () => {
+  const isCurrentScope = (targetClientId: string, scopeVersion: number) =>
+    clientIdRef.current === targetClientId && scopeVersionRef.current === scopeVersion;
+
+  const load = async (
+    targetClientId = clientIdRef.current,
+    scopeVersion = scopeVersionRef.current,
+  ) => {
     setLoading(true);
+    setLoadError('');
     try {
-      const data = await listGlossaryAttributes(clientId, 'pending');
+      const data = await listGlossaryAttributes(targetClientId, 'pending');
+      if (!isCurrentScope(targetClientId, scopeVersion)) return;
       setAttrs(data.attributes ?? []);
     } catch (err) {
-      flash?.('error', `事实澄清加载失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (!isCurrentScope(targetClientId, scopeVersion)) return;
+      const message = err instanceof Error ? err.message : String(err);
+      setLoadError(message);
+      flash?.('error', `事实澄清加载失败: ${message}`);
     } finally {
-      setLoading(false);
+      if (isCurrentScope(targetClientId, scopeVersion)) setLoading(false);
     }
   };
 
   useEffect(() => {
     if (!clientId) return;
-    void load();
+    clientIdRef.current = clientId;
+    scopeVersionRef.current += 1;
+    const scopeVersion = scopeVersionRef.current;
+    setAttrs([]);
+    setLoadError('');
+    setActing(new Set());
+    setBatchActing(false);
+    setExpanded(new Set());
+    setEditingAttr(null);
+    void load(clientId, scopeVersion);
+    return () => {
+      scopeVersionRef.current += 1;
+    };
   }, [clientId]);
 
   const mark = async (
     attrId: string,
     action: 'verify' | 'reject',
     clarifyPayload?: GlossaryAttributeClarifyPayload,
-  ) => {
+  ): Promise<boolean> => {
+    const targetClientId = clientIdRef.current;
+    const scopeVersion = scopeVersionRef.current;
+    const current = attrs.find((item) => item.id === attrId);
+    if (!current) return false;
     setActing((s) => new Set(s).add(attrId));
     try {
       if (action === 'verify') {
-        await verifyGlossaryAttribute(clientId, attrId, clarifyPayload ?? {});
+        await verifyGlossaryAttribute(targetClientId, attrId, {
+          ...(clarifyPayload ?? {}),
+          revision: current.revision,
+        });
+        if (!isCurrentScope(targetClientId, scopeVersion)) return false;
         flash?.('success', clarifyPayload ? '已澄清并采纳，进入客户档案权威值' : '已采纳，进入客户档案权威值');
       } else {
-        await rejectGlossaryAttribute(clientId, attrId);
+        await rejectGlossaryAttribute(targetClientId, attrId, {
+          revision: current.revision,
+        });
+        if (!isCurrentScope(targetClientId, scopeVersion)) return false;
         flash?.('success', '已拒绝');
       }
       setAttrs((prev) => prev.filter((a) => a.id !== attrId));
       onChanged?.();
+      return true;
     } catch (err) {
+      if (!isCurrentScope(targetClientId, scopeVersion)) return false;
       flash?.('error', `操作失败: ${err instanceof Error ? err.message : String(err)}`);
+      await load(targetClientId, scopeVersion);
+      return false;
     } finally {
-      setActing((s) => {
-        const ns = new Set(s);
-        ns.delete(attrId);
-        return ns;
-      });
+      if (isCurrentScope(targetClientId, scopeVersion)) {
+        setActing((s) => {
+          const ns = new Set(s);
+          ns.delete(attrId);
+          return ns;
+        });
+      }
     }
   };
 
@@ -129,8 +174,13 @@ export function GlossaryAttributeReviewSection({
     const targets = attrs.filter((a) => a.value_category === cat);
     if (targets.length === 0) return;
     if (!confirm(`将批量采纳 ${targets.length} 条「${CATEGORY_META[cat]?.label || cat}」类候选?`)) return;
-    for (const a of targets) {
-      await mark(a.id, 'verify');
+    setBatchActing(true);
+    try {
+      for (const a of targets) {
+        if (!(await mark(a.id, 'verify'))) break;
+      }
+    } finally {
+      if (clientIdRef.current === clientId) setBatchActing(false);
     }
   };
 
@@ -142,10 +192,19 @@ export function GlossaryAttributeReviewSection({
       return;
     }
     if (!confirm(`将批量采纳 ${targets.length} 条高置信度候选（剩余 ${attrs.length - targets.length} 条需要逐条审）?`)) return;
-    for (const a of targets) {
-      await mark(a.id, 'verify');
+    setBatchActing(true);
+    let adopted = 0;
+    try {
+      for (const a of targets) {
+        if (!(await mark(a.id, 'verify'))) break;
+        adopted += 1;
+      }
+    } finally {
+      if (clientIdRef.current === clientId) setBatchActing(false);
     }
-    flash?.('success', `已采纳 ${targets.length} 条进入客户档案`);
+    if (adopted === targets.length) {
+      flash?.('success', `已采纳 ${targets.length} 条进入客户档案`);
+    }
   };
 
   if (!showSection) {
@@ -230,7 +289,20 @@ export function GlossaryAttributeReviewSection({
         </div>
       )}
 
-      {!loading && attrs.length === 0 && (
+      {!loading && loadError && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-4 text-center">
+          <p className="text-[12px] font-medium text-rose-700">事实澄清加载失败：{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="mt-2 rounded-md border border-rose-200 bg-white px-3 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {!loading && !loadError && attrs.length === 0 && (
         <div className="flex flex-col items-center gap-2 py-10 text-center">
           <Inbox size={22} className="text-gray-300" strokeWidth={1.5} />
           <p className="text-[13px] font-medium text-gray-500">暂无待审事实</p>
@@ -246,8 +318,9 @@ export function GlossaryAttributeReviewSection({
           onClose={() => setEditingAttr(null)}
           onConfirm={async (payload) => {
             const id = editingAttr.id;
-            setEditingAttr(null);
-            await mark(id, 'verify', payload);
+            const saved = await mark(id, 'verify', payload);
+            if (saved) setEditingAttr(null);
+            return saved;
           }}
         />
       )}
@@ -298,7 +371,7 @@ export function GlossaryAttributeReviewSection({
                 {isExpanded && (
                   <ul className="border-t border-gray-100 divide-y divide-gray-100">
                     {group.map((a) => {
-                      const inAction = acting.has(a.id);
+                      const inAction = batchActing || acting.has(a.id);
                       const isDateItem = a.value_category === 'date';
                       const verifyLabel = isDateItem ? '已完成' : '采纳';
                       const verifyTitle = isDateItem
@@ -358,16 +431,24 @@ export function GlossaryAttributeReviewSection({
                                   {a.source_evidence}
                                 </p>
                               )}
-                              {a.source_doc_path && (
+                              {(a.source_doc_id || a.source_doc_path) && (
                                 <button
                                   type="button"
+                                  disabled={!a.source_doc_id}
                                   onClick={() => {
-                                    if (a.source_doc_path) {
-                                      void window.yiyuWorkbench.openPath(a.source_doc_path).catch(() => undefined);
-                                    }
+                                    if (!a.source_doc_id) return;
+                                    void openAuthoritativeDocumentById({
+                                      clientId,
+                                      documentId: a.source_doc_id,
+                                      purpose: 'original_open',
+                                    }).catch((error) => {
+                                      flash?.('error', error instanceof Error ? error.message : '来源文档权威核验失败');
+                                    });
                                   }}
-                                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#5B7BFE] hover:text-[#3a5cf0] transition-colors"
-                                  title={`点击打开来源：${a.source_doc_title || a.source_doc_path}`}
+                                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#5B7BFE] hover:text-[#3a5cf0] transition-colors disabled:cursor-not-allowed disabled:text-gray-400"
+                                  title={a.source_doc_id
+                                    ? `核验后打开来源：${a.source_doc_title || a.source_doc_id}`
+                                    : '该记录只有旧文件路径，没有文档稳定编号；权威打开暂不可用'}
                                 >
                                   <Link2 size={11} strokeWidth={1.8} />
                                   {a.source_doc_title || '打开来源文档'}
@@ -428,7 +509,7 @@ export function GlossaryAttributeReviewSection({
 interface ClarifyEditModalProps {
   attr: GlossaryAttributeRecord;
   onClose: () => void;
-  onConfirm: (payload: GlossaryAttributeClarifyPayload) => void | Promise<void>;
+  onConfirm: (payload: GlossaryAttributeClarifyPayload) => boolean | Promise<boolean>;
 }
 
 function ClarifyEditModal({ attr, onClose, onConfirm }: ClarifyEditModalProps) {
@@ -437,6 +518,7 @@ function ClarifyEditModal({ attr, onClose, onConfirm }: ClarifyEditModalProps) {
   const [scope, setScope] = useState(attr.scope || '');
   const [asOfDate, setAsOfDate] = useState(attr.as_of_date || '');
   const [attributeName, setAttributeName] = useState(attr.attribute_name || '');
+  const [saving, setSaving] = useState(false);
 
   const isDate = attr.value_category === 'date';
   const isAmount = attr.value_category === 'amount';
@@ -450,7 +532,13 @@ function ClarifyEditModal({ attr, onClose, onConfirm }: ClarifyEditModalProps) {
       asOfDate: asOfDate.trim() || null,
       attributeName: attributeName.trim() || undefined,
     };
-    await onConfirm(payload);
+    if (saving) return;
+    setSaving(true);
+    try {
+      await onConfirm(payload);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -574,6 +662,7 @@ function ClarifyEditModal({ attr, onClose, onConfirm }: ClarifyEditModalProps) {
           <button
             type="button"
             onClick={onClose}
+            disabled={saving}
             className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-[12px] font-medium text-gray-600 transition-colors hover:bg-gray-50"
           >
             取消
@@ -581,10 +670,11 @@ function ClarifyEditModal({ attr, onClose, onConfirm }: ClarifyEditModalProps) {
           <button
             type="button"
             onClick={handleSave}
+            disabled={saving}
             className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[12px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
           >
-            <Check size={12} strokeWidth={2} />
-            保存并采纳
+            {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} strokeWidth={2} />}
+            {saving ? '正在保存' : '保存并采纳'}
           </button>
         </footer>
       </div>

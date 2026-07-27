@@ -48,7 +48,6 @@ type TopicsManagementViewProps = {
 type AdvisorJudgmentCardModel = {
   id: string;
   candidate?: TopicCandidate;
-  isExample: boolean;
   conclusion: string;
   relatedObject: string;
   intelligenceBrief: string[];
@@ -67,7 +66,7 @@ type AdvisorBriefingViewModel = {
   basis: string;
   backgroundNotes: string[];
   judgments: AdvisorJudgmentCardModel[];
-  isExampleOnly: boolean;
+  isEmpty: boolean;
 };
 
 type AdvisorProfileDraft = {
@@ -87,36 +86,6 @@ type TaskPromotionDialogState = {
   collaboratorIds: string[];
   dueDate: string;
   eventLineId: string;
-};
-
-const EXAMPLE_JUDGMENT: AdvisorJudgmentCardModel = {
-  id: 'example-advisor-judgment',
-  isExample: true,
-  conclusion: '示例：广东公益资助征集出现青少年心理健康服务方向',
-  relatedObject: '客户相关：测试机构A',
-  intelligenceBrief: [
-    '结论：某广东公益资助征集把青少年心理健康服务列为支持方向，公开材料显示可能涉及服务平台搭建、学校/社区协作和项目计划书提交。',
-    '目前能确定的是议题方向、资助属性和省内落地场景；申报主体、截止时间、预算口径仍需复核原文。',
-  ],
-  intelligenceAssessment: [
-    '结论：这类线索不应先理解成“马上申报”，而应先判断它是否能成为本地合作入口。',
-    '机会：议题、地域和资助属性同时匹配，可能帮助测试机构A把课程或陪伴经验包装成公共服务项目。',
-    '风险：若申报主体、服务地域或执行场景要求较窄，测试机构A可能需要本地伙伴联合参与。',
-  ],
-  assessmentContext: [
-    '底座命中：儿童青少年心理健康、广东、资助机会 / 合作窗口。',
-    '待核验：申报主体限制、截止时间、联合申报规则。',
-  ],
-  actionAdvice: [
-    '结论：先做可行性判断，再决定是否进入完整申报准备。',
-    '第一步：核对申报主体限制、截止时间、联合申报规则。',
-    '第二步：整理测试机构A可贡献的课程内容、师资/督导支持、学校/社区/家庭服务经验。',
-  ],
-  evidenceStatus: '示例 / 未核验',
-  evidenceChain: ['示例资助公告页', '示例申报指南', '示例发布日期与截止日期', '示例主办方公开信息'],
-  recommendationBasis: ['命中客户画像：儿童青少年心理健康', '命中地域：广东省内公益服务资源', '命中优先机会类型：资助机会 / 合作窗口', '来源形态为可复核的机构公告，而非泛新闻聚合页'],
-  groundingFacts: ['测试机构A样本画像：战略陪伴客户', '服务对象：儿童青少年心理健康相关群体', '当前关注：资助机会、合作方、政策窗口', '资料缺口：具体项目计划、预算区间、近期待申报方向'],
-  sourceSummary: '示例公开来源摘要：某机构拟支持广东省内青少年心理健康服务能力建设项目，要求申报方具备相关服务经验并提交项目计划书。',
 };
 
 const DEFAULT_ADVISOR_QUESTIONS = [
@@ -327,7 +296,7 @@ function relatedObjectName(
 }
 
 function evidenceStatusText(candidate?: TopicCandidate) {
-  if (!candidate) return '示例 / 未核验';
+  if (!candidate) return '暂无候选';
   if (candidate.evidenceStatus === 'accepted') return '已核验';
   if (candidate.evidenceStatus === 'rejected') return '已排除';
   if (candidate.evidenceStatus === 'candidate') return '未核验';
@@ -335,7 +304,7 @@ function evidenceStatusText(candidate?: TopicCandidate) {
   return '来源待核验';
 }
 
-function isExampleCandidate(candidate: TopicCandidate) {
+function isDemoCandidate(candidate: TopicCandidate) {
   const text = [candidate.title, candidate.summary, candidate.source].join(' ');
   return /示例|样例|mock|demo/i.test(text);
 }
@@ -355,7 +324,7 @@ function candidatePriority(candidate: TopicCandidate) {
 }
 
 function hasEnoughJudgmentValue(candidate: TopicCandidate) {
-  if (isExampleCandidate(candidate)) return false;
+  if (isDemoCandidate(candidate)) return false;
   if (candidate.contentKind && candidate.contentKind !== 'advisor_intelligence') return false;
   const deep = candidate.deepAnalysis && typeof candidate.deepAnalysis === 'object' && !Array.isArray(candidate.deepAnalysis)
     ? candidate.deepAnalysis as Record<string, unknown>
@@ -516,11 +485,6 @@ function advisorMaterialLooksInternal(value: string) {
   return /命中客户画像|命中地域|命中机会类型|推荐依据|底座事实|这条公开信息与|可能相关|值得关注|建议关注|建议跟进/.test(text);
 }
 
-function candidateLooksLikeFundingWindow(candidate: TopicCandidate) {
-  const text = `${candidate.title || ''} ${candidate.summary || ''} ${candidate.source || ''}`;
-  return /资助|公益创投|申报|征集|招募|资金|基金|合作|政策窗口|青少年心理健康|平台搭建/.test(text);
-}
-
 function buildIntelligenceBrief(candidate: TopicCandidate) {
   const memo = advisorMemoSections(candidate);
   if (memo.brief) return memoSectionLines(memo.brief);
@@ -535,17 +499,10 @@ function buildIntelligenceAssessment(candidate: TopicCandidate, recommendationBa
   const fromDeepAnalysis = deepAnalysisText(candidate, 'advisorAssessment');
   const preferred = fromDeepAnalysis || candidate.whyRecommended?.trim() || candidate.relevanceReason?.trim() || relationReason;
   const shouldIgnorePreferred = advisorMaterialLooksInternal(preferred);
-  const fallback = candidateLooksLikeFundingWindow(candidate)
-    ? [
-        '结论：这条线索的价值不在“又出现一个公益创投”，而在它可能提供了一个把测试机构A青少年心理健康服务转成本地联合方案的入口。',
-        '如果通知允许外地机构联合参与，测试机构A可以把课程、督导、学校/社区服务经验包装成合作能力；如果限定本地注册或本地执行主体，就应先找南沙本地伙伴，而不是直接投入完整申报。',
-        '真正需要判断的是主体条件、联合规则、截止时间和材料成本是否过线；这些硬条件过不了，线索就应降级为合作观察，而不是推进申报。',
-      ]
-    : [
-        '结论：这条线索暂时只能进入初筛，不能直接判断为高价值机会。',
-        '它需要先和客户/项目的真实近况对上：服务对象、地域、当前任务、可投入资源和已有合作基础至少要有一项能形成明确连接。',
-        '如果只能停留在主题相似，就应作为弱线索留存；只有能落到机会、风险、合作或政策窗口，才值得进入行动层。',
-      ];
+  const fallback = [
+    '结论：当前候选缺少可引用的真实研判结果，不能据此判断行动价值。',
+    '请先补充来源正文、对象关系与约束条件，或重新运行画像分析；在证据补齐前只保留为待核验线索。',
+  ];
   if (shouldIgnorePreferred) return fallback;
   const lines = splitAdvisorLines(
     preferred,
@@ -572,30 +529,20 @@ function buildActionAdvice(candidate: TopicCandidate) {
   const memo = advisorMemoSections(candidate);
   if (memo.action) return memoSectionLines(memo.action);
   const actionPlan = deepAnalysisLines(candidate, 'actionPlan', 5);
-  const fallback = candidateLooksLikeFundingWindow(candidate)
-    ? [
-        '结论：先做 30 分钟硬条件初筛，再决定是否转为正式推进任务。',
-        '第一步：核对正式通知里的申报主体、地域限制、截止时间、资助额度分档、是否允许联合申报。',
-        '第二步：准备一页初筛材料：测试机构A可贡献的服务对象、课程/督导能力、过往服务证据、预算框架和潜在本地伙伴。',
-        '第三步：条件过线后再交给战略陪伴负责人判断申报路径；主体或地域不匹配时，转为寻找合作方的线索。',
-      ]
-    : [
-        '结论：先核验事实和匹配条件，再决定是否转任务。',
-        '第一步：确认来源、主体、时间和对象关系是否可靠。',
-        '第二步：把可行动信息与背景资料分开，避免让宽泛线索占用团队精力。',
-        '第三步：只有能落到具体机会、风险或合作窗口时，再交给负责人处理。',
-      ];
+  const fallback = [
+    '结论：当前没有可引用的真实行动方案，暂不应直接转成执行任务。',
+    '第一步：补齐来源、主体、时间、对象关系和关键约束。',
+    '第二步：重新生成并核验行动建议；只有形成明确目标与验收条件后再转任务。',
+  ];
   if (
     actionPlan.length >= 3
     && !actionPlan.some((line) => advisorMaterialLooksInternal(line))
     && !actionPlan.join(' ').includes('先核对正式申报通知')
   ) return actionPlan;
   if (actionPlan.length) return fallback;
-  return splitAdvisorLines(
-    candidate.suggestedAction?.trim() || '',
-    '结论：先做可行性判断，再决定是否转成完整申报或合作推进任务。',
-    4,
-  ).map((line, index) => {
+  const suggestedAction = candidate.suggestedAction?.trim() || '';
+  if (!suggestedAction || advisorMaterialLooksInternal(suggestedAction)) return fallback;
+  return splitAdvisorLines(suggestedAction, '', 4).map((line, index) => {
     if (advisorMaterialLooksInternal(line)) return fallback[index] || line;
     if (index === 0 && !line.startsWith('结论：')) return `结论：${line}`;
     return line;
@@ -620,7 +567,6 @@ function buildJudgmentModel(
   return {
 	    id: candidate.id,
 	    candidate,
-	    isExample: false,
 	    conclusion: cleanAdvisorHeadline(candidate.title || sourceSummary),
 	    relatedObject,
 	    intelligenceBrief: buildIntelligenceBrief(candidate),
@@ -631,7 +577,9 @@ function buildJudgmentModel(
 	    evidenceChain: buildEvidenceChain(candidate),
 	    groundingFacts: deepAnalysisLines(candidate, 'groundingFacts', 8).length
 	      ? deepAnalysisLines(candidate, 'groundingFacts', 8)
-	      : (candidate.groundingFactRefs?.length ? candidate.groundingFactRefs : recommendationBasis.slice(0, 3)),
+	      : (candidate.groundingFactRefs?.length
+	        ? candidate.groundingFactRefs
+	        : ['暂无已确认底座事实；转任务前需补充对象关系与来源核验。']),
 	    sourceSummary,
 	    recommendationBasis,
 		  };
@@ -727,15 +675,15 @@ function buildBriefingViewModel(
     .slice(0, 3)
     .map((candidate) => buildJudgmentModel(candidate, profileByRadarId, radarById));
 
-  const isExampleOnly = judgments.length === 0;
+  const isEmpty = judgments.length === 0;
   return {
     title: '外部情报顾问简报',
     basis: profiles.length
       ? `本轮已结合 ${profiles.filter((profile) => !profile.deletedAt).length || profiles.length} 个组织、客户或项目背景，以及近期公开线索生成判断。未核验内容会明确标注。`
       : '本轮会结合组织、客户、项目和近期公开信息生成判断；当前还缺少足够的真实背景与公开线索。',
     backgroundNotes: buildBackgroundNotes(profiles),
-    judgments: isExampleOnly ? [EXAMPLE_JUDGMENT] : judgments,
-    isExampleOnly,
+    judgments,
+    isEmpty,
   };
 }
 
@@ -963,8 +911,8 @@ export function TopicsManagementView({
 
   const openTaskPromotionDialog = (item: AdvisorJudgmentCardModel) => {
     const candidate = item.candidate;
-    if (!candidate || item.isExample) {
-      flash('info', '示例内容不能转任务');
+    if (!candidate) {
+      flash('info', '情报不存在或已失效');
       return;
     }
     if (candidate.convertedTaskId || (relatedTasksByCandidate.get(candidate.id) || []).length > 0) {
@@ -985,7 +933,7 @@ export function TopicsManagementView({
     const item = taskDialogItem;
     const draftState = taskDialogDraft;
     const candidate = item?.candidate;
-    if (!item || !draftState || !candidate || item.isExample) return;
+    if (!item || !draftState || !candidate) return;
     if (taskPendingId) return;
     setTaskPendingId(candidate.id);
     try {
@@ -1032,8 +980,8 @@ export function TopicsManagementView({
 
   const handleAskQuestion = async (item: AdvisorJudgmentCardModel, question: string) => {
     const candidate = item.candidate;
-    if (!candidate || item.isExample) {
-      flash('info', '示例内容不能追问');
+    if (!candidate) {
+      flash('info', '情报不存在或已失效');
       return;
     }
     const normalizedQuestion = question.trim();
@@ -1069,7 +1017,7 @@ export function TopicsManagementView({
 
   const handleDeleteJudgment = async (item: AdvisorJudgmentCardModel) => {
     const candidate = item.candidate;
-    if (!isAdmin || !candidate || item.isExample || deletePendingId) return;
+    if (!isAdmin || !candidate || deletePendingId) return;
     const confirmed = window.confirm('确认删除这条情报吗？删除后它会从情报站隐藏；如果同一来源再次被抓取，系统也会尽量避免重复推荐。');
     if (!confirmed) return;
     setDeletePendingId(candidate.id);
@@ -1091,7 +1039,7 @@ export function TopicsManagementView({
         <header className="rounded-lg border border-gray-200 bg-white px-7 py-6 shadow-sm">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full bg-gray-950 px-3 py-1 text-[12px] font-bold text-white">{viewModel.title}</span>
-            {viewModel.isExampleOnly && <span className="rounded-full bg-amber-50 px-3 py-1 text-[12px] font-bold text-amber-700">含折叠示例</span>}
+            {viewModel.isEmpty && <span className="rounded-full bg-slate-100 px-3 py-1 text-[12px] font-bold text-slate-600">暂无可信精选</span>}
           </div>
           <p className="mt-4 max-w-[820px] text-[15px] leading-8 text-gray-700">{viewModel.basis}</p>
 
@@ -1159,9 +1107,9 @@ export function TopicsManagementView({
             <h2 className="mt-2 text-[22px] font-black text-gray-950">精选顾问判断</h2>
           </div>
 
-          {viewModel.isExampleOnly && (
-            <div className="rounded-lg border border-dashed border-amber-200 bg-amber-50/70 px-5 py-4 text-[13px] leading-6 text-amber-800">
-              本轮没有达到推荐门槛的外部情报。后台可能已补充公开资料或保留弱线索，但不会用宽泛内容撑满简报；下方只保留一个结构示例。
+          {viewModel.isEmpty && (
+            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-5 py-4 text-[13px] leading-6 text-slate-700">
+              本轮没有达到推荐门槛且具备真实依据的外部情报。后台可能已补充公开资料或保留弱线索，但不会用演示内容或未经证实的判断撑满简报。
             </div>
           )}
 
@@ -1178,7 +1126,6 @@ export function TopicsManagementView({
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      {item.isExample && <span className="rounded-full bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-700">示例</span>}
                       <span className="rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-700">{item.relatedObject}</span>
                       <span className="rounded-full bg-gray-100 px-2.5 py-1 text-[11px] font-bold text-gray-600">{item.evidenceStatus}</span>
                       {taskLinked && <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700">已转任务</span>}
@@ -1186,35 +1133,24 @@ export function TopicsManagementView({
                     <h3 className="mt-3 text-[18px] font-black leading-snug text-gray-950">{item.conclusion}</h3>
                   </div>
                   <div className="flex shrink-0 flex-wrap gap-2 sm:flex-col sm:items-stretch">
-                    {item.isExample ? (
-                      <button
-                        type="button"
-                        disabled
-                        className="inline-flex items-center justify-center gap-1 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-[12px] font-bold text-gray-400"
-                      >
-                        示例不可操作
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openTaskPromotionDialog(item)}
-                        disabled={taskPendingId === candidate?.id || taskLinked}
-                        className="inline-flex items-center justify-center gap-1 rounded-md bg-gray-950 px-3 py-2 text-[12px] font-bold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-300"
-                      >
-                        {taskPendingId === candidate?.id ? <Loader2 size={14} className="animate-spin" /> : <FilePlus2 size={14} />}
-                        {taskLinked ? '已转任务' : '转任务'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => openTaskPromotionDialog(item)}
+                      disabled={taskPendingId === candidate?.id || taskLinked}
+                      className="inline-flex items-center justify-center gap-1 rounded-md bg-gray-950 px-3 py-2 text-[12px] font-bold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-300"
+                    >
+                      {taskPendingId === candidate?.id ? <Loader2 size={14} className="animate-spin" /> : <FilePlus2 size={14} />}
+                      {taskLinked ? '已转任务' : '转任务'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setQuestionPanelItemId(item.id)}
-                      disabled={item.isExample}
-                      className="inline-flex items-center justify-center gap-1 rounded-md border border-indigo-100 bg-indigo-50 px-3 py-2 text-[12px] font-bold text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-indigo-100 bg-indigo-50 px-3 py-2 text-[12px] font-bold text-indigo-700 hover:bg-indigo-100"
                     >
                       <MessageCircle size={14} />
                       追问
                     </button>
-                    {isAdmin && candidate && !item.isExample && (
+                    {isAdmin && candidate && (
                       <button
                         type="button"
                         onClick={() => void handleDeleteJudgment(item)}

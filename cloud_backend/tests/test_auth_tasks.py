@@ -420,6 +420,11 @@ def test_register_approve_login_and_collaboration_flow():
         headers=qinghua_headers,
     )
     assert accepted.status_code == 200, accepted.text
+    duplicate_accept = client.post(
+        f"/api/v1/tasks/{body['id']}/collaborators/user_qinghua/accept",
+        headers=qinghua_headers,
+    )
+    assert duplicate_accept.status_code == 409, duplicate_accept.text
 
     collaborator_update = client.patch(
         f"/api/v1/tasks/{body['id']}",
@@ -441,6 +446,12 @@ def test_register_approve_login_and_collaboration_flow():
     )
     assert returned.status_code == 200, returned.text
     assert any(item["inboxStatus"] == "returned" for item in returned.json()["collaborators"])
+    duplicate_return = client.post(
+        f"/api/v1/tasks/{body['id']}/collaborators/user_jianing/return",
+        json={"reason": "重复退回不应覆盖原原因"},
+        headers=jianing_headers,
+    )
+    assert duplicate_return.status_code == 409, duplicate_return.text
 
     activity = client.get(f"/api/v1/tasks/{body['id']}/activity", headers=user_headers)
     assert activity.status_code == 200
@@ -926,6 +937,8 @@ def test_review_dashboard_works_for_task_with_event_line_context():
             "description": "围绕测试机构E合作范围继续推进方案整理。",
             "priority": "high",
             "listId": "list-0",
+            # 事件复盘只包含负责人或已接受协作者；仅发起人不自动成为参与者。
+            "ownerId": "user_admin",
             "dueDate": "2026-03-20T10:00",
             "clientId": "client_demo_yellow_river",
             "eventLineId": event_line_id,
@@ -1022,10 +1035,29 @@ def test_personal_growth_content_is_self_only_and_excluded_from_team_report():
 
     week_label = "2026-W11"
     jianing_headers = auth_headers(client, "jianing@yiyu-system.com", "Simulate123!")
+    personal_task = client.post(
+        "/api/v1/tasks",
+        json={
+            "title": "只属于佳乐的个人调整",
+            "description": "不能因为客户端错标内容域而进入工作复盘。",
+            "priority": "normal",
+            "listId": "list-0",
+            "scopeMode": "PERSONAL_ONLY",
+        },
+        headers=jianing_headers,
+    )
+    assert personal_task.status_code == 200, personal_task.text
     submitted = client.post(
         "/api/v1/reviews/weekly",
         json={
             "weekLabel": week_label,
+            "taskEntries": [
+                {
+                    "taskId": personal_task.json()["id"],
+                    "contentDomain": "work",
+                    "note": "客户端恶意错标也必须留在个人域。",
+                }
+            ],
             "workProgress": "完成客户材料整理并推进会议纪要落地。",
             "workBlocker": "跨部门协作信息不同步。",
             "blockerType": "协作卡住",
@@ -1041,8 +1073,15 @@ def test_personal_growth_content_is_self_only_and_excluded_from_team_report():
     )
     assert submitted.status_code == 200, submitted.text
     dashboard = submitted.json()
-    assert dashboard["personalGrowthCard"]["summary"].startswith("我最近有些焦虑")
+    assert "客户端恶意错标也必须留在个人域" in dashboard["personalGrowthCard"]["summary"]
     assert dashboard["workSignalCard"]["contentDomain"] == "work"
+    assert "客户端恶意错标也必须留在个人域" not in dashboard["currentReview"]["workFreeNote"]
+    stored_entry = client.app.state.app_state.db.fetchone(
+        "SELECT content_domain FROM weekly_review_task_entries WHERE review_id = ? AND task_id = ?",
+        (dashboard["currentReview"]["id"], personal_task.json()["id"]),
+    )
+    assert stored_entry is not None
+    assert stored_entry["content_domain"] == "personal"
 
     qinghua_headers = auth_headers(client, "qinghua@yiyu-system.com", "Simulate123!")
     team_dashboard = client.get(f"/api/v1/reviews/dashboard?weekLabel={week_label}", headers=qinghua_headers)
@@ -1310,6 +1349,16 @@ def test_org_model_profile_roundtrip():
     assert reread_payload['focusItems'][0]['evidenceKeywords'] == ['管理信号', '周总结', '组织判断']
     assert reread_payload['departmentPlans'][0]['dependencies'] == ['等待科技发展部确认能力边界']
     assert reread_payload['roleProcessTemplates'][0]['commonBlockers'] == ['资料未补齐', '等待部门确认']
+
+    stable_name = reread_payload['organization']['name']
+    blank_payload = dict(reread_payload)
+    blank_payload['organization'] = dict(reread_payload['organization'], name='   ')
+    rejected = client.post('/api/v1/settings/org-model/profile', json=blank_payload, headers=headers)
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()['detail'] == '组织名称不能为空。'
+    after_rejection = client.get('/api/v1/settings/org-model/profile', headers=headers)
+    assert after_rejection.status_code == 200, after_rejection.text
+    assert after_rejection.json()['organization']['name'] == stable_name
 
 
 def test_task_org_link_and_department_control_permissions():
@@ -1703,3 +1752,33 @@ def test_org_model_backfill_restores_missing_task_links_for_existing_tasks():
     restored = app.state.app_state.db.fetchone("SELECT * FROM task_org_links WHERE task_id = ?", (task_id,))
     assert restored is not None
     assert str(restored["department_id"]) == "dept_customer_service"
+
+
+def test_empty_weekly_review_is_rejected_without_authoritative_rows():
+    app = create_app()
+    client = TestClient(app)
+    headers = auth_headers(client, "admin@yiyu-system.com", "Admin123!")
+    week_label = "2099-W52"
+
+    response = client.post(
+        "/api/v1/reviews/weekly",
+        json={
+            "weekLabel": week_label,
+            "taskEntries": [],
+            "workFreeNote": "",
+            "personalGrowthNote": "",
+            "personalPrivateNote": "",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "weekly_review_material_required"
+    db = client.app.state.app_state.db
+    assert int(
+        db.scalar(
+            "SELECT COUNT(*) FROM weekly_review_entries WHERE week_label = ?",
+            (week_label,),
+        )
+        or 0
+    ) == 0

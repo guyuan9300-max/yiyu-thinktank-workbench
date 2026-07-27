@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +30,10 @@ class FakeBriefAi:
     def get_health(self):
         return SimpleNamespace(provider="fake", model="fake-brief-model")
 
+    @contextmanager
+    def use_sandbox(self, sandbox_id: str):
+        yield self
+
     def generate_task_context_brief(self, *, material_pack: dict[str, object]) -> dict[str, object]:
         self.material_packs.append(material_pack)
         return {
@@ -40,11 +45,26 @@ class FakeBriefAi:
         }
 
 
+class FailOnAutomaticModelAi(FakeBriefAi):
+    def __init__(self) -> None:
+        super().__init__()
+        self.raw_generation_calls = 0
+
+    def get_health(self):
+        return SimpleNamespace(provider="organization_direct", model="real-model", ready=True)
+
+    def _qwen_generate(self, **_kwargs):
+        self.raw_generation_calls += 1
+        raise AssertionError("read-only session must not invoke the configured organization model")
+
+
 def _db(tmp_path: Path) -> Database:
     return Database(tmp_path / "app.db")
 
 
 def _seed_project_brief_materials(db: Database) -> None:
+    operator_row = db.fetchone("SELECT id FROM operators ORDER BY created_at LIMIT 1")
+    operator_id = str(operator_row["id"]) if operator_row is not None else "user_1"
     db.execute(
         """
         INSERT INTO clients(id, name, alias, domain, type, intro, stage, created_at, updated_at)
@@ -117,12 +137,12 @@ def _seed_project_brief_materials(db: Database) -> None:
                 current_blocker, next_action, recent_decision, evidence_count, source_type,
                 source_id, tags_json, tag_ids_json, created_at, updated_at
             )
-            VALUES(?, ?, ?, 'done', 'normal', 'list_default', 'user_1', '顾源源',
+            VALUES(?, ?, ?, 'done', 'normal', 'list_default', ?, '顾源源',
                    'done', '', ?, 60, 'COLLAB_SHARED', 'client_yunnan', ?,
                    '', '继续收束报告结构', ?, 2, 'manual',
                    NULL, '[]', '[]', ?, ?)
             """,
-            (task_id, title, desc, due_date, event_line_id, decision, NOW, NOW),
+            (task_id, title, desc, operator_id, due_date, event_line_id, decision, NOW, NOW),
         )
     db.execute(
         """
@@ -188,10 +208,11 @@ def _seed_project_brief_materials(db: Database) -> None:
             """
             INSERT INTO v2_documents(
                 id, client_id, document_id, original_path, managed_path, file_name, kind,
-                preview_text, doc_index_text, markdown_content, content_hash, imported_at, updated_at
+                preview_text, doc_index_text, markdown_content, content_hash, imported_at, updated_at,
+                source_entity_type, source_entity_id
             )
             VALUES(?, 'client_yunnan', ?, '/tmp/source', '/tmp/managed', ?, 'docx',
-                   '', '', '', ?, ?, ?)
+                   '', '', '', ?, ?, ?, 'event_line', 'eline_yunnan')
             """,
             (doc_id, document_id, file_name, doc_id, NOW, NOW),
         )
@@ -246,16 +267,16 @@ def _seed_thin_materials(db: Database) -> None:
     )
 
 
-def test_material_pack_uses_same_client_tasks_and_data_center_chunks(tmp_path: Path):
+def test_material_pack_uses_same_event_line_tasks_and_data_center_chunks(tmp_path: Path):
     db = _db(tmp_path)
     _seed_project_brief_materials(db)
 
     pack = build_task_context_brief_material_pack(db, "task_report")
 
     assert pack["coverage"]["eventLineTaskCount"] == 3
-    assert pack["coverage"]["sameClientTaskCount"] >= 5
+    assert pack["coverage"]["sameClientTaskCount"] == 0
     assert pack["coverage"]["documentChunkCount"] >= 3
-    assert any(item["title"] == "云南儿童报告第六章" for item in pack["sameClientTasks"])
+    assert pack["sameClientTasks"] == []
     chunk_text = json.dumps(pack["dataCenterDocumentChunks"], ensure_ascii=False)
     assert "20家" in chunk_text
     assert "资助决策" in chunk_text
@@ -337,3 +358,134 @@ def test_context_brief_batch_api_returns_cached_brief_without_proposal(tmp_path:
     assert len(fake_ai.material_packs) == 1
     assert int(db.scalar("SELECT COUNT(1) AS count FROM proposal_records")) == 0
     client.__exit__(None, None, None)
+
+
+def test_read_only_cloud_session_never_generates_context_brief(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.setenv("YIYU_READ_ONLY_CLOUD_SESSION", "1")
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        db = client.app.state.app_state.db
+        _seed_project_brief_materials(db)
+        fake_ai = FakeBriefAi()
+        client.app.state.app_state.ai = fake_ai
+
+        batch = client.post(
+            "/api/v1/tasks/context-briefs/batch",
+            json={"taskIds": ["task_report"]},
+        )
+        single = client.get("/api/v1/tasks/task_report/context-brief")
+
+        assert batch.status_code == 200, batch.text
+        assert single.status_code == 200, single.text
+        assert batch.json()["briefs"][0]["qualityFlags"] == ["read_only_session"]
+        assert single.json()["qualityFlags"] == ["read_only_session"]
+        assert fake_ai.material_packs == []
+        assert int(db.scalar("SELECT COUNT(1) FROM task_context_brief_snapshots")) == 0
+
+
+def test_read_only_cloud_session_returns_existing_context_brief_without_refresh(
+    tmp_path: Path,
+    monkeypatch,
+):
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        db = client.app.state.app_state.db
+        _seed_project_brief_materials(db)
+        fake_ai = FakeBriefAi()
+        client.app.state.app_state.ai = fake_ai
+        expected = generate_task_context_brief_snapshot(db, fake_ai, "task_report")
+        assert len(fake_ai.material_packs) == 1
+
+        db.execute(
+            """
+            INSERT INTO v2_chunks(
+                id, v2_document_id, v2_section_id, chunk_index, section_label,
+                content, searchable_text, char_count, created_at
+            )
+            VALUES(
+                'v2doc_score_read_only_change', 'v2doc_score', 'v2doc_score_section',
+                10, '只读期间新增材料', '该变化正常会使材料哈希失效。',
+                '云南 报告 新材料', 16, ?
+            )
+            """,
+            (NOW,),
+        )
+        monkeypatch.setenv("YIYU_READ_ONLY_CLOUD_SESSION", "1")
+        fake_ai.material_packs.clear()
+
+        response = client.post(
+            "/api/v1/tasks/context-briefs/batch",
+            json={"taskIds": ["task_report"]},
+        )
+
+        assert response.status_code == 200, response.text
+        actual = response.json()["briefs"][0]
+        assert actual["brief"] == expected["brief"]
+        assert actual["materialPackHash"] == expected["materialPackHash"]
+        assert fake_ai.material_packs == []
+        assert int(db.scalar("SELECT COUNT(1) FROM task_context_brief_snapshots")) == 1
+
+
+def test_read_only_cloud_session_uses_rule_smart_brief_without_model(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.setenv("YIYU_READ_ONLY_CLOUD_SESSION", "1")
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        db = client.app.state.app_state.db
+        _seed_project_brief_materials(db)
+        strict_ai = FailOnAutomaticModelAi()
+        client.app.state.app_state.ai = strict_ai
+
+        response = client.post(
+            "/api/v1/tasks/smart-briefs",
+            json={
+                "tasks": [
+                    {
+                        "id": "task_report",
+                        "title": "重新梳理云南报告结构",
+                        "desc": "把评审、尽调和机构案例组织成报告主线。",
+                        "clientId": "client_yunnan",
+                        "eventLineId": "eline_yunnan",
+                    }
+                ]
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()[0]["taskId"] == "task_report"
+        assert strict_ai.raw_generation_calls == 0
+
+
+def test_read_only_cloud_session_does_not_start_weekly_overview_refresh(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.setenv("YIYU_READ_ONLY_CLOUD_SESSION", "1")
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        db = client.app.state.app_state.db
+        before = int(
+            db.scalar(
+                "SELECT COUNT(1) FROM settings WHERE key LIKE 'weekly_overview_refresh_status%'"
+            )
+        )
+
+        response = client.post(
+            "/api/v1/reviews/weekly-overview/refresh",
+            json={"weekLabel": "2026-W17", "perspective": "mine"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "idle"
+        assert response.json()["failureReason"] == "read_only_cloud_session"
+        after = int(
+            db.scalar(
+                "SELECT COUNT(1) FROM settings WHERE key LIKE 'weekly_overview_refresh_status%'"
+            )
+        )
+        assert after == before

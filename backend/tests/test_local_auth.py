@@ -320,8 +320,8 @@ def test_cloud_login_binds_current_local_identity(tmp_path: Path, monkeypatch) -
     client = make_client(tmp_path / "data")
     state = client.app.state.app_state
     db = state.db
-    state.cloud_api_url = "http://cloud.example.test"
-    db.set_setting("cloud_api_url", "http://cloud.example.test")
+    state.cloud_api_url = "https://cloud.example.test"
+    db.set_setting("cloud_api_url", "https://cloud.example.test")
 
     local = client.post(
         "/api/v1/local-auth/register",
@@ -369,7 +369,15 @@ def test_cloud_login_binds_current_local_identity(tmp_path: Path, monkeypatch) -
         if method == "GET" and url.endswith("/api/v1/cloud-instance"):
             return FakeCloudResponse(200, {"cloudInstanceId": "cli-org-ai-sync", "service": "test", "version": "test"})
         if method == "GET" and url.endswith("/api/v1/me/org-membership"):
-            return FakeCloudResponse(200, {"hasOrganization": False})
+            return FakeCloudResponse(
+                200,
+                {
+                    "hasOrganization": True,
+                    "organizationId": "cloud-org-1",
+                    "membershipStatus": "approved",
+                    "accountStatus": "approved",
+                },
+            )
         raise AssertionError(f"unexpected cloud request: {method} {url}")
 
     monkeypatch.setattr(app_main.httpx, "request", fake_cloud_request)
@@ -402,8 +410,8 @@ def test_cloud_login_binds_current_local_identity(tmp_path: Path, monkeypatch) -
 def test_cloud_login_reports_redirect_without_json_decode_leak(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path / "data")
     state = client.app.state.app_state
-    state.cloud_api_url = "http://cloud.example.test"
-    state.db.set_setting("cloud_api_url", "http://cloud.example.test")
+    state.cloud_api_url = "https://cloud.example.test"
+    state.db.set_setting("cloud_api_url", "https://cloud.example.test")
 
     class RedirectResponse:
         status_code = 301
@@ -436,8 +444,8 @@ def test_cloud_login_reports_redirect_without_json_decode_leak(tmp_path: Path, m
 def test_cloud_login_syncs_org_ai_to_sandbox_direct_store_for_member(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path / "data")
     state = client.app.state.app_state
-    state.cloud_api_url = "http://cloud.example.test"
-    state.db.set_setting("cloud_api_url", "http://cloud.example.test")
+    state.cloud_api_url = "https://cloud.example.test"
+    state.db.set_setting("cloud_api_url", "https://cloud.example.test")
     state.ai.configure(
         "mock",
         "mock-summarizer",
@@ -573,12 +581,20 @@ def test_cloud_login_syncs_org_ai_to_sandbox_direct_store_for_member(tmp_path: P
         configVersion="cfg-v2",
         aiModel="shared-org-model-v2",
     )
+    monkeypatch.setenv("YIYU_DISABLE_EXTERNAL_MODELS", "1")
     rotated = client.post("/api/v1/settings/org-ai-runtime/sync")
     assert rotated.status_code == 200, rotated.text
     assert rotated.json()["state"] == "ready_direct"
     assert rotated.json()["configVersion"] == "cfg-v2"
     assert rotated.json()["model"] == "shared-org-model-v2"
     assert rotated.json()["fingerprint"] != first_fingerprint
+    assert state.ai.get_health().provider == "mock"
+    assert state.ai.organization_direct_configuration_health().ready is True
+    assert (
+        state.ai.organization_direct_configuration_health().fingerprint
+        == rotated.json()["fingerprint"]
+    )
+    monkeypatch.delenv("YIYU_DISABLE_EXTERNAL_MODELS")
 
     runtime_secret_state["cloudInstanceId"] = "cli-another-cloud"
     mismatch = client.post("/api/v1/settings/org-ai-runtime/sync")
@@ -594,8 +610,8 @@ def test_cloud_login_syncs_org_ai_to_sandbox_direct_store_for_member(tmp_path: P
 def test_admin_claim_refreshes_cloud_session_user(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path / "data")
     state = client.app.state.app_state
-    state.cloud_api_url = "http://cloud.example.test"
-    state.db.set_setting("cloud_api_url", "http://cloud.example.test")
+    state.cloud_api_url = "https://cloud.example.test"
+    state.db.set_setting("cloud_api_url", "https://cloud.example.test")
 
     class FakeCloudResponse:
         def __init__(self, status_code: int, payload: dict):
@@ -606,6 +622,8 @@ def test_admin_claim_refreshes_cloud_session_user(tmp_path: Path, monkeypatch) -
 
         def json(self) -> dict:
             return self._payload
+
+    claim_state = {"claimed": False}
 
     def fake_cloud_request(method, url, **kwargs):
         if method == "POST" and url.endswith("/api/v1/auth/login"):
@@ -626,7 +644,23 @@ def test_admin_claim_refreshes_cloud_session_user(tmp_path: Path, monkeypatch) -
                     },
                 },
             )
+        if method == "GET" and url.endswith("/api/v1/cloud-instance"):
+            return FakeCloudResponse(
+                200,
+                {"cloudInstanceId": "cli-claim-cloud", "service": "test", "version": "test"},
+            )
         if method == "GET" and url.endswith("/api/v1/me/org-membership"):
+            if claim_state["claimed"]:
+                return FakeCloudResponse(
+                    200,
+                    {
+                        "hasOrganization": True,
+                        "organizationId": "claim-org-1",
+                        "organizationName": "待认领组织",
+                        "membershipStatus": "approved",
+                        "accountStatus": "approved",
+                    },
+                )
             return FakeCloudResponse(200, {"hasOrganization": False, "membershipStatus": "none"})
         if method == "GET" and url.endswith("/api/v1/auth/me"):
             return FakeCloudResponse(
@@ -657,6 +691,7 @@ def test_admin_claim_refreshes_cloud_session_user(tmp_path: Path, monkeypatch) -
                 },
             )
         if method == "POST" and url.endswith("/api/v1/me/org-membership/admin-claim"):
+            claim_state["claimed"] = True
             return FakeCloudResponse(
                 200,
                 {

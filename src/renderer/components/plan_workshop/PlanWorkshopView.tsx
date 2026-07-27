@@ -15,7 +15,11 @@ import type {
 interface Props {
   value: OrgModelSettings;
   currentUser: SessionUser | null;
-  onSavePlan?: (plan: OrgDepartmentPlanSettings) => Promise<void> | void;
+  taskRefreshRevision?: number;
+  onSavePlan?: (
+    plan: OrgDepartmentPlanSettings,
+    expectedUpdatedAt?: string | null,
+  ) => Promise<void> | void;
   /** 点击挂接任务卡片 / 卡片右上的快捷打开图标时调用 — 由 App.tsx 把 task 注入 openTaskEditor */
   onOpenTask?: (task: Task) => void;
   /** 详情面板里"生成任务"按钮：根据当前计划项预填新建任务表单（标题/说明/挂接关系） */
@@ -124,7 +128,14 @@ function weekLabelToSortKey(label: string | null | undefined): string {
   return raw;
 }
 
-export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, onGenerateTaskFromPlanItem }: Props) {
+export function PlanWorkshopView({
+  value,
+  currentUser,
+  taskRefreshRevision = 0,
+  onSavePlan,
+  onOpenTask,
+  onGenerateTaskFromPlanItem,
+}: Props) {
   const isAdmin = currentUser?.primaryRole === 'admin';
   const userDeptId = currentUser?.departmentId ?? null;
   const organizationName = value.organization?.name?.trim() || '组织';
@@ -205,10 +216,6 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
   const totalDepts = deptRows.length;
   const deptsWithPlan = deptRows.filter((r) => r.latestPlan !== null).length;
   const deptsWithoutPlan = totalDepts - deptsWithPlan;
-  const totalUnfinished = deptRows.reduce((sum, r) => sum + r.unfinished, 0);
-  const avgCompleteness = deptRows.length > 0
-    ? Math.round(deptRows.reduce((sum, r) => sum + r.completeness, 0) / deptRows.length)
-    : 0;
 
   const [expandedScopeId, setExpandedScopeId] = useState<string | null>(null);
   // 首次加载时按"看自己应该看的"自动展开：
@@ -253,7 +260,7 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [taskRefreshRevision]);
 
   const fetchTasksForItem = async (itemId: string) => {
     setItemTaskError(null);
@@ -268,6 +275,14 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
       setLoadingItemId(null);
     }
   };
+
+  useEffect(() => {
+    if (taskRefreshRevision <= 0 || !selectedItemId) return;
+    void fetchTasksForItem(selectedItemId);
+    // taskRefreshRevision is the explicit cross-view receipt that a task-plan
+    // link changed. selectedItemId is intentionally read at receipt time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskRefreshRevision]);
 
   const handleSelectItem = async (itemId: string) => {
     setSelectedItemId(itemId);
@@ -371,7 +386,7 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
     setIsMutatingItem(true);
     setMutateError(null);
     try {
-      await onSavePlan(updatedPlan);
+      await onSavePlan(updatedPlan, selectedItemParentPlan.updatedAt);
       setIsEditingItem(false);
     } catch (error) {
       setMutateError(error instanceof Error ? error.message : '保存失败');
@@ -396,7 +411,7 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
     setIsMutatingItem(true);
     setMutateError(null);
     try {
-      await onSavePlan(updatedPlan);
+      await onSavePlan(updatedPlan, selectedItemParentPlan.updatedAt);
     } catch (error) {
       setMutateError(error instanceof Error ? error.message : '更新失败');
     } finally {
@@ -428,7 +443,7 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
     setIsMutatingItem(true);
     setMutateError(null);
     try {
-      await onSavePlan(updatedPlan);
+      await onSavePlan(updatedPlan, selectedItemParentPlan.updatedAt);
       setShowDeleteConfirm(false);
       setSelectedItemId(null);
     } catch (error) {
@@ -643,7 +658,7 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
     setIsSaving(true);
     setCreateError(null);
     try {
-      await onSavePlan(plan);
+      await onSavePlan(plan, existingPlan?.updatedAt);
       setIsCreateOpen(false);
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : '保存失败');
@@ -654,9 +669,11 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
 
   const subtitleText = isAdmin
     ? '管理员视图 · 看全部部门当前周期计划与挂接任务'
-    : currentUser?.departmentName
+    : currentUser?.isDepartmentLead && currentUser.departmentName
       ? `${currentUser.departmentName} · 部门负责人视图`
-      : '部门视图';
+      : currentUser?.departmentName
+        ? `${currentUser.departmentName} · 部门成员视图`
+        : '部门视图';
 
   return (
     <div className="overflow-y-auto h-full">
@@ -679,10 +696,10 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
           )}
         </div>
 
-        {/* PLAN OVERVIEW · 4 个 KPI hero block ────────────── */}
+        {/* PLAN OVERVIEW · 仅保留部门计划覆盖，不用完成率比较部门绩效。 */}
         <div>
           <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">PLAN OVERVIEW</p>
-          <div className="mt-5 grid grid-cols-2 md:grid-cols-4 gap-x-8 gap-y-6">
+          <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-6">
             <div className="flex flex-col">
               <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">部门覆盖</p>
               <div className="mt-3 flex items-baseline gap-1.5">
@@ -700,24 +717,6 @@ export function PlanWorkshopView({ value, currentUser, onSavePlan, onOpenTask, o
               </div>
               <div className={`mt-2 h-[2px] w-8 rounded-full ${deptsWithoutPlan > 0 ? 'bg-amber-500' : 'bg-transparent'}`} />
               <p className="mt-2 text-[11px] text-gray-400">{deptsWithoutPlan > 0 ? '需要尽快制定' : '全部已覆盖'}</p>
-            </div>
-            <div className="flex flex-col">
-              <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">未完成项</p>
-              <div className="mt-3 flex items-baseline gap-1.5">
-                <span className="text-[32px] leading-none font-light tracking-tight text-gray-900">{totalUnfinished}</span>
-                <span className="text-[14px] leading-none font-light text-gray-400">项</span>
-              </div>
-              <div className="mt-2 h-[2px] w-8 rounded-full bg-transparent" />
-              <p className="mt-2 text-[11px] text-gray-400">所有进行中的计划项</p>
-            </div>
-            <div className="flex flex-col">
-              <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">平均完成率</p>
-              <div className="mt-3 flex items-baseline gap-1.5">
-                <span className="text-[32px] leading-none font-light tracking-tight text-gray-900">{rows.length > 0 ? avgCompleteness : '—'}</span>
-                {rows.length > 0 && <span className="text-[14px] leading-none font-light text-gray-400">%</span>}
-              </div>
-              <div className={`mt-2 h-[2px] w-8 rounded-full ${avgCompleteness >= 80 ? 'bg-emerald-500' : avgCompleteness >= 40 ? 'bg-amber-500' : 'bg-transparent'}`} />
-              <p className="mt-2 text-[11px] text-gray-400">跨部门加权平均</p>
             </div>
           </div>
         </div>

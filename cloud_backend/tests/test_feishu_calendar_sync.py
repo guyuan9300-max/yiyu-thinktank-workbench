@@ -1149,6 +1149,68 @@ def test_feishu_task_inbound_updates_existing_task_without_pushing_back_to_feish
     assert updated_row["progress_status"] == "done"
 
 
+def test_feishu_task_inbound_preserves_doing_when_remote_is_still_incomplete(tmp_path, monkeypatch):
+    client = make_client(tmp_path, monkeypatch)
+    headers = auth_headers(client)
+    profile = client.get("/api/v1/auth/me", headers=headers).json()
+    organization_id = profile["organizationId"]
+    user_id = bind_current_user_to_feishu(client, headers, receive_id="ou_inbound_doing")
+    seed_feishu_inbound_cursor(client, organization_id, user_id, "ou_inbound_doing")
+    save_org_feishu_integration(client, headers, monkeypatch)
+    monkeypatch.setattr(cloud_main, "_feishu_fetch_tenant_access_token", lambda **_: ("tenant_demo", {"code": 0}))
+    monkeypatch.setattr(cloud_main, "_feishu_member_access_token_for_user", lambda *args, **kwargs: "user_access_demo")
+    remote_task = {
+        "guid": "task_guid_inbound_doing",
+        "summary": "飞书未完成任务保留益语推进态",
+        "members": [{"id": "ou_inbound_doing"}],
+        "updated_at": "2026-05-29T09:00:00+08:00",
+    }
+    monkeypatch.setattr(
+        cloud_main,
+        "_feishu_list_member_recent_tasks",
+        lambda **_: {"code": 0, "data": {"items": [remote_task]}},
+    )
+    cloud_main._process_feishu_task_inbound_once(client.app.state.app_state)  # noqa: SLF001
+    task_row = client.app.state.app_state.db.fetchone(
+        "SELECT * FROM tasks WHERE source_id = ?",
+        ("task_guid_inbound_doing",),
+    )
+    assert task_row["progress_status"] == "todo"
+
+    client.app.state.app_state.db.execute(
+        "UPDATE tasks SET progress_status = 'doing', updated_at = ? WHERE id = ?",
+        ("2026-05-29T09:30:00+08:00", task_row["id"]),
+    )
+    seed_feishu_inbound_cursor(
+        client,
+        organization_id,
+        user_id,
+        "ou_inbound_doing",
+        since="2026-05-29T09:00:01+08:00",
+    )
+    refreshed_remote_task = {
+        **remote_task,
+        "description": "飞书侧仍未完成，但更新了描述。",
+        "updated_at": "2026-05-29T10:00:00+08:00",
+    }
+    monkeypatch.setattr(
+        cloud_main,
+        "_feishu_list_member_recent_tasks",
+        lambda **_: {"code": 0, "data": {"items": [refreshed_remote_task]}},
+    )
+
+    result = cloud_main._process_feishu_task_inbound_once(client.app.state.app_state)  # noqa: SLF001
+
+    assert result["synced"] == 1
+    updated_row = client.app.state.app_state.db.fetchone(
+        "SELECT * FROM tasks WHERE id = ?",
+        (task_row["id"],),
+    )
+    assert updated_row["description"] == "飞书侧仍未完成，但更新了描述。"
+    assert updated_row["progress_status"] == "doing"
+    assert updated_row["completed_at"] is None
+
+
 def test_feishu_task_inbound_preserves_existing_yiyu_collaborators_when_remote_member_match_is_partial(tmp_path, monkeypatch):
     client = make_client(tmp_path, monkeypatch)
     headers = auth_headers(client)

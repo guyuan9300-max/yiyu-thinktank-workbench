@@ -15,8 +15,10 @@ from app.services.sandbox_registry import (  # noqa: E402
     DEFAULT_LOCAL_SANDBOX_ID,
     ensure_organization_sandbox_for_session,
     ensure_sandbox_registry,
+    migrate_local_draft_to_organization_if_possible,
     set_sandbox_setting,
 )
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 def make_client(tmp_path: Path) -> TestClient:
@@ -65,7 +67,26 @@ def create_workspace(client: TestClient, name: str) -> str:
         json={"kind": "organization", "name": name, "cloudApiUrl": f"https://{name}.example.test"},
     )
     assert response.status_code == 200, response.text
-    return str(response.json()["activeSandboxId"])
+    sandbox_id = str(response.json()["activeSandboxId"])
+    operator_id, operator_name = current_operator_identity(client)
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id=f"org-{name}",
+        organization_name=name,
+        cloud_instance_id=f"cli-{name}",
+        user_id=operator_id,
+        full_name=operator_name,
+        access_token=f"token-{name}",
+        primary_role="admin",
+        online=False,
+    )
+    migrate_local_draft_to_organization_if_possible(
+        client.app.state.app_state.db,
+        sandbox_id,
+        require_authorized_target=True,
+    )
+    return sandbox_id
 
 
 def current_operator_identity(client: TestClient) -> tuple[str, str]:
@@ -89,25 +110,17 @@ def seed_workspace_session(client: TestClient, sandbox_id: str) -> None:
     assert row is not None
     organization_id = str(row["organization_id"] or sandbox_id)
     organization_name = str(row["organization_name"] or row["name"] or sandbox_id)
-    set_sandbox_setting(db, sandbox_id, "cloud_access_token", f"token-{sandbox_id}")
-    set_sandbox_setting(db, sandbox_id, "cloud_refresh_token", f"refresh-{sandbox_id}")
-    set_sandbox_setting(
-        db,
+    bind_verified_organization_identity(
+        client,
         sandbox_id,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": f"user-{sandbox_id}",
-                "email": f"{sandbox_id}@example.test",
-                "fullName": "沙箱测试用户",
-                "organizationId": organization_id,
-                "organizationName": organization_name,
-                "primaryRole": "admin",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+        organization_id=organization_id,
+        organization_name=organization_name,
+        cloud_instance_id=f"cli-{sandbox_id}",
+        user_id=f"user-{sandbox_id}",
+        full_name="沙箱测试用户",
+        access_token=f"token-{sandbox_id}",
+        primary_role="admin",
+        online=False,
     )
 
 
@@ -140,14 +153,20 @@ def test_clients_tasks_and_documents_follow_active_workspace(tmp_path: Path) -> 
 
     assert draft_client_id in {item["id"] for item in client.get("/api/v1/clients").json()}
     assert draft_task_id in {item["id"] for item in client.get("/api/v1/tasks").json()["tasks"]}
-    assert client.get("/api/v1/documents/doc_local_a/text").status_code == 200
+    assert client.get(
+        "/api/v1/documents/doc_local_a/text",
+        headers={"X-Yiyu-Client-Id": draft_client_id},
+    ).status_code == 200
 
     org_a_id = create_workspace(client, "org-a")
     assert org_a_id != DEFAULT_LOCAL_SANDBOX_ID
 
     assert draft_client_id in {item["id"] for item in client.get("/api/v1/clients").json()}
     assert draft_task_id in {item["id"] for item in client.get("/api/v1/tasks").json()["tasks"]}
-    assert client.get("/api/v1/documents/doc_local_a/text").status_code == 200
+    assert client.get(
+        "/api/v1/documents/doc_local_a/text",
+        headers={"X-Yiyu-Client-Id": draft_client_id},
+    ).status_code == 200
 
     org_client_id = create_client_record(client, "组织项目 A")
     org_task_id = create_task_record(client, "组织任务 A", org_client_id)
@@ -160,7 +179,10 @@ def test_clients_tasks_and_documents_follow_active_workspace(tmp_path: Path) -> 
     assert org_client_id not in {item["id"] for item in client.get("/api/v1/clients").json()}
     assert draft_task_id not in {item["id"] for item in client.get("/api/v1/tasks").json()["tasks"]}
     assert org_task_id not in {item["id"] for item in client.get("/api/v1/tasks").json()["tasks"]}
-    assert client.get("/api/v1/documents/doc_local_a/text").status_code == 404
+    assert client.get(
+        "/api/v1/documents/doc_local_a/text",
+        headers={"X-Yiyu-Client-Id": draft_client_id},
+    ).status_code == 404
     assert client.get(f"/api/v1/clients/{draft_client_id}/workspace").status_code == 404
     assert client.get(f"/api/v1/clients/{draft_client_id}/delete-preview").status_code == 404
     assert client.patch(f"/api/v1/tasks/{draft_task_id}", json={"title": "不应跨空间修改"}).status_code == 404
@@ -301,25 +323,22 @@ def test_dashboard_and_handbook_are_filtered_by_active_workspace(tmp_path: Path)
         cloud_api_url="https://org-stats-a.example.test",
     )
     org_a_id = org_a.id
-    set_sandbox_setting(db, org_a_id, "cloud_access_token", "token-org-stats-a")
-    set_sandbox_setting(db, org_a_id, "cloud_refresh_token", "refresh-org-stats-a")
-    set_sandbox_setting(
+    bind_verified_organization_identity(
+        client,
+        org_a_id,
+        organization_id="org-stats",
+        organization_name="统计组织",
+        cloud_instance_id="cli-org-stats-a",
+        user_id="org-admin",
+        full_name="组织管理员",
+        access_token="token-org-stats-a",
+        primary_role="admin",
+        online=False,
+    )
+    migrate_local_draft_to_organization_if_possible(
         db,
         org_a_id,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": "org-admin",
-                "email": "org@example.com",
-                "fullName": "组织管理员",
-                "organizationId": "org-stats",
-                "organizationName": "统计组织",
-                "primaryRole": "admin",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+        require_authorized_target=True,
     )
     db.execute("DELETE FROM memory_facts")
     db.execute(
@@ -341,25 +360,17 @@ def test_dashboard_and_handbook_are_filtered_by_active_workspace(tmp_path: Path)
         cloud_api_url="https://org-stats-b.example.test",
     )
     org_b_id = org_b.id
-    set_sandbox_setting(db, org_b_id, "cloud_access_token", "token-org-stats-b")
-    set_sandbox_setting(db, org_b_id, "cloud_refresh_token", "refresh-org-stats-b")
-    set_sandbox_setting(
-        db,
+    bind_verified_organization_identity(
+        client,
         org_b_id,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": "org-b-admin",
-                "email": "org-b@example.com",
-                "fullName": "组织 B 管理员",
-                "organizationId": "org-stats-b",
-                "organizationName": "统计组织 B",
-                "primaryRole": "admin",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+        organization_id="org-stats-b",
+        organization_name="统计组织 B",
+        cloud_instance_id="cli-org-stats-b",
+        user_id="org-b-admin",
+        full_name="组织 B 管理员",
+        access_token="token-org-stats-b",
+        primary_role="admin",
+        online=False,
     )
     org_client_id = create_client_record(client, "组织统计客户")
     org_task_id = create_task_record(client, "组织统计任务", org_client_id)
@@ -560,8 +571,10 @@ def test_growth_badges_and_weekly_reviews_are_filtered_by_active_workspace(tmp_p
     assert org_a_meta is not None
     db.execute(
         """
-        INSERT INTO weekly_reviews(id, sandbox_id, organization_id, week_label, operator_id, user_id, summary, work_free_note, created_at, updated_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO weekly_reviews(
+            id, sandbox_id, organization_id, week_label, operator_id, user_id,
+            summary, work_free_note, submitted_at, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             "review_growth_a",
@@ -572,6 +585,7 @@ def test_growth_badges_and_weekly_reviews_are_filtered_by_active_workspace(tmp_p
             operator_id,
             "A 空间复盘",
             "A 空间复盘",
+            "2026-07-01T00:00:00Z",
             "2026-07-01T00:00:00Z",
             "2026-07-01T00:00:00Z",
         ),

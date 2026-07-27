@@ -1,4 +1,4 @@
-import type { EvidenceItem } from './types.js';
+import type { EvidenceItem, KnowledgeSearchHit, WorkspaceAnswerEvidenceChip } from './types.js';
 
 export type EvidenceSupportLevel = 'strong' | 'reference' | 'background';
 export type EvidenceOpenableKind = 'original_file' | 'machine_markdown' | 'system_card' | 'unknown';
@@ -21,6 +21,12 @@ export interface EvidenceCitationSnippet {
   excerpt: string;
   sourceType: string;
   documentId?: string | null;
+  chunkId?: string | null;
+  documentFamilyId?: string | null;
+  canonicalKind?: string | null;
+  originType?: string | null;
+  originId?: string | null;
+  isSearchable?: boolean | null;
   path?: string | null;
   originalPath?: string | null;
   managedPath?: string | null;
@@ -59,6 +65,22 @@ export interface EvidenceCitationCard {
   primarySnippet: EvidenceCitationSnippet;
   snippets: EvidenceCitationSnippet[];
   maxScore?: number | null;
+}
+
+export interface WorkspaceAnswerEvidenceBinding {
+  citationId: string | null;
+  evidenceId: string | null;
+  documentId: string | null;
+  knowledgeDocumentId: string | null;
+  v2DocumentId: string | null;
+  documentFamilyId: string | null;
+  originType: string | null;
+  originId: string | null;
+  /** 仅表示五槽身份可提交给主进程做 citation/evidence_chunk 原子裁决；不是路径权限。 */
+  canOpen: boolean;
+  authorizedAction: 'view_authorized_evidence_chunk' | null;
+  openActionLabel: string;
+  disabledReason: string | null;
 }
 
 export const EVIDENCE_SUPPORT_LABELS: Record<EvidenceSupportLevel, string> = {
@@ -158,6 +180,40 @@ function resolveOpenablePath(item: EvidenceItem): { path: string | null; kind: E
   return { path: fallbackPath || null, kind: explicitKind, label: '查看资料' };
 }
 
+export function projectKnowledgeSearchHitToEvidence(
+  hit: KnowledgeSearchHit,
+  searchId: string,
+  index: number,
+): EvidenceItem {
+  return {
+    id: `search_hit_${searchId}_${index}`,
+    title: hit.title,
+    excerpt: hit.excerpt,
+    sourceType: hit.chunkId ? 'knowledge_chunk' : 'knowledge_document',
+    documentId: hit.documentId || null,
+    chunkId: hit.chunkId || null,
+    documentFamilyId: hit.documentFamilyId || null,
+    canonicalKind: hit.canonicalKind || null,
+    originType: hit.originType || null,
+    originId: hit.originId || null,
+    isSearchable: hit.isSearchable ?? null,
+    path: hit.path ?? null,
+    originalPath: hit.originalPath ?? null,
+    managedPath: hit.managedPath ?? null,
+    markdownPath: hit.markdownPath ?? null,
+    openableKind: hit.openableKind || 'unknown',
+    sourceAvailability: hit.sourceAvailability || 'unknown',
+    originalAvailable: hit.originalAvailable ?? null,
+    machineReadableAvailable: hit.machineReadableAvailable ?? null,
+    openOriginalDisabledReason: hit.openOriginalDisabledReason ?? null,
+    score: hit.score ?? null,
+    coverage: hit.coverage ?? null,
+    sectionLabel: hit.sectionLabel ?? null,
+    retrievalStage: hit.stage,
+    matchedTerms: hit.matchedTerms ?? [],
+  };
+}
+
 function splitInformativeSentences(value: string): string[] {
   const text = cleanText(value);
   if (!text) return [];
@@ -184,6 +240,12 @@ function snippetFromEvidence(item: EvidenceItem): EvidenceCitationSnippet {
     excerpt: cleanText(item.excerpt),
     sourceType: cleanText(item.sourceType),
     documentId: item.documentId,
+    chunkId: item.chunkId,
+    documentFamilyId: item.documentFamilyId,
+    canonicalKind: item.canonicalKind,
+    originType: item.originType,
+    originId: item.originId,
+    isSearchable: item.isSearchable,
     path: item.path,
     originalPath: item.originalPath,
     managedPath: item.managedPath,
@@ -269,22 +331,44 @@ export function deriveEvidenceBusinessTags(item: EvidenceItem): EvidenceBusiness
   return tags;
 }
 
-export function buildEvidenceGroupKey(item: EvidenceItem): string {
-  const sectionKey = stableKey(item.sectionLabel);
-  if (cleanText(item.documentId)) return `document:${stableKey(item.documentId)}:${sectionKey}`;
-  if (cleanText(item.path)) return `path:${stableKey(item.path)}:${sectionKey}`;
-  return `title:${stableKey(item.title)}:${sectionKey}`;
+export function buildEvidenceGroupKey(item: EvidenceItem, anonymousIndex?: number): string {
+  // “命中了几个章节”不等于“找到了几份资料”。
+  // 只有“对象类型 + 稳定资料编号”都相同时才能折叠为一张主卡；
+  // 资料家族只是浏览归类，绝不代表原文和 AI 衍生结论在语义上等价。
+  const objectKind = stableKey(item.canonicalKind || item.sourceType || 'unknown');
+  if (cleanText(item.documentId)) return `document:${objectKind}:${stableKey(item.documentId)}`;
+  if (cleanText(item.originType) && cleanText(item.originId)) {
+    return `origin:${objectKind}:${stableKey(item.originType)}:${stableKey(item.originId)}`;
+  }
+  // 缺少稳定资料编号时宁可独立展示，也不使用家族、路径或标题模糊合并。
+  if (cleanText(item.id)) return `evidence:${objectKind}:${stableKey(item.id)}`;
+  return `anonymous:${objectKind}:${anonymousIndex ?? 'standalone'}`;
 }
 
 export function buildEvidenceCitationCards(evidence: EvidenceItem[]): EvidenceCitationCard[] {
-  const groups = new Map<string, EvidenceItem[]>();
+  const identityKindsByDocument = new Map<string, Set<string>>();
   for (const item of evidence) {
-    if (item.sourceAvailability === 'invalid_source') continue;
-    const key = buildEvidenceGroupKey(item);
+    const documentId = cleanText(item.documentId);
+    if (!documentId || item.sourceAvailability === 'invalid_source') continue;
+    const objectKind = stableKey(item.canonicalKind || item.sourceType || 'unknown');
+    const kinds = identityKindsByDocument.get(documentId) || new Set<string>();
+    kinds.add(objectKind);
+    identityKindsByDocument.set(documentId, kinds);
+  }
+  const conflictedDocumentIds = new Set(
+    Array.from(identityKindsByDocument.entries())
+      .filter(([, kinds]) => kinds.size > 1)
+      .map(([documentId]) => documentId),
+  );
+  const groups = new Map<string, EvidenceItem[]>();
+  evidence.forEach((item, index) => {
+    if (item.sourceAvailability === 'invalid_source') return;
+    if (cleanText(item.documentId) && conflictedDocumentIds.has(cleanText(item.documentId))) return;
+    const key = buildEvidenceGroupKey(item, index);
     const bucket = groups.get(key) || [];
     bucket.push(item);
     groups.set(key, bucket);
-  }
+  });
 
   return Array.from(groups.entries())
     .map<EvidenceCitationCard | null>(([id, items]) => {
@@ -322,4 +406,98 @@ export function buildEvidenceCitationCards(evidence: EvidenceItem[]): EvidenceCi
     })
     .filter((card): card is EvidenceCitationCard => card !== null)
     .sort((a, b) => compareSnippets(a.primarySnippet, b.primarySnippet));
+}
+
+/**
+ * Bind a rendered answer chip back to the exact evidence receipt that produced it.
+ *
+ * This deliberately refuses title/path matching: two same-name documents must never
+ * become interchangeable. A reference can open only when both the evidence id and
+ * document id match exactly and the server-projected searchable state is explicitly
+ * true. Missing legacy identity therefore remains visible but fails closed.
+ */
+export function resolveWorkspaceAnswerEvidenceBinding(
+  chip: WorkspaceAnswerEvidenceChip,
+  evidence: EvidenceItem[],
+): WorkspaceAnswerEvidenceBinding {
+  const citationId = cleanText(chip.id) || null;
+  const evidenceId = cleanText(chip.chunkId) || null;
+  const documentId = cleanText(chip.documentId) || null;
+  const knowledgeDocumentId = cleanText(chip.knowledgeDocumentId) || null;
+  const v2DocumentId = cleanText(chip.v2DocumentId) || null;
+  const blocked = (reason: string): WorkspaceAnswerEvidenceBinding => ({
+    citationId,
+    evidenceId,
+    documentId,
+    knowledgeDocumentId,
+    v2DocumentId,
+    documentFamilyId: null,
+    originType: null,
+    originId: null,
+    canOpen: false,
+    authorizedAction: null,
+    openActionLabel: '查看引用证据',
+    disabledReason: reason,
+  });
+
+  if (!citationId) return blocked('引用缺少稳定引用编号，无法安全打开');
+  if (!evidenceId) return blocked('引用缺少稳定证据切块编号，无法安全打开');
+  if (!documentId) return blocked('引用缺少稳定文档编号，无法安全打开');
+  if (!/^doc_[A-Za-z0-9_.:-]+$/.test(documentId)) {
+    return blocked('引用主文档槽位不是 documents 稳定编号，已阻止错槽打开');
+  }
+  if (!knowledgeDocumentId || !/^kd_[A-Za-z0-9_.:-]+$/.test(knowledgeDocumentId)) {
+    return blocked('引用缺少独立的知识版本编号，无法证明版本归属');
+  }
+  if (!v2DocumentId || !/^v2doc_[A-Za-z0-9_.:-]+$/.test(v2DocumentId)) {
+    return blocked('引用缺少独立的二代文档编号，无法证明切块归属');
+  }
+  if (new Set([citationId, evidenceId, documentId, knowledgeDocumentId, v2DocumentId]).size !== 5) {
+    return blocked('引用、切块和三类文档编号发生错槽复用，已阻止打开');
+  }
+
+  const exactMatches = evidence.filter((item) => (
+    cleanText(item.id) === citationId
+    && cleanText(item.chunkId) === evidenceId
+    && cleanText(item.documentId) === documentId
+    && cleanText(item.knowledgeDocumentId) === knowledgeDocumentId
+    && cleanText(item.v2DocumentId) === v2DocumentId
+  ));
+  if (exactMatches.length !== 1) {
+    return blocked(exactMatches.length > 1
+      ? '引用身份发生冲突，已停止打开'
+      : '引用身份与回答证据不一致，已停止打开');
+  }
+
+  const item = exactMatches[0];
+  const identity = {
+    citationId,
+    evidenceId,
+    documentId,
+    knowledgeDocumentId,
+    v2DocumentId,
+    documentFamilyId: cleanText(item.documentFamilyId) || null,
+    originType: cleanText(item.originType) || null,
+    originId: cleanText(item.originId) || null,
+  };
+  const deny = (reason: string): WorkspaceAnswerEvidenceBinding => ({
+    ...identity,
+    canOpen: false,
+    authorizedAction: null,
+    openActionLabel: '查看引用证据',
+    disabledReason: reason,
+  });
+
+  if (item.isSearchable !== true || item.sourceAvailability === 'invalid_source') {
+    return deny(item.openOriginalDisabledReason || '引用资料已被撤销、移出当前范围或尚未获得检索授权');
+  }
+  if (item.openOriginalDisabledReason) return deny(item.openOriginalDisabledReason);
+
+  return {
+    ...identity,
+    canOpen: true,
+    authorizedAction: 'view_authorized_evidence_chunk',
+    openActionLabel: '查看引用证据',
+    disabledReason: null,
+  };
 }

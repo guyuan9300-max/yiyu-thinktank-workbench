@@ -17,10 +17,30 @@ entities / memory_facts / evidence_cards) 按维度聚合出 fact bundle.
 from __future__ import annotations
 
 import json
+import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.db import Database
+from app.services.data_center_access import (
+    PRIVATE_CONTENT_DOMAINS,
+    DataCenterAccessContext,
+    build_document_access_where,
+    normalize_access_context,
+)
+from app.services.event_line_access import (
+    EventLineAccessPolicy,
+    event_line_is_shared_memory_eligible,
+)
+from app.services.shared_document_lineage import (
+    eligible_shared_document_reference_ids,
+    eligible_shared_document_source_ids,
+)
+from app.services.task_participation_policy import (
+    TaskParticipant,
+    project_task_participation,
+)
 
 
 # ============================================================
@@ -118,6 +138,18 @@ class DocumentSummaryFact:
     summary: str
     ingested_at: str
     doc_kind: str
+
+
+@dataclass(frozen=True)
+class StrategicDocumentFact:
+    """用户上传的战略基线权威文档及其稳定版本身份。"""
+
+    doc_type: str
+    file_name: str
+    md_content: str
+    content_sha256: str
+    revision: int
+    uploaded_at: str
 
 
 @dataclass(frozen=True)
@@ -254,6 +286,7 @@ class ClientFactBundle:
     # 原始资料层 (顶层摘要, 不塞全文)
     documents: list[DocumentSummaryFact] = field(default_factory=list)
     document_count_total: int = 0
+    strategic_documents: list[StrategicDocumentFact] = field(default_factory=list)
 
     # 用户手填层 (可空)
     profile: ProfileFact | None = None
@@ -288,6 +321,10 @@ class ClientFactBundle:
     file_identities_r4: list[dict] = field(default_factory=list)      # file_identities
     data_gaps_r4: list[dict] = field(default_factory=list)            # data_gaps
     external_evidence_r4: list[dict] = field(default_factory=list)    # external_evidence_cards
+
+    # 本次生成真正获准消费的稳定来源。叙事镜像必须持久化这份快照，
+    # 以后每次读取重新鉴权；否则撤权后的旧内容会继续从离线镜像泄漏。
+    shared_source_registry_ids: list[str] = field(default_factory=list)
 
     def is_thin(self) -> bool:
         return (
@@ -330,6 +367,76 @@ def _is_dirty_memory_fact_key(key: str) -> bool:
     return any(key.startswith(p) for p in _DIRTY_FACT_KEY_PREFIXES)
 
 
+_ACTOR_SCOPED_SOURCE_ROOTS = frozenset(
+    {"task", "meeting", "review", "weeklyreview", "calendar", "attachment"}
+)
+_STRUCTURED_DERIVATION_SUFFIXES = frozenset(
+    {"doc", "entry", "rollup", "note", "attachment", "copy", "snapshot"}
+)
+_EXPLICIT_PUBLIC_ACTIVITY_SOURCE_TYPES = frozenset(
+    {"manual_note", "document_ingest"}
+)
+_EXPLICIT_PUBLIC_DERIVED_SOURCE_TYPES = frozenset(
+    {
+        # Public web/intelligence material still needs the shared-document
+        # lineage gate below; these labels merely prove it is not an
+        # actor-scoped structured copy.
+        "internet_source",
+        "internet_source_doc",
+        "intelligence_candidate",
+        "intelligence_candidate_doc",
+        # Event-line and client/project modules are client-level inputs when
+        # every physical document layer remains project_public.
+        "event_line",
+        "event_line_doc",
+        "client",
+        "client_doc",
+        "project_module",
+        "project_module_doc",
+        "project_enrichment",
+        "project_enrichment_doc",
+        # Public transcript/policy enrichments have the same lineage contract.
+        "video_transcript",
+        "video_transcript_doc",
+        "policy_context",
+        "policy_context_doc",
+    }
+)
+
+
+def _normalize_source_classifier_value(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
+    return re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+
+
+def _is_actor_scoped_derived_source_type(value: Any) -> bool:
+    """Classify structured copies that cannot become public by attachment.
+
+    Historic producers used several separators and suffixes for the same
+    actor-scoped task, meeting, review, and calendar material.  Normalize all
+    of them through one fail-closed classifier so a public event line or a
+    stale ``project_public`` label cannot launder those copies.
+    """
+    normalized = _normalize_source_classifier_value(value)
+    if not normalized or normalized in _EXPLICIT_PUBLIC_ACTIVITY_SOURCE_TYPES:
+        return False
+    tokens = tuple(part for part in normalized.split("_") if part)
+    compact = "".join(tokens)
+    if any(token in _ACTOR_SCOPED_SOURCE_ROOTS for token in tokens):
+        return True
+    if compact.startswith(("task", "meeting", "review", "weeklyreview", "calendar")):
+        return True
+    if normalized in _EXPLICIT_PUBLIC_DERIVED_SOURCE_TYPES:
+        return False
+    # Unknown structured-copy families have no organization-public lineage
+    # contract.  Ordinary file kinds (pdf/md/docx/etc.) do not match these
+    # suffix tokens and continue through the shared-document authority gate.
+    return len(tokens) > 1 and tokens[-1] in _STRUCTURED_DERIVATION_SUFFIXES
+
+
 # ============================================================
 # 主入口 · 一次性把所有加工层聚合成 ClientFactBundle
 # ============================================================
@@ -342,6 +449,7 @@ def collect_client_fact_bundle(
     viewer_user_id: str = "",
     sandbox_id: str = "",
     organization_id: str = "",
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
     person_limit: int = 60,
     time_anchor_limit: int = 30,
     money_anchor_limit: int = 20,
@@ -350,65 +458,225 @@ def collect_client_fact_bundle(
     activity_limit: int = 80,
     task_limit: int = 50,
     document_limit: int = 60,
+    shared_narrative: bool = False,
 ) -> ClientFactBundle:
     """从本地数据中心一次性收齐所有预制菜.
 
-    隔离边界 (机制化):
-      - viewer_user_id 非空 → v2_chunks (文档原文层) 只取 viewer 自己上传的 + 空 owner 的历史数据;
-        避免 A 写战略时被 B 上传的细碎调研污染思路。
-      - 数据中心层 (字典 / 承诺 / 风险 / 事件线 / 事实卡片) 全员共享, 不按 user 过滤 —
-        这是众包共建的精髓层, 大家拼拼图。
+    叙事原文与项目结构化补料必须消费同一份冻结 access_context；viewer_user_id
+    和 client_id 都只是选择提示，不能代替沙箱、组织、查看者能力与生命周期判断。
+    没有权威范围证明的来源必须 fail-closed。
     """
-    sandbox_id = str(sandbox_id or "").strip()
-    organization_id = str(organization_id or "").strip()
+    context = normalize_access_context(access_context)
+    sandbox_id = str(sandbox_id or context.sandbox_id or "").strip()
+    organization_id = str(organization_id or context.organization_id or "").strip()
+    viewer_user_id = str(viewer_user_id or context.viewer_user_id or "").strip()
+    if (
+        not context.sandbox_id
+        or not context.viewer_user_id
+        or sandbox_id != context.sandbox_id
+        or organization_id != context.organization_id
+        or viewer_user_id != context.viewer_user_id
+    ):
+        raise ValueError("verified workspace access context required")
+
+    workspace_row = db.fetchone(
+        """
+        SELECT kind, COALESCE(organization_id, '') AS organization_id
+        FROM sandboxes
+        WHERE id = ? AND status = 'active'
+        """,
+        (sandbox_id,),
+    )
+    if workspace_row is None:
+        raise ValueError("verified workspace access context required")
+    workspace_kind = str(workspace_row["kind"] or "").strip()
+    persisted_organization_id = str(workspace_row["organization_id"] or "").strip()
+    if persisted_organization_id != organization_id or (
+        workspace_kind == "organization" and not organization_id
+    ) or (
+        workspace_kind == "local" and bool(organization_id)
+    ) or workspace_kind not in {"local", "organization"}:
+        raise ValueError("verified workspace access context required")
+
+    # A persisted strategic narrative is one client-wide projection.  Its
+    # collector identity must therefore be stable across viewers and may only
+    # consume explicitly organization-shareable facts.  Other fact-bundle
+    # callers retain their verified actor projection for backwards-compatible
+    # task/context views.
+    shared_context = (
+        DataCenterAccessContext(
+            sandbox_id=context.sandbox_id,
+            organization_id=context.organization_id,
+            viewer_user_id="__client_narrative_public__",
+            role="organization_admin",
+            department_ids=(),
+            include_personal=False,
+            include_inactive=False,
+        )
+        if shared_narrative
+        else DataCenterAccessContext(
+            sandbox_id=context.sandbox_id,
+            organization_id=context.organization_id,
+            viewer_user_id=context.viewer_user_id,
+            role=context.role,
+            department_ids=context.department_ids,
+            include_personal=False,
+            include_inactive=False,
+        )
+    )
     client_row = db.fetchone(
         """
         SELECT c.id, c.name, c.alias
         FROM clients c
-        LEFT JOIN sandboxes s ON s.id = c.sandbox_id
+        JOIN sandboxes s ON s.id = c.sandbox_id
         WHERE c.id = ?
-          AND (? = '' OR COALESCE(c.sandbox_id, '') = ?)
-          AND (? = '' OR COALESCE(s.organization_id, '') = ?)
+          AND COALESCE(c.sandbox_id, '') = ?
+          AND COALESCE(s.organization_id, '') = ?
+          AND s.status = 'active'
         """,
-        (
-            client_id,
-            sandbox_id,
-            sandbox_id,
-            organization_id,
-            organization_id,
-        ),
+        (client_id, sandbox_id, organization_id),
     )
     if not client_row:
         raise ValueError(f"client not found: {client_id}")
 
+    strategic_document_rows = db.fetchall(
+        """SELECT doc_type, file_name, md_content, revision, uploaded_at
+             FROM client_strategic_documents
+            WHERE client_id = ?
+              AND sandbox_id = ?
+              AND organization_id = ?
+            ORDER BY doc_type ASC""",
+        (client_id, sandbox_id, organization_id),
+    )
+    strategic_documents = [
+        StrategicDocumentFact(
+            doc_type=str(row["doc_type"] or ""),
+            file_name=str(row["file_name"] or ""),
+            md_content=str(row["md_content"] or ""),
+            content_sha256=hashlib.sha256(
+                str(row["md_content"] or "").encode("utf-8")
+            ).hexdigest(),
+            revision=int(row["revision"] or 0),
+            uploaded_at=str(row["uploaded_at"] or ""),
+        )
+        for row in strategic_document_rows
+        if str(row["doc_type"] or "") in {"strategy", "methodology"}
+    ]
+
+    candidate_doc_rows = db.fetchall(
+        """SELECT id, COALESCE(kind, '') AS kind,
+                  COALESCE(source_entity_type, '') AS source_entity_type
+             FROM v2_documents
+            WHERE client_id = ?""",
+        (client_id,),
+    )
+    # Task, meeting, review, and calendar documents are actor-scoped copies. Their
+    # ingest default historically labelled them project_public, but that does
+    # not establish organization-public authority for a client-wide narrative.
+    candidate_v2_ids = tuple(
+        str(row["id"] or "").strip()
+        for row in candidate_doc_rows
+        if not shared_narrative
+        or (
+            not _is_actor_scoped_derived_source_type(row["kind"])
+            and not _is_actor_scoped_derived_source_type(row["source_entity_type"])
+        )
+    )
+    eligible_document_refs = eligible_shared_document_reference_ids(
+        db,
+        reference_ids=candidate_v2_ids,
+        client_id=client_id,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    eligible_v2_ids = tuple(
+        document_id
+        for document_id in candidate_v2_ids
+        if document_id in eligible_document_refs
+    )
+    candidate_source_rows = db.fetchall(
+        """SELECT sr.source_id, COALESCE(vd.kind, '') AS kind,
+                  COALESCE(vd.source_entity_type, '') AS source_entity_type
+             FROM source_registry sr
+             LEFT JOIN v2_documents vd ON vd.id = sr.raw_reference
+            WHERE sr.client_id = ?""",
+        (client_id,),
+    )
+    eligible_source_registry_ids = sorted(
+        eligible_shared_document_source_ids(
+            db,
+            source_registry_ids=(
+                str(row["source_id"] or "").strip()
+                for row in candidate_source_rows
+                if not shared_narrative
+                or (
+                    not _is_actor_scoped_derived_source_type(row["kind"])
+                    and not _is_actor_scoped_derived_source_type(
+                        row["source_entity_type"]
+                    )
+                )
+            ),
+            client_id=client_id,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        )
+    )
+
     business_context = _collect_business_context(db)
-    glossary = _collect_glossary(db, client_id)
-    glossary_relations = _collect_glossary_relations(db, client_id)
-    risk_signals = _collect_risk_signals(db, client_id)
-    commitments = _collect_commitments(db, client_id)
-    glossary_attributes = _collect_glossary_attributes(db, client_id)
-    dim_chunks = _collect_dimension_chunks(db, client_id, glossary, viewer_user_id=viewer_user_id)
-    persons = _collect_persons(db, client_id, person_limit)
-    time_anchors = _collect_time_anchors(db, client_id, time_anchor_limit)
-    money_anchors = _collect_money_anchors(db, client_id, money_anchor_limit)
-    atomic_by_attr = _collect_atomic_facts(db, client_id, atomic_fact_limit)
+    # These legacy client-level derived tables do not yet carry source lineage
+    # or viewer visibility.  They remain stored for migration/audit, but cannot
+    # enter a newly persisted shared narrative until their domain contract is
+    # frozen and current lineage can be re-authorized.
+    glossary: list[GlossaryTerm] = []
+    glossary_relations: list[GlossaryRelation] = []
+    risk_signals: list[RiskSignalFact] = []
+    commitments: list[CommitmentFact] = []
+    glossary_attributes: list[GlossaryAttribute] = []
+
     event_lines = _collect_event_lines(
-        db, client_id, event_line_limit, sandbox_id, organization_id
+        db, client_id, event_line_limit, shared_context
     )
+    dim_chunks = _collect_dimension_chunks(
+        db,
+        client_id,
+        glossary,
+        viewer_user_id=viewer_user_id,
+        access_context=shared_context,
+        eligible_document_refs=eligible_document_refs,
+        project_terms=tuple(line.name for line in event_lines if line.name),
+        shared_narrative=shared_narrative,
+    )
+    persons = _collect_persons(db, client_id, person_limit, eligible_v2_ids)
+    time_anchors = _collect_time_anchors(db, client_id, time_anchor_limit, eligible_v2_ids)
+    money_anchors = _collect_money_anchors(db, client_id, money_anchor_limit, eligible_v2_ids)
+    atomic_by_attr = _collect_atomic_facts(db, client_id, atomic_fact_limit, eligible_v2_ids)
     activities = _collect_activities(
-        db, client_id, activity_limit, sandbox_id, organization_id
+        db,
+        client_id,
+        activity_limit,
+        tuple(line.id for line in event_lines),
+        eligible_document_refs,
+        shared_narrative=shared_narrative,
     )
-    tasks = _collect_tasks(
-        db, client_id, task_limit, sandbox_id, organization_id
+    tasks = [] if shared_narrative else _collect_tasks(
+        db,
+        client_id,
+        task_limit,
+        shared_context,
+        tuple(line.id for line in event_lines),
     )
-    documents, total_docs = _collect_documents(db, client_id, document_limit)
-    profile = _collect_profile(db, client_id)
+    documents, total_docs = _collect_documents(
+        db, client_id, document_limit, eligible_v2_ids
+    )
+    profile = None
     health = _compute_health(
         atomic_count=sum(len(rows) for rows in atomic_by_attr.values()),
         entity_count=len(persons) + len(time_anchors) + len(money_anchors),
         event_lines=event_lines,
         document_count=total_docs,
-        evidence_quality=_assess_evidence_quality(db, client_id),
+        evidence_quality=_assess_evidence_quality(
+            db, client_id, eligible_document_refs
+        ),
     )
 
     # R4 P0-4 · 顾源源 5/23 钦定: 战略陪伴 6 段叙事必须读 R3 新表
@@ -419,32 +687,39 @@ def collect_client_fact_bundle(
         except Exception:
             return []
 
-    contracts_r4 = _safe_fetch(
-        """SELECT id, party_a, party_b, project_name, signed_at, effective_period,
-                  amount, deliverables_json, responsibilities_json, version
-           FROM contract_structures WHERE client_id = ?""", (client_id,),
-    )
-    historical_links_r4 = _safe_fetch(
-        """SELECT ref_text, ref_type, target_table, target_id, match_score, source_doc_type
-           FROM historical_reference_links WHERE client_id = ?
-           ORDER BY resolved_at DESC LIMIT 30""", (client_id,),
-    )
-    file_identities_r4 = _safe_fetch(
-        """SELECT id, file_name, file_type, file_role, project_name, version, file_time,
-                  main_subject, is_authoritative
-           FROM file_identities WHERE client_id = ?
-           ORDER BY file_time DESC LIMIT 30""", (client_id,),
-    )
-    data_gaps_r4 = _safe_fetch(
-        """SELECT id, gap_type, subject, internal_value, external_value, suggested_action
-           FROM data_gaps WHERE client_id = ? AND status = 'open'
-           ORDER BY detected_at DESC LIMIT 15""", (client_id,),
-    )
-    external_evidence_r4 = _safe_fetch(
-        """SELECT id, title, summary, source_tier, relation_to_internal, confidence
-           FROM external_evidence_cards WHERE client_id = ? AND status = 'active'
-           ORDER BY created_at DESC LIMIT 15""", (client_id,),
-    )
+    contracts_r4: list[dict] = []
+    file_identities_r4: list[dict] = []
+    if eligible_v2_ids:
+        placeholders = ",".join("?" for _ in eligible_v2_ids)
+        file_identities_r4 = _safe_fetch(
+            f"""SELECT id, file_name, file_type, file_role, project_name, version,
+                       file_time, main_subject, is_authoritative
+                FROM file_identities
+                WHERE client_id = ? AND v2_document_id IN ({placeholders})
+                ORDER BY file_time DESC LIMIT 30""",
+            (client_id, *eligible_v2_ids),
+        )
+        eligible_file_identity_ids = tuple(
+            str(item.get("id") or "").strip()
+            for item in file_identities_r4
+            if str(item.get("id") or "").strip()
+        )
+        if eligible_file_identity_ids:
+            identity_placeholders = ",".join("?" for _ in eligible_file_identity_ids)
+            contracts_r4 = _safe_fetch(
+                f"""SELECT id, party_a, party_b, project_name, signed_at,
+                           effective_period, amount, deliverables_json,
+                           responsibilities_json, version
+                    FROM contract_structures
+                    WHERE client_id = ?
+                      AND file_identity_id IN ({identity_placeholders})""",
+                (client_id, *eligible_file_identity_ids),
+            )
+    # No current shared lineage/visibility contract: retain in storage for
+    # audit and migration, but do not bake them into shared generated memory.
+    historical_links_r4: list[dict] = []
+    data_gaps_r4: list[dict] = []
+    external_evidence_r4: list[dict] = []
 
     return ClientFactBundle(
         client_id=str(client_row["id"]),
@@ -459,6 +734,7 @@ def collect_client_fact_bundle(
         tasks=tasks,
         documents=documents,
         document_count_total=total_docs,
+        strategic_documents=strategic_documents,
         profile=profile,
         health=health,
         business_context=business_context,
@@ -474,20 +750,46 @@ def collect_client_fact_bundle(
         file_identities_r4=file_identities_r4,
         data_gaps_r4=data_gaps_r4,
         external_evidence_r4=external_evidence_r4,
+        shared_source_registry_ids=eligible_source_registry_ids,
     )
 
 
 def _collect_glossary_relations(db: Database, client_id: str) -> list[GlossaryRelation]:
     """字典 term 间关联关系 — P0 项目画像的『边』."""
+    from app.services.derived_projection_access import (
+        CLIENT_PROJECT_PORTRAIT,
+        PROJECTION_INPUT_MANIFEST,
+        authorize_derived_projection,
+        client_project_portrait_projection_id,
+    )
+    from app.services.project_portrait_builder import (
+        current_portrait_input_manifest_versions,
+    )
+
+    portrait_authorized = authorize_derived_projection(
+        db,
+        projection_type=CLIENT_PROJECT_PORTRAIT,
+        projection_id=client_project_portrait_projection_id(client_id),
+        client_id=client_id,
+        entity_version_resolvers={
+            PROJECTION_INPUT_MANIFEST: lambda identifiers: (
+                current_portrait_input_manifest_versions(
+                    db,
+                    client_id=client_id,
+                    dependency_ids=identifiers,
+                )
+            )
+        },
+    ).allowed
     try:
         rows = db.fetchall(
             """
             SELECT g1.term AS subject_term, gr.predicate, g2.term AS object_term,
-                   gr.confidence, gr.note, gr.status
+                   gr.confidence, gr.note, gr.status, gr.source
             FROM glossary_relations gr
             LEFT JOIN client_glossary g1 ON gr.subject_term_id = g1.id
             LEFT JOIN client_glossary g2 ON gr.object_term_id = g2.id
-            WHERE gr.client_id = ? AND gr.status != 'rejected'
+            WHERE gr.client_id = ? AND gr.status = 'verified'
             """,
             (client_id,),
         )
@@ -503,6 +805,10 @@ def _collect_glossary_relations(db: Database, client_id: str) -> list[GlossaryRe
         )
         for r in rows
         if str(r["subject_term"] or "").strip()
+        and (
+            str(r["source"] or "").strip().lower() != "ai_inferred"
+            or portrait_authorized
+        )
     ]
 
 
@@ -512,7 +818,9 @@ def _collect_risk_signals(db: Database, client_id: str) -> list[RiskSignalFact]:
         rows = db.fetchall(
             """
             SELECT title, signal_kind, severity, description, related_term_ids_json, status
-            FROM risk_signals WHERE client_id = ? AND status = 'active'
+            FROM risk_signals
+            WHERE client_id = ? AND status = 'active'
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
             ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
                      captured_at DESC
             """,
@@ -673,12 +981,14 @@ def _retrieve_top_chunks(
     excerpt_len: int = 500,
     max_per_doc: int = 2,
     viewer_user_id: str = "",
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
+    eligible_document_refs: set[str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """按关键词在 v2_chunks 里搜 top N, 强制文档多样性 (避免某个文档霸屏).
 
-    机制化 per-user 过滤: 当 viewer_user_id 非空时, chunks 只来自 (viewer 自己上传的文档
-    + 历史无 owner 的 legacy 文档). 这样 A 写战略时不会被 B 上传的细碎调研污染思路;
-    但数据中心层 (字典/承诺/事实/事件线 等其他表) 仍然全员共享.
+    权限过滤由冻结的 DataCenterAccessContext 和中央文档访问 SQL 决定。
+    viewer_user_id 仅为旧调用签名保留，不能单独授予任何读取权限；历史空 owner
+    也不再被当作对任意查看者公开。
 
     排序策略 (从优到劣):
       1) title_match=1 (标题含 keyword) — 强信号, 老逻辑保留
@@ -696,13 +1006,21 @@ def _retrieve_top_chunks(
     seen_doc_chunks: set[str] = set()
     docs_count: dict[str, int] = {}
 
-    # 用户视角过滤 SQL 片段 (空 owner 兼容历史导入数据)
-    if viewer_user_id:
-        owner_filter_sql = " AND (vd.owner_user_id = ? OR vd.owner_user_id = '')"
-        owner_filter_params: tuple = (viewer_user_id,)
-    else:
-        owner_filter_sql = ""
-        owner_filter_params = ()
+    # LIKE 降级不是权限例外。权限上下文必须与语义路径完全一致；缺失沙箱、
+    # 组织、用户或部门证明时，由中央合同 fail-closed，而不是把空 owner 当共享。
+    frozen_access_context = normalize_access_context(access_context)
+    if not frozen_access_context.sandbox_id or not frozen_access_context.viewer_user_id:
+        return []
+    if eligible_document_refs is not None and not eligible_document_refs:
+        return []
+    access = build_document_access_where("vd", "d", frozen_access_context)
+    shared_refs = tuple(sorted(eligible_document_refs or ()))
+    shared_sql = ""
+    shared_params: tuple[str, ...] = ()
+    if eligible_document_refs is not None:
+        placeholders = ",".join("?" for _ in shared_refs)
+        shared_sql = f" AND (vd.id IN ({placeholders}) OR d.id IN ({placeholders}))"
+        shared_params = shared_refs + shared_refs
 
     # 会议类标题 CASE WHEN 片段 — 标题命中任意 token 就 is_meeting_like=1
     meeting_like_clauses = " OR ".join(["d.title LIKE ?"] * len(_MEETING_LIKE_TITLE_TOKENS))
@@ -727,7 +1045,8 @@ def _retrieve_top_chunks(
                    JOIN documents d ON d.id = vd.document_id
                    WHERE vd.client_id = ?
                      AND vc.content LIKE ? ESCAPE '\\'
-                     {owner_filter_sql}
+                     {shared_sql}
+                     AND {access.sql}
                    ORDER BY title_match DESC,
                             is_meeting_like DESC,
                             sort_at DESC,
@@ -738,7 +1057,8 @@ def _retrieve_top_chunks(
                     *meeting_like_params,
                     client_id,
                     f"%{kw_escaped}%",
-                    *owner_filter_params,
+                    *shared_params,
+                    *access.params,
                     limit * 5,
                 ),
             )
@@ -763,9 +1083,282 @@ def _retrieve_top_chunks(
     return out
 
 
+_INACTIVE_NARRATIVE_TASK_STATUSES = {
+    "archived",
+    "cancelled",
+    "canceled",
+    "deleted",
+    "rejected",
+    "revoked",
+    "terminated",
+}
+
+
+def _escaped_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _visible_narrative_task_rows(
+    db: Database,
+    client_id: str,
+    access_context: DataCenterAccessContext | dict[str, Any] | None,
+    *,
+    task_ids: tuple[str, ...] = (),
+    term: str = "",
+) -> list[dict[str, Any]]:
+    """Return only task rows proven readable by the canonical task projection.
+
+    Client id is a content selector, never an authorization boundary.  The
+    frozen sandbox/org/viewer context, task ``readDetail`` capability, task
+    lifecycle, and any bound event-line policy all have to agree.
+    """
+    context = normalize_access_context(access_context)
+    if not context.sandbox_id or not context.viewer_user_id:
+        return []
+    if not task_ids and not term.strip():
+        return []
+
+    selector_sql: str
+    selector_params: tuple[Any, ...]
+    if task_ids:
+        normalized_ids = tuple(dict.fromkeys(item.strip() for item in task_ids if item.strip()))
+        if not normalized_ids:
+            return []
+        selector_sql = f"t.id IN ({','.join('?' for _ in normalized_ids)})"
+        selector_params = normalized_ids
+    else:
+        escaped = _escaped_like(term.strip())
+        selector_sql = "(t.title LIKE ? ESCAPE '\\' OR t.description LIKE ? ESCAPE '\\')"
+        selector_params = (f"%{escaped}%", f"%{escaped}%")
+
+    try:
+        rows = db.fetchall(
+            f"""
+            SELECT t.*,
+                   e.id AS event_access_id,
+                   e.sandbox_id AS event_sandbox_id,
+                   e.organization_id AS event_organization_id,
+                   e.status AS event_status,
+                   e.owner_id AS event_owner_id,
+                   e.primary_client_id AS event_primary_client_id,
+                   e.participant_ids_json AS event_participant_ids_json,
+                   e.visibility_scope AS event_visibility_scope
+            FROM tasks t
+            LEFT JOIN event_lines e ON e.id = t.event_line_id
+            WHERE t.client_id = ?
+              AND COALESCE(t.sandbox_id, '') = ?
+              AND COALESCE(t.organization_id, '') = ?
+              AND {selector_sql}
+            ORDER BY t.updated_at DESC
+            LIMIT 40
+            """,
+            (
+                client_id,
+                context.sandbox_id,
+                context.organization_id,
+                *selector_params,
+            ),
+        )
+    except Exception:
+        return []
+    if not rows:
+        return []
+
+    row_dicts = [dict(row) for row in rows]
+    ids = tuple(str(row["id"] or "").strip() for row in row_dicts if row.get("id"))
+    collaborator_map: dict[str, list[TaskParticipant]] = {task_id: [] for task_id in ids}
+    if ids:
+        try:
+            collaborator_rows = db.fetchall(
+                f"""
+                SELECT task_id, user_id, inbox_status, is_owner
+                FROM task_collaborators
+                WHERE task_id IN ({','.join('?' for _ in ids)})
+                  AND COALESCE(organization_id, '') = ?
+                """,
+                (*ids, context.organization_id),
+            )
+            for collaborator in collaborator_rows:
+                task_id = str(collaborator["task_id"] or "").strip()
+                collaborator_map.setdefault(task_id, []).append(
+                    TaskParticipant(
+                        user_id=str(collaborator["user_id"] or ""),
+                        inbox_status=str(collaborator["inbox_status"] or ""),
+                        is_owner=bool(collaborator["is_owner"]),
+                    )
+                )
+        except Exception:
+            # Missing or unreadable ACL rows cannot widen access.  Creator/owner
+            # identity on the task remains independently authoritative.
+            collaborator_map = {task_id: [] for task_id in ids}
+
+    event_policy = EventLineAccessPolicy(
+        sandbox_id=context.sandbox_id,
+        organization_id=context.organization_id,
+        actor_ids=frozenset({context.viewer_user_id}),
+        is_admin=context.is_ceo,
+    )
+    visible: list[dict[str, Any]] = []
+    for row in row_dicts:
+        status = str(row.get("status") or "").strip().lower()
+        if not context.include_inactive and status in _INACTIVE_NARRATIVE_TASK_STATUSES:
+            continue
+        scope_mode = str(row.get("scope_mode") or "").strip().upper()
+        if scope_mode == "PERSONAL_ONLY" and not context.include_personal:
+            continue
+        if scope_mode == "PERSONAL_ONLY" and (
+            str(row.get("creator_id") or "").strip() != context.viewer_user_id
+            or str(row.get("owner_id") or "").strip() != context.viewer_user_id
+        ):
+            continue
+        projection = project_task_participation(
+            actor_ids={context.viewer_user_id},
+            creator_id=str(row.get("creator_id") or ""),
+            owner_id=str(row.get("owner_id") or ""),
+            task_status=status,
+            participants=collaborator_map.get(str(row.get("id") or ""), []),
+        )
+        if "readDetail" not in projection.capabilities:
+            continue
+
+        event_line_id = str(row.get("event_line_id") or "").strip()
+        if event_line_id:
+            if not str(row.get("event_access_id") or "").strip():
+                continue
+            event_row = {
+                "sandbox_id": row.get("event_sandbox_id"),
+                "organization_id": row.get("event_organization_id"),
+                "status": row.get("event_status"),
+                "owner_id": row.get("event_owner_id"),
+                "primary_client_id": row.get("event_primary_client_id"),
+                "participant_ids_json": row.get("event_participant_ids_json"),
+                "visibility_scope": row.get("event_visibility_scope"),
+            }
+            if str(event_row["organization_id"] or "").strip() != context.organization_id:
+                continue
+            if str(event_row["primary_client_id"] or "").strip() != client_id:
+                continue
+            event_status = str(event_row["status"] or "").strip().lower()
+            if not context.include_inactive and event_status != "active":
+                continue
+            if not event_policy.can_read(event_row):
+                continue
+            if not context.include_personal and not event_line_is_shared_memory_eligible(event_row):
+                continue
+        visible.append(row)
+    return visible
+
+
+def _retrieve_visible_task_notes(
+    db: Database,
+    client_id: str,
+    term: str,
+    access_context: DataCenterAccessContext | dict[str, Any] | None,
+    *,
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    return _visible_narrative_task_rows(
+        db, client_id, access_context, term=term
+    )[:limit]
+
+
+def _retrieve_visible_weekly_review_notes(
+    db: Database,
+    client_id: str,
+    term: str,
+    access_context: DataCenterAccessContext | dict[str, Any] | None,
+    *,
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    context = normalize_access_context(access_context)
+    if not context.sandbox_id or not context.viewer_user_id:
+        return []
+    escaped = _escaped_like(term.strip())
+    if not escaped:
+        return []
+    try:
+        candidates = db.fetchall(
+            """
+            SELECT wrt.task_id, wrt.note, wrt.week_label, wrt.user_id,
+                   wrt.content_domain, wrt.reviewed_at, t.title AS task_title,
+                   wr.user_id AS review_user_id
+            FROM weekly_review_task_entries wrt
+            JOIN weekly_reviews wr ON wr.id = wrt.review_id
+            JOIN tasks t ON t.id = wrt.task_id
+            WHERE t.client_id = ?
+              AND COALESCE(wr.sandbox_id, '') = ?
+              AND COALESCE(wr.organization_id, '') = ?
+              AND COALESCE(wrt.organization_id, '') = ?
+              AND COALESCE(t.sandbox_id, '') = ?
+              AND COALESCE(t.organization_id, '') = ?
+              AND COALESCE(wr.submitted_at, '') != ''
+              AND wrt.note LIKE ? ESCAPE '\\'
+            ORDER BY wrt.reviewed_at DESC
+            LIMIT 20
+            """,
+            (
+                client_id,
+                context.sandbox_id,
+                context.organization_id,
+                context.organization_id,
+                context.sandbox_id,
+                context.organization_id,
+                f"%{escaped}%",
+            ),
+        )
+    except Exception:
+        return []
+    if not candidates:
+        return []
+
+    candidate_dicts = [dict(row) for row in candidates]
+    visible_tasks = _visible_narrative_task_rows(
+        db,
+        client_id,
+        context,
+        task_ids=tuple(str(row.get("task_id") or "") for row in candidate_dicts),
+    )
+    visible_ids = {str(row.get("id") or "") for row in visible_tasks}
+    out: list[dict[str, Any]] = []
+    for row in candidate_dicts:
+        if str(row.get("task_id") or "") not in visible_ids:
+            continue
+        domain = str(row.get("content_domain") or "").strip().lower()
+        if domain in PRIVATE_CONTENT_DOMAINS:
+            if not context.include_personal:
+                continue
+            if str(row.get("user_id") or "").strip() != context.viewer_user_id:
+                continue
+            if str(row.get("review_user_id") or "").strip() != context.viewer_user_id:
+                continue
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _retrieve_visible_meeting_notes(
+    db: Database,
+    client_id: str,
+    term: str,
+    access_context: DataCenterAccessContext | dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Meeting transcripts currently have no authoritative ACL columns.
+
+    Until the meeting domain owns sandbox/org/visibility/lifecycle and viewer
+    capability projections, reading by ``client_id`` would be an unprovable
+    cross-tenant bypass.  The safe compatibility behavior is therefore empty.
+    """
+    return []
+
+
 def _collect_dimension_chunks(
     db: Database, client_id: str, glossary: list[GlossaryTerm],
     viewer_user_id: str = "",
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
+    eligible_document_refs: set[str] | None = None,
+    project_terms: tuple[str, ...] = (),
+    shared_narrative: bool = False,
 ) -> dict[str, list[DimensionChunk]]:
     """对每个 dimension 取相关 chunks → dimension → list[DimensionChunk].
 
@@ -787,7 +1380,13 @@ def _collect_dimension_chunks(
                 source_path=c.source_path, retrieval_path=c.retrieval_path,
             )
             for c in retr.chunks
+            if eligible_document_refs is None
+            or str(c.source_doc_id or "").strip() in eligible_document_refs
         ]
+
+    def _shared_like(*args, **kwargs):
+        kwargs["eligible_document_refs"] = eligible_document_refs
+        return _retrieve_top_chunks(*args, **kwargs)
 
     result: dict[str, list[DimensionChunk]] = {}
 
@@ -795,8 +1394,10 @@ def _collect_dimension_chunks(
     for dim, kws in _DIMENSION_BASE_KEYWORDS.items():
         retr = snr.retrieve_dimension(
             db, client_id, dim,
-            like_keywords=kws, like_fallback_fn=_retrieve_top_chunks,
+            like_keywords=kws, like_fallback_fn=_shared_like,
             viewer_user_id=viewer_user_id,
+            access_context=access_context,
+            semantic_enabled=False if shared_narrative else None,
         )
         result[dim] = _map(retr)
 
@@ -806,12 +1407,17 @@ def _collect_dimension_chunks(
     bi_retr = snr.retrieve_dimension(
         db, client_id, "business_intro",
         like_keywords=("项目", "业务", "服务", "方案"),
-        like_fallback_fn=_retrieve_top_chunks,
+        like_fallback_fn=_shared_like,
         viewer_user_id=viewer_user_id,
+        access_context=access_context,
+        semantic_enabled=False if shared_narrative else None,
     )
     bi_list: list[DimensionChunk] = _map(bi_retr)
 
-    project_terms = [g.canonical_name for g in glossary if g.category in ("项目", "项目名")]
+    project_terms = list(dict.fromkeys(
+        [g.canonical_name for g in glossary if g.category in ("项目", "项目名")]
+        + [str(term or "").strip() for term in project_terms if str(term or "").strip()]
+    ))
     # M3: 全项目覆盖 (去 [:6]) + 每项目语义召回; 预算公平分配, 保证每个项目都进叙事。
     _bi_seen_terms: set[str] = set()
     _per_project_k = max(1, min(3, 60 // max(1, len(project_terms))))
@@ -821,8 +1427,10 @@ def _collect_dimension_chunks(
             db, client_id, "business_intro",
             query=f"{term} 这个项目或业务的服务对象、方法、规模、所处阶段、信息来源和当前进展是什么？",
             top_k=_per_project_k,
-            like_keywords=(term,), like_fallback_fn=_retrieve_top_chunks,
+            like_keywords=(term,), like_fallback_fn=_shared_like,
             viewer_user_id=viewer_user_id,
+            access_context=access_context,
+            semantic_enabled=False if shared_narrative else None,
         )
         for pc in proj_retr.chunks:
             _bi_seen_terms.add(term)
@@ -832,71 +1440,62 @@ def _collect_dimension_chunks(
                 source_doc_id=pc.source_doc_id, source_path=pc.source_path,
                 retrieval_path=pc.retrieval_path,
             ))
-        # 源: tasks (title + description 含项目名, 体现"日常任务里的项目澄清")
-        try:
-            task_rows = db.fetchall(
-                """SELECT title, description, owner_name, progress_status FROM tasks
-                   WHERE client_id=? AND (title LIKE ? OR description LIKE ?)
-                   ORDER BY updated_at DESC LIMIT 2""",
-                (client_id, f"%{term}%", f"%{term}%"),
+        # Actor-scoped tasks/reviews/meetings are deliberately absent from a
+        # client-wide narrative.  The legacy actor view keeps these enrichments.
+        task_rows = [] if shared_narrative else _retrieve_visible_task_notes(
+            db, client_id, term, access_context
+        )
+        for tr in task_rows:
+            title = str(tr.get("title") or "")
+            snippet = f"任务: {title}"
+            if tr.get("description"):
+                snippet += f" — {str(tr['description'])[:200]}"
+            snippet += (
+                f" (负责人:{str(tr.get('owner_name') or '')}, "
+                f"状态:{str(tr.get('progress_status') or '')})"
             )
-            for tr in task_rows:
-                snippet = f"任务: {tr['title']}"
-                if tr["description"]:
-                    snippet += f" — {str(tr['description'])[:200]}"
-                snippet += f" (负责人:{tr['owner_name']}, 状态:{tr['progress_status']})"
+            bi_list.append(DimensionChunk(
+                dimension="business_intro",
+                matched_term=term,
+                doc_title=f"任务记录 · {title[:40]}",
+                excerpt=snippet[:300],
+            ))
+
+        review_rows = [] if shared_narrative else _retrieve_visible_weekly_review_notes(
+            db, client_id, term, access_context
+        )
+        for rr in review_rows:
+            week_label = str(rr.get("week_label") or "")
+            task_title = str(rr.get("task_title") or "")
+            snippet = (
+                f"复盘 ({week_label}): 任务'{task_title}' — "
+                f"{str(rr.get('note') or '')[:250]}"
+            )
+            bi_list.append(DimensionChunk(
+                dimension="business_intro",
+                matched_term=term,
+                doc_title=f"周复盘 · {week_label}",
+                excerpt=snippet[:300],
+            ))
+
+        # 当前 meetings 表不能证明 sandbox/org/private/lifecycle；中央合同补齐前
+        # 明确 fail-closed，不再按 client_id 裸读会议转录。
+        meeting_rows = [] if shared_narrative else _retrieve_visible_meeting_notes(
+            db, client_id, term, access_context
+        )
+        for mr in meeting_rows:
+            text = str(mr.get("transcript_text") or "")
+            idx = text.find(term)
+            if idx >= 0:
+                snippet_start = max(0, idx - 100)
+                title = str(mr.get("title") or "")
+                snippet = f"会议《{title}》提到 {term}: {text[snippet_start:idx+200]}"
                 bi_list.append(DimensionChunk(
                     dimension="business_intro",
                     matched_term=term,
-                    doc_title=f"任务记录 · {tr['title'][:40]}",
+                    doc_title=f"会议 · {title[:30]}",
                     excerpt=snippet[:300],
                 ))
-        except Exception:
-            pass
-        # 源 3: 周复盘 (note + structured_note_json 含项目名)
-        try:
-            review_rows = db.fetchall(
-                """SELECT wrt.note, wrt.week_label, t.title AS task_title
-                   FROM weekly_review_task_entries wrt
-                   JOIN tasks t ON t.id=wrt.task_id
-                   WHERE t.client_id=? AND wrt.note LIKE ?
-                   ORDER BY wrt.reviewed_at DESC LIMIT 2""",
-                (client_id, f"%{term}%"),
-            )
-            for rr in review_rows:
-                snippet = f"复盘 ({rr['week_label']}): 任务'{rr['task_title']}' — {str(rr['note'] or '')[:250]}"
-                bi_list.append(DimensionChunk(
-                    dimension="business_intro",
-                    matched_term=term,
-                    doc_title=f"周复盘 · {rr['week_label']}",
-                    excerpt=snippet[:300],
-                ))
-        except Exception:
-            pass
-        # 源 4: 会议 transcript (含项目名的会议)
-        try:
-            meeting_rows = db.fetchall(
-                """SELECT title, transcript_text FROM meetings
-                   WHERE client_id=?
-                     AND transcript_text IS NOT NULL
-                     AND transcript_text LIKE ?
-                   ORDER BY meeting_date DESC LIMIT 1""",
-                (client_id, f"%{term}%"),
-            )
-            for mr in meeting_rows:
-                text = str(mr["transcript_text"] or "")
-                idx = text.find(term)
-                if idx >= 0:
-                    snippet_start = max(0, idx - 100)
-                    snippet = f"会议《{mr['title']}》提到 {term}: {text[snippet_start:idx+200]}"
-                    bi_list.append(DimensionChunk(
-                        dimension="business_intro",
-                        matched_term=term,
-                        doc_title=f"会议 · {mr['title'][:30]}",
-                        excerpt=snippet[:300],
-                    ))
-        except Exception:
-            pass
     # M3: 没拿到任何料的项目留占位, 保证全部项目都出现在叙事里 (不让它消失)
     for term in project_terms:
         if not any(d.matched_term == term for d in bi_list):
@@ -972,19 +1571,31 @@ def _safe_json(raw: Any, default: Any) -> Any:
         return default
 
 
-def _collect_persons(db: Database, client_id: str, limit: int) -> list[PersonFact]:
-    # 必须过滤 status='active' — 排除 self_verify 标记为 'merged' 的重复实体
+def _collect_persons(
+    db: Database,
+    client_id: str,
+    limit: int,
+    eligible_v2_ids: tuple[str, ...],
+) -> list[PersonFact]:
+    if not eligible_v2_ids:
+        return []
+    placeholders = ",".join("?" for _ in eligible_v2_ids)
     rows = db.fetchall(
-        """
-        SELECT id, display_name, mention_count, aliases_json, attributes_json
-        FROM entities
-        WHERE client_id = ? AND entity_type = 'person'
-          AND mention_count >= 2
-          AND status = 'active'
-        ORDER BY mention_count DESC, confidence DESC
+        f"""
+        SELECT e.id, e.display_name, COUNT(DISTINCT em.id) AS visible_mention_count,
+               MAX(COALESCE(e.confidence, 0)) AS confidence
+        FROM entities e
+        JOIN entity_mentions em ON em.entity_id = e.id
+        WHERE e.client_id = ? AND e.entity_type = 'person'
+          AND e.status = 'active'
+          AND em.v2_document_id IN ({placeholders})
+        GROUP BY e.id, e.display_name
+        HAVING COUNT(DISTINCT em.id) >= 2
+            OR MAX(COALESCE(e.confidence, 0)) >= 0.90
+        ORDER BY visible_mention_count DESC, confidence DESC
         LIMIT ?
         """,
-        (client_id, limit),
+        (client_id, *eligible_v2_ids, limit),
     )
     out: list[PersonFact] = []
     for r in rows:
@@ -994,31 +1605,47 @@ def _collect_persons(db: Database, client_id: str, limit: int) -> list[PersonFac
         out.append(
             PersonFact(
                 name=name,
-                mention_count=int(r["mention_count"] or 0),
+                mention_count=int(r["visible_mention_count"] or 0),
                 entity_id=str(r["id"]),
-                aliases=[a for a in _safe_json(r["aliases_json"], []) if isinstance(a, str)],
-                attributes=_safe_json(r["attributes_json"], {}) if isinstance(_safe_json(r["attributes_json"], {}), dict) else {},
+                # Legacy aliases/attributes aggregate every source.  Until they
+                # carry per-source lineage, expose only the name proven by a
+                # current public mention.
+                aliases=[],
+                attributes={},
             )
         )
     return out
 
 
-def _collect_time_anchors(db: Database, client_id: str, limit: int) -> list[TimeAnchorFact]:
-    # 必须过滤 status='active' — 排除 self_verify merged 的实体
+def _collect_time_anchors(
+    db: Database,
+    client_id: str,
+    limit: int,
+    eligible_v2_ids: tuple[str, ...],
+) -> list[TimeAnchorFact]:
+    if not eligible_v2_ids:
+        return []
+    placeholders = ",".join("?" for _ in eligible_v2_ids)
     rows = db.fetchall(
-        """
-        SELECT id, display_name, mention_count
-        FROM entities
-        WHERE client_id = ? AND entity_type = 'date' AND mention_count >= 2
-          AND status = 'active'
-        ORDER BY mention_count DESC LIMIT ?
+        f"""
+        SELECT e.id, e.display_name, COUNT(DISTINCT em.id) AS visible_mention_count,
+               MAX(COALESCE(e.confidence, 0)) AS confidence
+        FROM entities e
+        JOIN entity_mentions em ON em.entity_id = e.id
+        WHERE e.client_id = ? AND e.entity_type = 'date'
+          AND e.status = 'active'
+          AND em.v2_document_id IN ({placeholders})
+        GROUP BY e.id, e.display_name
+        HAVING COUNT(DISTINCT em.id) >= 2
+            OR MAX(COALESCE(e.confidence, 0)) >= 0.90
+        ORDER BY visible_mention_count DESC, confidence DESC LIMIT ?
         """,
-        (client_id, limit),
+        (client_id, *eligible_v2_ids, limit),
     )
     return [
         TimeAnchorFact(
             text=str(r["display_name"] or ""),
-            mention_count=int(r["mention_count"] or 0),
+            mention_count=int(r["visible_mention_count"] or 0),
             entity_id=str(r["id"]),
         )
         for r in rows
@@ -1026,22 +1653,33 @@ def _collect_time_anchors(db: Database, client_id: str, limit: int) -> list[Time
     ]
 
 
-def _collect_money_anchors(db: Database, client_id: str, limit: int) -> list[MoneyFact]:
-    # 必须过滤 status='active' — 排除 self_verify merged 的实体
+def _collect_money_anchors(
+    db: Database,
+    client_id: str,
+    limit: int,
+    eligible_v2_ids: tuple[str, ...],
+) -> list[MoneyFact]:
+    if not eligible_v2_ids:
+        return []
+    placeholders = ",".join("?" for _ in eligible_v2_ids)
     rows = db.fetchall(
-        """
-        SELECT id, display_name, mention_count
-        FROM entities
-        WHERE client_id = ? AND entity_type = 'amount' AND mention_count >= 1
-          AND status = 'active'
-        ORDER BY mention_count DESC LIMIT ?
+        f"""
+        SELECT e.id, e.display_name, COUNT(DISTINCT em.id) AS visible_mention_count
+        FROM entities e
+        JOIN entity_mentions em ON em.entity_id = e.id
+        WHERE e.client_id = ? AND e.entity_type = 'amount'
+          AND e.status = 'active'
+          AND em.v2_document_id IN ({placeholders})
+        GROUP BY e.id, e.display_name
+        HAVING COUNT(DISTINCT em.id) >= 1
+        ORDER BY visible_mention_count DESC LIMIT ?
         """,
-        (client_id, limit),
+        (client_id, *eligible_v2_ids, limit),
     )
     return [
         MoneyFact(
             text=str(r["display_name"] or ""),
-            mention_count=int(r["mention_count"] or 0),
+            mention_count=int(r["visible_mention_count"] or 0),
             entity_id=str(r["id"]),
         )
         for r in rows
@@ -1049,31 +1687,46 @@ def _collect_money_anchors(db: Database, client_id: str, limit: int) -> list[Mon
     ]
 
 
-def _collect_atomic_facts(db: Database, client_id: str, limit: int) -> dict[str, list[AtomicFactRow]]:
-    """拉 atomic_facts (顾源源 5/22 M-C.1: 放宽 status 过滤).
+def _collect_atomic_facts(
+    db: Database,
+    client_id: str,
+    limit: int,
+    eligible_v2_ids: tuple[str, ...],
+) -> dict[str, list[AtomicFactRow]]:
+    """收集“当前叙事”可以使用的高置信度原子事实。
 
-    原 query: status='active' AND confidence>=0.6 → 漏掉 503 条 superseded
-    实测发现: 503 条 superseded 是"被新版替代的旧版本", N2 跨源印证需要它们
-    (用户问"以前 X 是 Y" 也需要旧版本事实).
-
-    改: status IN ('active', 'superseded'), 但 active 优先 + 同 (subject, attribute, value)
-    只保留 active 那条 (去重).
+    ``superseded`` 表示该事实已经被新版替代；它仍应留在历史链中，供明确的
+    “以前是什么 / 截至某时”查询使用，但不能混进当前故事背景，否则生成器会把
+    旧说法重新表述成现状。历史/截至时点读取必须走单独、显式的查询通道。
     """
+    if not eligible_v2_ids:
+        return {}
+    placeholders = ",".join("?" for _ in eligible_v2_ids)
+    from app.services.company_brain_context_builder import atomic_fact_authority_clause
+
+    authority_sql, authority_params = atomic_fact_authority_clause(
+        db,
+        source_scope_requested=False,
+        normalized_source_ids=[],
+        project_id=None,
+        organization_id=None,
+        sandbox_id=None,
+        fact_alias="af",
+    )
     rows = db.fetchall(
-        """
-        SELECT id, subject_text, attribute, value_text, confidence, source_v2_document_id,
-               status, created_at
-        FROM atomic_facts
-        WHERE client_id = ?
-          AND status IN ('active', 'superseded')
-          AND confidence >= 0.6
-        ORDER BY
-          CASE status WHEN 'active' THEN 0 ELSE 1 END,
-          confidence DESC,
-          created_at DESC
+        f"""
+        SELECT af.id, af.subject_text, af.attribute, af.value_text, af.confidence,
+               af.source_v2_document_id, af.created_at
+        FROM atomic_facts af
+        WHERE af.client_id = ?
+          AND af.status = 'active'
+          AND af.confidence >= 0.6
+          AND af.source_v2_document_id IN ({placeholders})
+          {authority_sql}
+        ORDER BY af.confidence DESC, af.created_at DESC
         LIMIT ?
         """,
-        (client_id, limit),
+        (client_id, *eligible_v2_ids, *authority_params, limit),
     )
     grouped: dict[str, list[AtomicFactRow]] = {}
     seen_sav: set[tuple[str, str, str]] = set()
@@ -1085,7 +1738,7 @@ def _collect_atomic_facts(db: Database, client_id: str, limit: int) -> dict[str,
             continue
         sav_key = (subj.lower(), attr.lower(), value.lower())
         if sav_key in seen_sav:
-            continue  # active 已写入, 同 SAV 的 superseded 跳过
+            continue
         seen_sav.add(sav_key)
         fact = AtomicFactRow(
             id=str(r["id"]),
@@ -1103,30 +1756,40 @@ def _collect_event_lines(
     db: Database,
     client_id: str,
     limit: int,
-    sandbox_id: str = "",
-    organization_id: str = "",
+    access_context: DataCenterAccessContext,
 ) -> list[EventLineFact]:
+    context = normalize_access_context(access_context)
+    if not context.sandbox_id or not context.organization_id or not context.viewer_user_id:
+        return []
     rows = db.fetchall(
         """
         SELECT id, name, kind, status, stage, summary, intent, current_blocker,
-               recent_decision, next_step, evidence_count, owner_id, updated_at
+               recent_decision, next_step, evidence_count, owner_id, updated_at,
+               sandbox_id, organization_id, participant_ids_json, visibility_scope,
+               primary_client_id
         FROM event_lines
         WHERE primary_client_id = ?
-          AND (? = '' OR COALESCE(sandbox_id, '') = ?)
-          AND (? = '' OR COALESCE(organization_id, '') = ?)
+          AND COALESCE(sandbox_id, '') = ?
+          AND COALESCE(organization_id, '') = ?
         ORDER BY updated_at DESC LIMIT ?
         """,
-        (
-            client_id,
-            sandbox_id,
-            sandbox_id,
-            organization_id,
-            organization_id,
-            limit,
-        ),
+        (client_id, context.sandbox_id, context.organization_id, limit * 3),
     )
-    return [
-        EventLineFact(
+    policy = EventLineAccessPolicy(
+        sandbox_id=context.sandbox_id,
+        organization_id=context.organization_id,
+        actor_ids=frozenset({context.viewer_user_id}),
+        is_admin=context.is_ceo,
+    )
+    out: list[EventLineFact] = []
+    for r in rows:
+        row = dict(r)
+        status = str(row.get("status") or "").strip().lower()
+        if status in _INACTIVE_NARRATIVE_TASK_STATUSES:
+            continue
+        if not policy.can_read(row) or not event_line_is_shared_memory_eligible(row):
+            continue
+        out.append(EventLineFact(
             id=str(r["id"]),
             name=str(r["name"] or ""),
             kind=str(r["kind"] or ""),
@@ -1140,20 +1803,26 @@ def _collect_event_lines(
             evidence_count=int(r["evidence_count"] or 0),
             owner_id=str(r["owner_id"]) if r["owner_id"] else None,
             updated_at=str(r["updated_at"] or ""),
-        )
-        for r in rows
-    ]
+        ))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _collect_activities(
     db: Database,
     client_id: str,
     limit: int,
-    sandbox_id: str = "",
-    organization_id: str = "",
+    eligible_event_line_ids: tuple[str, ...],
+    eligible_document_refs: set[str],
+    *,
+    shared_narrative: bool = False,
 ) -> list[ActivityFact]:
+    if not eligible_event_line_ids:
+        return []
+    placeholders = ",".join("?" for _ in eligible_event_line_ids)
     rows = db.fetchall(
-        """
+        f"""
         SELECT a.id, a.event_line_id, e.name AS event_line_name,
                a.source_type, a.source_id, a.happened_at,
                COALESCE(a.actor_name, '') AS actor_name,
@@ -1161,23 +1830,23 @@ def _collect_activities(
         FROM event_line_activities a
         JOIN event_lines e ON e.id = a.event_line_id
         WHERE e.primary_client_id = ?
-          AND (? = '' OR COALESCE(e.sandbox_id, '') = ?)
-          AND (? = '' OR COALESCE(e.organization_id, '') = ?)
+          AND e.id IN ({placeholders})
         ORDER BY a.happened_at DESC LIMIT ?
         """,
-        (
-            client_id,
-            sandbox_id,
-            sandbox_id,
-            organization_id,
-            organization_id,
-            limit,
-        ),
+        (client_id, *eligible_event_line_ids, limit * 2),
     )
     out: list[ActivityFact] = []
     for r in rows:
         title = str(r["title"] or "")
         summary = str(r["summary"] or "")
+        source_type = str(r["source_type"] or "").strip().lower()
+        source_id = str(r["source_id"] or "").strip()
+        if shared_narrative and _is_actor_scoped_derived_source_type(source_type):
+            # These rows are copies of actor-scoped structured material;
+            # attaching them to a public event line does not make them public.
+            continue
+        if source_type == "document_ingest" and source_id not in eligible_document_refs:
+            continue
         # 过滤纯"新增任务"流水, 这些没有业务价值
         if title.startswith("新增任务：") and not summary.strip().lstrip("创建任务："):
             continue
@@ -1186,14 +1855,16 @@ def _collect_activities(
                 id=str(r["id"]),
                 event_line_id=str(r["event_line_id"]),
                 event_line_name=str(r["event_line_name"] or ""),
-                source_type=str(r["source_type"] or ""),
-                source_id=str(r["source_id"] or ""),
+                source_type=source_type,
+                source_id=source_id,
                 happened_at=str(r["happened_at"] or ""),
                 actor_name=str(r["actor_name"] or ""),
                 title=title,
                 summary=summary,
             )
         )
+        if len(out) >= limit:
+            break
     return out
 
 
@@ -1201,66 +1872,35 @@ def _collect_tasks(
     db: Database,
     client_id: str,
     limit: int,
-    sandbox_id: str = "",
-    organization_id: str = "",
+    access_context: DataCenterAccessContext,
+    eligible_event_line_ids: tuple[str, ...],
 ) -> list[TaskFact]:
-    client_row = db.fetchone(
-        """
-        SELECT c.name
-        FROM clients c
-        LEFT JOIN sandboxes s ON s.id = c.sandbox_id
-        WHERE c.id = ?
-          AND (? = '' OR COALESCE(c.sandbox_id, '') = ?)
-          AND (? = '' OR COALESCE(s.organization_id, '') = ?)
-        """,
+    if not eligible_event_line_ids:
+        return []
+    context = normalize_access_context(access_context)
+    placeholders = ",".join("?" for _ in eligible_event_line_ids)
+    candidate_rows = db.fetchall(
+        f"""SELECT id FROM tasks
+            WHERE client_id = ?
+              AND COALESCE(sandbox_id, '') = ?
+              AND COALESCE(organization_id, '') = ?
+              AND event_line_id IN ({placeholders})
+            ORDER BY updated_at DESC LIMIT ?""",
         (
             client_id,
-            sandbox_id,
-            sandbox_id,
-            organization_id,
-            organization_id,
+            context.sandbox_id,
+            context.organization_id,
+            *eligible_event_line_ids,
+            limit * 3,
         ),
     )
-    client_name = str(client_row["name"]) if client_row else ""
-    name_like = f"%{client_name}%" if client_name else "%"
-    rows = db.fetchall(
-        """
-        SELECT t.id, t.title, t.description, t.priority, t.progress_status,
-               t.deadline_at,
-               COALESCE(t.owner_name, '') AS owner_name,
-               t.next_action, t.current_blocker, t.recent_decision,
-               t.updated_at
-        FROM tasks t
-        WHERE (
-                t.client_id = ?
-                OR EXISTS (
-                    SELECT 1 FROM event_lines e
-                    WHERE e.primary_client_id = ?
-                      AND t.event_line_id = e.id
-                      AND (? = '' OR COALESCE(e.sandbox_id, '') = ?)
-                      AND (? = '' OR COALESCE(e.organization_id, '') = ?)
-                )
-                OR t.title LIKE ?
-              )
-          AND (? = '' OR COALESCE(t.sandbox_id, '') = ?)
-          AND (? = '' OR COALESCE(t.organization_id, '') = ?)
-        ORDER BY t.updated_at DESC LIMIT ?
-        """,
-        (
-            client_id,
-            client_id,
-            sandbox_id,
-            sandbox_id,
-            organization_id,
-            organization_id,
-            name_like,
-            sandbox_id,
-            sandbox_id,
-            organization_id,
-            organization_id,
-            limit,
-        ),
-    )
+    candidate_ids = tuple(str(row["id"] or "").strip() for row in candidate_rows)
+    rows = _visible_narrative_task_rows(
+        db,
+        client_id,
+        context,
+        task_ids=candidate_ids,
+    ) if candidate_ids else []
     return [
         TaskFact(
             id=str(r["id"]),
@@ -1275,25 +1915,30 @@ def _collect_tasks(
             recent_decision=str(r["recent_decision"] or ""),
             updated_at=str(r["updated_at"] or ""),
         )
-        for r in rows
+        for r in rows[:limit]
     ]
 
 
-def _collect_documents(db: Database, client_id: str, limit: int) -> tuple[list[DocumentSummaryFact], int]:
-    total_row = db.fetchone(
-        "SELECT COUNT(*) AS c FROM v2_documents WHERE client_id = ?",
-        (client_id,),
-    )
-    total = int(total_row["c"]) if total_row else 0
+def _collect_documents(
+    db: Database,
+    client_id: str,
+    limit: int,
+    eligible_v2_ids: tuple[str, ...],
+) -> tuple[list[DocumentSummaryFact], int]:
+    if not eligible_v2_ids:
+        return [], 0
+    placeholders = ",".join("?" for _ in eligible_v2_ids)
+    total = len(eligible_v2_ids)
 
     rows = db.fetchall(
-        """
+        f"""
         SELECT id, file_name, preview_text, imported_at, kind
         FROM v2_documents
         WHERE client_id = ?
+          AND id IN ({placeholders})
         ORDER BY imported_at DESC LIMIT ?
         """,
-        (client_id, limit),
+        (client_id, *eligible_v2_ids, limit),
     )
     docs = [
         DocumentSummaryFact(
@@ -1337,14 +1982,23 @@ def _collect_profile(db: Database, client_id: str) -> ProfileFact | None:
     return profile
 
 
-def _assess_evidence_quality(db: Database, client_id: str) -> dict[str, int]:
+def _assess_evidence_quality(
+    db: Database,
+    client_id: str,
+    eligible_document_refs: set[str],
+) -> dict[str, int]:
     """诚实评估 evidence_cards 的业务可用度 — 多少是 doc_summary 流水, 多少是真证据."""
+    if not eligible_document_refs:
+        return {"total": 0, "dirty_doc_summary": 0, "polarity_neutral": 0, "business_actionable": 0}
+    refs = tuple(sorted(eligible_document_refs))
+    placeholders = ",".join("?" for _ in refs)
     rows = db.fetchall(
-        """
+        f"""
         SELECT evidence_type, polarity, normalized_claim
-        FROM evidence_cards WHERE client_id = ?
+        FROM evidence_cards
+        WHERE client_id = ? AND document_id IN ({placeholders})
         """,
-        (client_id,),
+        (client_id, *refs),
     )
     total = 0
     dirty = 0

@@ -10,6 +10,7 @@ from app.models import (
     EvidenceQualitySignalRecord,
 )
 from app.services.knowledge_v2 import new_id
+from app.services.data_center_schema import require_data_center_foundation_schema
 
 
 def _now_iso() -> str:
@@ -83,7 +84,7 @@ def persist_evidence_quality_signal(
     excerpt: str,
     signal: EvidenceQualitySignalRecord,
 ) -> EvidenceQualityAnnotationRecord:
-    ensure_evidence_quality_annotation_schema(db)
+    require_data_center_foundation_schema(db)
     now = _now_iso()
     excerpt_hash = _excerpt_hash(title=title, excerpt=excerpt, path=path or "")
     existing = db.fetchone(
@@ -183,7 +184,7 @@ def list_evidence_quality_annotations(
     label: str | None = None,
     limit: int = 120,
 ) -> list[EvidenceQualityAnnotationRecord]:
-    ensure_evidence_quality_annotation_schema(db)
+    require_data_center_foundation_schema(db)
     clauses: list[str] = []
     params: list[object] = []
     if source_type:
@@ -210,7 +211,7 @@ def update_evidence_quality_human_label(
     label: str,
     note: str = "",
 ) -> EvidenceQualityAnnotationRecord:
-    ensure_evidence_quality_annotation_schema(db)
+    require_data_center_foundation_schema(db)
     row = db.fetchone("SELECT * FROM evidence_quality_annotations WHERE id = ?", (annotation_id,))
     if not row:
         raise KeyError("annotation_not_found")

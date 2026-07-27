@@ -27,16 +27,24 @@ from matplotlib import font_manager, rcParams
 _CN_FONT_CANDIDATES = [
     "PingFang SC",
     "Heiti SC",
+    "Hiragino Sans GB",
     "Microsoft YaHei",
     "Noto Sans CJK SC",
     "Source Han Sans SC",
+    "Alibaba PuHuiTi 3.0",
+    "Arial Unicode MS",
     "WenQuanYi Zen Hei",
     "Droid Sans Fallback",
     "DejaVu Sans",
 ]
 
-def _pick_cn_font() -> str:
-    available = {f.name for f in font_manager.fontManager.ttflist}
+
+def _pick_cn_font(available_font_names: set[str] | None = None) -> str:
+    available = (
+        available_font_names
+        if available_font_names is not None
+        else {f.name for f in font_manager.fontManager.ttflist}
+    )
     for cand in _CN_FONT_CANDIDATES:
         if cand in available:
             return cand

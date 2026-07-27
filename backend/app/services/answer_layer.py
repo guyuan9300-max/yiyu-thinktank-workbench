@@ -14,6 +14,7 @@ from app.models import (
     RouteDecisionRecord,
     StrategyProfileSlotsRecord,
 )
+from app.services.grounded_answer_truth import requires_exhaustive_evidence_coverage
 
 _BUSINESS_TOKENS = ("核心业务", "主营业务", "业务是什么", "业务模式", "主要服务", "服务对象", "核心产品", "产品服务")
 _STRATEGY_TOKENS = ("最新战略", "战略是什么", "战略方向", "2026战略", "未来战略", "战略重点", "发展方向")
@@ -274,7 +275,12 @@ def build_answer_plan(
     # 先冻结为待拆层，不再继续围绕 intent 增加新的预算分支。
     max_evidence_items = 24
     max_answer_chars = 12000
-    if intent == "official_judgment_registry":
+    if requires_exhaustive_evidence_coverage(prompt):
+        # This is a logical completeness sentinel, not a promise to exceed the
+        # model's character budget.  The final context builder emits an
+        # explicit incomplete-coverage receipt if that budget is exceeded.
+        max_evidence_items = 10000
+    elif intent == "official_judgment_registry":
         max_evidence_items = 10
         max_answer_chars = 4200
 
@@ -306,7 +312,11 @@ def build_answer_material(
 
     # P2.14 FREEZE(answer-shaping-answer-material-cut): 主回答材料当前仍然从 retrieval_evidence 前 N 条切片，
     # 这是旧塑形层对“模型能看到多少资料”的直接裁剪。先冻结，不在这层继续长新 summary/feed 规则。
-    evidence_highlights = retrieval_evidence[: max(1, answer_plan.maxEvidenceItems)]
+    evidence_highlights = (
+        list(retrieval_evidence)
+        if requires_exhaustive_evidence_coverage(prompt)
+        else retrieval_evidence[: max(1, answer_plan.maxEvidenceItems)]
+    )
 
     key_facts: list[str] = []
     if answer_plan.intent == "official_judgment_registry":
@@ -380,9 +390,14 @@ def build_grounded_answer_context(
 ) -> str:
     # P2.14 FREEZE(answer-shaping-grounded-context): grounded context 当前只保留用户问题与 evidence lines。
     # 不允许重新喂回 keyFacts / previewSummary / workTrace / stateAnswerSections / answerPresentation 等二次总结对象。
+    evidence_window = (
+        answer_material.evidenceHighlights
+        if requires_exhaustive_evidence_coverage(prompt)
+        else answer_material.evidenceHighlights[: answer_plan.maxEvidenceItems]
+    )
     evidence_lines = [
         f"- {item.title or '证据'}：{_clean_text(item.excerpt)}"
-        for item in answer_material.evidenceHighlights[: answer_plan.maxEvidenceItems]
+        for item in evidence_window
         if _clean_text(item.excerpt)
     ]
     blocks = [

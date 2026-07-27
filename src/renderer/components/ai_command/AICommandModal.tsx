@@ -31,8 +31,8 @@ import {
   type BotPermissionsResponse,
   type BotMemberRecord,
   type PlanProgressRecord,
+  type ContextSourceSelectionMode,
 } from '../../lib/api';
-import type { Task } from '../../../shared/types';
 
 // A 写的 resolveBotByHandle 返回类型 (inline, 避免 import 错)
 type BotResolveResult = Awaited<ReturnType<typeof resolveBotByHandle>>;
@@ -44,7 +44,6 @@ import {
   type AICommandMode,
   type ParsedSmartCommand,
 } from '../../lib/aiCommand';
-import { BatchTaskImportPanel } from './BatchTaskImportPanel';
 
 type AICommandModalProps = {
   open: boolean;
@@ -54,6 +53,12 @@ type AICommandModalProps = {
   knownClientNames?: string[];
   /** 上下文默认客户 id (如果是从客户详情触发); ai_command 模式优先用解析到的 client_name 反查 id. */
   defaultClientId?: string;
+  /** 当前项目与工作资料由上层既有选择器注入；本组件不新增布局。 */
+  eventLineId?: string;
+  /** 可供用户确认的事件线名册；生成资料时必须落到明确事件线。 */
+  eventLinesForResolve?: Array<{ id: string; name: string; clientId?: string | null }>;
+  workingDocumentIds?: string[];
+  sourceSelectionMode?: ContextSourceSelectionMode;
   /** 客户 id 反查表: parsed.client_name → client_id; AICommandModal 自动用. */
   clientsForResolve?: Array<{ id: string; name: string }>;
   /** 当前登录用户 id, 用于 inline_authorization 时作为 human_initiator (审批人本人). */
@@ -63,13 +68,6 @@ type AICommandModalProps = {
    * 由 sidebar 系统状态那块的 PlanProgressMini 接管轮询, modal 自动关闭, 用户能继续做别的事.
    */
   onPlanStarted?: (info: { planId: string; botName: string }) => void;
-  /** 批量建任务: 可选清单 + 默认清单, 落库时 listId 兜底。 */
-  taskLists?: Array<{ id: string; name: string }>;
-  defaultListId?: string | null;
-  /** 批量建任务默认负责人名 (owner id 复用 currentUserId)。 */
-  currentOwnerName?: string;
-  /** 批量落库成功后把新任务一次性抬回 App 列表。 */
-  onBatchTasksCreated?: (created: Task[]) => void;
 };
 
 type Stage = 'input' | 'parsing' | 'bot_resolved' | 'plan_preview' | 'submitting' | 'submitted' | 'error';
@@ -80,16 +78,15 @@ export function AICommandModal({
   onQuickTaskParsed,
   knownClientNames = [],
   defaultClientId,
+  eventLineId,
+  eventLinesForResolve = [],
+  workingDocumentIds = [],
+  sourceSelectionMode = 'automatic',
   clientsForResolve = [],
   currentUserId,
   onPlanStarted,
-  taskLists = [],
-  defaultListId = null,
-  currentOwnerName = '',
-  onBatchTasksCreated,
 }: AICommandModalProps) {
   const [text, setText] = useState('');
-  const [batchMode, setBatchMode] = useState(false);
   const [stage, setStage] = useState<Stage>('input');
   const [mode, setMode] = useState<AICommandMode>('ai_command');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -100,6 +97,7 @@ export function AICommandModal({
   // 顾源源 5/25 安全边界: 每个任务以客户隔离, 必须强制有客户.
   // 自动识别 → 可改 → 没识别就强制选 → 没选不让提交.
   const [chosenClientId, setChosenClientId] = useState<string | null>(null);
+  const [chosenEventLineId, setChosenEventLineId] = useState<string | null>(null);
   const [availableBots, setAvailableBots] = useState<BotMemberRecord[]>([]);
   // M10 (A, 2026-05-25) · plan 执行进度轮询 (2s)
   const [planProgress, setPlanProgress] = useState<PlanProgressRecord | null>(null);
@@ -135,7 +133,6 @@ export function AICommandModal({
     } else {
       // 关闭时重置全部状态
       setText('');
-      setBatchMode(false);
       setStage('input');
       setMode('ai_command');
       setErrorMessage(null);
@@ -144,6 +141,7 @@ export function AICommandModal({
       setPermissions(null);
       setSubmitResult(null);
       setChosenClientId(null);
+      setChosenEventLineId(null);
       setPlanProgress(null);
       setProgressError(null);
     }
@@ -218,6 +216,11 @@ export function AICommandModal({
     ).filter(Boolean);
   }, [parsed]);
 
+  const availableEventLines = useMemo(() => {
+    if (!chosenClientId) return eventLinesForResolve;
+    return eventLinesForResolve.filter((item) => !item.clientId || item.clientId === chosenClientId);
+  }, [chosenClientId, eventLinesForResolve]);
+
   // parsed 出来时自动同步 chosenClientId: 优先解析到的 client_name → 反查 id;
   // 否则 fallback 到 defaultClientId (从客户详情触发时上下文带的).
   // 用户在 bot_resolved UI dropdown 改 → 覆盖.
@@ -229,6 +232,17 @@ export function AICommandModal({
       null;
     setChosenClientId(autoId);
   }, [parsed, clientsForResolve, defaultClientId]);
+
+  useEffect(() => {
+    if (!open) return;
+    setChosenEventLineId(eventLineId || null);
+  }, [eventLineId, open]);
+
+  useEffect(() => {
+    if (!chosenEventLineId) return;
+    if (availableEventLines.some((item) => item.id === chosenEventLineId)) return;
+    setChosenEventLineId(null);
+  }, [availableEventLines, chosenEventLineId]);
 
   if (!open) return null;
 
@@ -511,7 +525,12 @@ export function AICommandModal({
       const resolvedClientId = chosenClientId || defaultClientId || null;
       if (!resolvedClientId) {
         setErrorMessage('必须选关联客户 — 任务以客户隔离, 不选会导致跨客户污染. 在下方"关联客户"下拉选一个.');
-        setStage('plan_preview');
+        setStage('bot_resolved');
+        return;
+      }
+      if (!currentUserId) {
+        setErrorMessage('当前登录身份尚未确认，不能以默认用户替你审批。请重新登录后再执行。');
+        setStage('bot_resolved');
         return;
       }
 
@@ -542,10 +561,35 @@ export function AICommandModal({
         };
       });
 
+      const resolvedEventLineId = chosenEventLineId || eventLineId || null;
+      const requiresEvidenceScope = backendSteps.some((step) => step.module === 'documents.generate');
+      if (requiresEvidenceScope && !resolvedEventLineId) {
+        setErrorMessage('这条指令会生成资料，必须先选择具体事件线，才能确定取材范围并防止项目串数据。');
+        setStage('bot_resolved');
+        return;
+      }
+      const selectedEventLine = resolvedEventLineId
+        ? eventLinesForResolve.find((item) => item.id === resolvedEventLineId)
+        : null;
+      if (selectedEventLine?.clientId && selectedEventLine.clientId !== resolvedClientId) {
+        setErrorMessage('所选事件线不属于当前客户，请重新选择，避免跨客户混入。');
+        setStage('bot_resolved');
+        return;
+      }
+      const scopedWorkingDocumentIds = resolvedClientId === defaultClientId
+        ? workingDocumentIds
+        : [];
+
       const result = await createBotTaskPlan(bot.bot_member_id, {
         plan_title: planTitle,
         plan_text: text,
         client_id: resolvedClientId,
+        event_line_id: resolvedEventLineId || undefined,
+        source_scope: resolvedEventLineId ? {
+          selection_mode: sourceSelectionMode,
+          selected_document_ids: scopedWorkingDocumentIds,
+          project: { type: 'event_line', id: resolvedEventLineId },
+        } : undefined,
         required_modules: moduleNames,
         steps: backendSteps,
         expected_outputs: parsed.requested_outputs,
@@ -553,7 +597,7 @@ export function AICommandModal({
         inline_authorization: true,
         inline_authorization_text:
           parsed.inline_authorization_text || `${bot.display_name} 由我本人 (审批人) 当场确认执行`,
-        human_initiator_id: currentUserId || 'user_guyuan',
+        human_initiator_id: currentUserId,
       });
       const submitStatus = result.approval_status || result.status || 'pending_approval';
       setSubmitResult({
@@ -594,21 +638,6 @@ export function AICommandModal({
 
   // ── 渲染 ──────────────
   // (recommendedModules useMemo 已上移到 if (!open) 之前, 避免 Hooks Rule 违反)
-
-  // 批量建任务: 加法支线, 自带弹窗外壳, 单条 quick_task/ai_command 路径完全不受影响 (§M1)。
-  if (batchMode) {
-    return (
-      <BatchTaskImportPanel
-        taskLists={taskLists}
-        defaultListId={defaultListId}
-        currentUserId={currentUserId ?? null}
-        currentOwnerName={currentOwnerName}
-        onCreated={(created) => onBatchTasksCreated?.(created)}
-        onBack={() => setBatchMode(false)}
-        onClose={onClose}
-      />
-    );
-  }
 
   return (
     <div
@@ -668,14 +697,6 @@ export function AICommandModal({
                 }`}
               >
                 快速建任务
-              </button>
-              <button
-                type="button"
-                onClick={() => setBatchMode(true)}
-                className="px-2.5 py-1 rounded-md bg-gray-100 text-gray-600 transition-colors hover:bg-gray-200"
-                title="粘贴清单一次建多条任务"
-              >
-                批量导入
               </button>
               <span className="ml-auto text-[10px] text-gray-400">
                 {mode === 'ai_command' ? '复杂任务 → AI 拆解+审批' : '一句话 → 直接建任务'}
@@ -866,12 +887,29 @@ export function AICommandModal({
               </div>
               <select
                 value={chosenClientId || ''}
-                onChange={(e) => setChosenClientId(e.target.value || null)}
+                onChange={(e) => {
+                  setChosenClientId(e.target.value || null);
+                  setChosenEventLineId(null);
+                }}
                 className="w-full px-2.5 py-1.5 text-[12px] text-gray-900 bg-white border border-gray-300 rounded-md outline-none focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15"
               >
                 <option value="">— 选客户 (任务将归属到这个客户的工作台) —</option>
                 {clientsForResolve.map((c) => (
                   <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-medium text-gray-800">关联事件线</span>
+                <span className="text-[9.5px] text-gray-500">生成资料时必选</span>
+              </div>
+              <select
+                value={chosenEventLineId || ''}
+                onChange={(e) => setChosenEventLineId(e.target.value || null)}
+                className="mt-1 w-full px-2.5 py-1.5 text-[12px] text-gray-900 bg-white border border-gray-300 rounded-md outline-none focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15"
+              >
+                <option value="">— 选事件线（确定取材的项目范围）—</option>
+                {availableEventLines.map((item) => (
+                  <option key={item.id} value={item.id}>{item.name}</option>
                 ))}
               </select>
               <div className="mt-1 text-[10px] text-gray-600 leading-snug">

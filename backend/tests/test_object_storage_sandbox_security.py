@@ -49,6 +49,8 @@ def _seed_org_workspace(
     org_id: str,
     cloud_url: str,
     role: str = "admin",
+    account_status: str = "approved",
+    membership_status: str = "approved",
 ) -> str:
     db = client.app.state.app_state.db
     workspace = ensure_organization_sandbox_for_session(
@@ -69,8 +71,8 @@ def _seed_org_workspace(
             "email": f"{org_id}@example.test",
             "fullName": f"User {org_id}",
             "primaryRole": role,
-            "accountStatus": "approved",
-            "membershipStatus": "approved",
+            "accountStatus": account_status,
+            "membershipStatus": membership_status,
         },
         ensure_ascii=False,
     )
@@ -318,6 +320,151 @@ def test_organization_storage_without_session_is_redacted_and_read_only(client: 
     assert record.credentials["secret_access_key"] == "SECRET-LOGGED-OUT"
 
 
+def test_admin_clear_credentials_is_forwarded_to_cloud_and_clears_local_mirror(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    db = client.app.state.app_state.db
+    sandbox_id = _seed_org_workspace(
+        client,
+        org_id="org-clear-storage",
+        cloud_url="https://clear-storage.example.test",
+    )
+    assert client.post(f"/api/v1/workspaces/{sandbox_id}/activate").status_code == 200
+    save_object_storage_settings(
+        db,
+        _storage_payload("bucket-clear", secret="SECRET-CLEAR"),
+        now_iso="2026-07-24T13:40:00+08:00",
+        sandbox_id=sandbox_id,
+        managed_by_cloud=True,
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> _JsonResponse:
+        calls.append((method, url))
+        cloud_record = {
+            "orgId": "org-clear-storage",
+            "provider": "volcano_tos",
+            "extraConfig": {"bucket": "bucket-clear", "region": "cn-beijing"},
+            "enabled": False,
+            "hasCredentials": False,
+            "configuredBy": "user-org-clear-storage",
+            "updatedAt": "2026-07-24T13:41:00+08:00",
+        }
+        if method == "POST":
+            assert kwargs["json"]["clearCredentials"] is True
+            assert kwargs["json"]["enabled"] is False
+            return _JsonResponse(cloud_record)
+        assert method == "GET"
+        assert url.endswith("/api/v1/settings/org-object-storage-config/secret")
+        return _JsonResponse({**cloud_record, "credentials": {}})
+
+    monkeypatch.setattr(app_main.httpx, "request", fake_request)
+
+    response = client.put(
+        "/api/v1/settings/object-storage",
+        json={
+            "provider": "volcano_tos",
+            "credentials": {},
+            "extraConfig": {"bucket": "bucket-clear", "region": "cn-beijing"},
+            "enabled": False,
+            "clearCredentials": True,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["hasCredentials"] is False
+    assert response.json()["enabled"] is False
+    assert calls == [
+        ("POST", "https://clear-storage.example.test/api/v1/settings/org-object-storage-config"),
+        ("GET", "https://clear-storage.example.test/api/v1/settings/org-object-storage-config/secret"),
+    ]
+    record = get_object_storage_settings(db, sandbox_id=sandbox_id)
+    assert record.credentials == {}
+    assert record.enabled is False
+
+
+@pytest.mark.parametrize(
+    ("account_status", "membership_status"),
+    [
+        ("pending", "approved"),
+        ("disabled", "approved"),
+        ("approved", "pending"),
+    ],
+)
+def test_unapproved_admin_storage_is_redacted_and_read_only(
+    client: TestClient,
+    monkeypatch,
+    account_status: str,
+    membership_status: str,
+) -> None:
+    db = client.app.state.app_state.db
+    sandbox_id = _seed_org_workspace(
+        client,
+        org_id=f"org-unapproved-{account_status}-{membership_status}",
+        cloud_url="https://unapproved.example.test",
+        role="admin",
+        account_status=account_status,
+        membership_status=membership_status,
+    )
+    assert client.post(f"/api/v1/workspaces/{sandbox_id}/activate").status_code == 200
+    save_object_storage_settings(
+        db,
+        _storage_payload("bucket-protected", secret="SECRET-PROTECTED"),
+        now_iso="2026-07-16T21:00:00+08:00",
+        sandbox_id=sandbox_id,
+    )
+    requested_urls: list[str] = []
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> _JsonResponse:
+        requested_urls.append(url)
+        assert method == "GET"
+        return _JsonResponse(
+            {
+                "orgId": f"org-unapproved-{account_status}-{membership_status}",
+                "provider": "volcano_tos",
+                "credentials": {
+                    "access_key_id": "AK-CLOUD-SECRET",
+                    "secret_access_key": "CLOUD-SECRET",
+                },
+                "extraConfig": {"bucket": "bucket-public", "region": "cn-beijing"},
+                "enabled": True,
+                "hasCredentials": True,
+                "updatedAt": "2026-07-16T21:01:00+08:00",
+            }
+        )
+
+    monkeypatch.setattr(app_main.httpx, "request", fake_request)
+
+    visible = client.get("/api/v1/settings/object-storage")
+
+    assert visible.status_code == 200, visible.text
+    assert requested_urls == [
+        "https://unapproved.example.test/api/v1/settings/org-object-storage-config"
+    ]
+    assert visible.json()["credentials"] == {}
+    assert visible.json()["hasCredentials"] is True
+    assert get_object_storage_settings(
+        db,
+        sandbox_id=sandbox_id,
+    ).credentials["secret_access_key"] == "SECRET-PROTECTED"
+
+    monkeypatch.setattr(
+        app_main.httpx,
+        "request",
+        lambda *args, **kwargs: pytest.fail("unapproved user must not write cloud storage settings"),
+    )
+    updated = client.put(
+        "/api/v1/settings/object-storage",
+        json=_storage_payload("bucket-overwrite", secret="SECRET-OVERWRITE").model_dump(),
+    )
+
+    assert updated.status_code == 403, updated.text
+    record = get_object_storage_settings(db, sandbox_id=sandbox_id)
+    assert record.extraConfig["bucket"] == "bucket-public"
+    assert record.credentials["secret_access_key"] == "SECRET-PROTECTED"
+
+
 def test_background_attachment_upload_uses_initiating_workspace(client: TestClient, monkeypatch) -> None:
     db = client.app.state.app_state.db
     org_a = _seed_org_workspace(
@@ -382,9 +529,21 @@ def test_background_attachment_upload_uses_initiating_workspace(client: TestClie
             self.target = target
             self.target_args = args_for_target
             self.target_kwargs = kwargs or {}
+            self._started = False
 
         def start(self) -> None:
+            self._started = True
             queued.append((self.target, self.target_args, self.target_kwargs))
+
+        # ``threading.Thread`` is patched at module level here, so the same
+        # double can also be observed by a lazily-started ThreadPoolExecutor.
+        # Keep the shutdown contract complete: the app-owned registry is
+        # required to join every thread before closing the database.
+        def join(self, timeout: float | None = None) -> None:
+            del timeout
+
+        def is_alive(self) -> bool:
+            return False
 
     with monkeypatch.context() as thread_patch:
         thread_patch.setattr(app_main.threading, "Thread", QueuedThread)

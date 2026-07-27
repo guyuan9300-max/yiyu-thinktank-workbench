@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import asdict
 from typing import Any
 
 from app.db import Database
@@ -37,6 +38,13 @@ from app.services.data_center_search import (
     build_data_center_retrieval_items,
     run_data_center_search,
 )
+from app.services.data_center_access import DataCenterAccessContext
+from app.services.data_center_scope_adapter import build_retrieval_scope_resolution_input
+from app.services.grounded_answer_truth import (
+    StrictSourceScope,
+    resolve_strict_source_scope,
+    strict_source_failure_reason,
+)
 from app.services.data_center_shadow import create_data_center_shadow_run
 from app.services.evidence_quality import classify_evidence_quality
 from app.services.evidence_quality_store import persist_evidence_quality_annotations_for_items
@@ -47,12 +55,14 @@ from app.services.query_router import route_page_query
 from app.services.retrieval_model_settings import get_retrieval_model_settings
 from app.services.source_reachability import build_source_reachability_audit
 from app.services.topic_data_center import build_topic_page_context_pack
+from app.services.resolved_retrieval_scope import ResolvedRetrievalScope, resolve_retrieval_scope
 
 def _build_page_context(
     db: Database,
     *,
     data_dir: Path,
     request: DataCenterRequestRecord,
+    access_context: DataCenterAccessContext,
 ) -> PageContextPackRecord:
     scope = request.scope
     prompt = request.prompt or ""
@@ -68,6 +78,7 @@ def _build_page_context(
             page=scope.page,
             intent=intent,
             include_raw_evidence=request.includeRawEvidence,
+            access_context=access_context,
         )
 
     if scope.scopeType == "meeting" or scope.page == "meeting_detail":
@@ -78,6 +89,7 @@ def _build_page_context(
             meeting_id=meeting_id,
             prompt=prompt,
             include_raw_evidence=request.includeRawEvidence,
+            access_context=access_context,
         )
 
     if scope.scopeType == "event_line" or scope.page == "event_line_detail":
@@ -90,6 +102,7 @@ def _build_page_context(
             page=scope.page,
             intent=intent,
             include_raw_evidence=request.includeRawEvidence,
+            access_context=access_context,
         )
 
     if scope.scopeType == "project_module" or scope.page == "project_module_detail":
@@ -102,6 +115,7 @@ def _build_page_context(
             page=scope.page,
             intent=intent,
             include_raw_evidence=request.includeRawEvidence,
+            access_context=access_context,
         )
 
     if scope.scopeType == "project_flow" or scope.page == "project_flow_detail":
@@ -114,6 +128,7 @@ def _build_page_context(
             page=scope.page,
             intent=intent,
             include_raw_evidence=request.includeRawEvidence,
+            access_context=access_context,
         )
 
     if scope.scopeType == "topic" or scope.page == "topic_radar":
@@ -136,6 +151,7 @@ def _build_page_context(
         intent=intent,
         include_raw_evidence=request.includeRawEvidence,
         workspace=None,
+        access_context=access_context,
     )
     if scope.page == "strategic_cockpit":
         strategic_summary = {
@@ -153,6 +169,63 @@ def _build_page_context(
             "readiness": "high" if strategic_summary["officialJudgmentCount"] else "medium",
         }
     return pack
+
+
+def _strict_source_safe_failure_result(
+    request: DataCenterRequestRecord,
+    strict_source_scope: StrictSourceScope,
+) -> DataCenterKernelResultRecord:
+    failure_reason = strict_source_failure_reason(strict_source_scope.status) or "strict_source_review_unavailable"
+    # Keep a non-null, deliberately empty page context on fail-close.  The
+    # workspace adapter historically rebuilt a full client context whenever
+    # ``pageContext`` was null, which would reintroduce unrelated customer
+    # facts after strict-source preflight had rejected the request.
+    empty_page_context = PageContextPackRecord(
+        page=request.scope.page,
+        scopeType=request.scope.scopeType,
+        scopeId=request.scope.scopeId,
+        clientId=request.scope.clientId,
+        missingContext=[failure_reason],
+        boundaryNotes=["严格资料范围未解析成功，未读取任何业务背景。"],
+    )
+    return DataCenterKernelResultRecord(
+        scope=request.scope,
+        pageContext=empty_page_context,
+        debug={
+            "failureReason": failure_reason,
+            "strictSourceScope": strict_source_scope.as_dict(),
+            "safeFailure": True,
+        },
+    )
+
+
+def _retrieval_scope_safe_failure_result(
+    request: DataCenterRequestRecord,
+    resolved_scope: ResolvedRetrievalScope,
+    *,
+    compatibility_mode: str = "",
+    adapter_failure_reason: str = "",
+) -> DataCenterKernelResultRecord:
+    failure_reason = f"retrieval_scope_{resolved_scope.reason_code.lower()}"
+    empty_page_context = PageContextPackRecord(
+        page=request.scope.page,
+        scopeType=request.scope.scopeType,
+        scopeId=request.scope.scopeId,
+        clientId=request.scope.clientId,
+        missingContext=[failure_reason],
+        boundaryNotes=["资料读取范围未获服务器授权，未读取任何业务背景。"],
+    )
+    return DataCenterKernelResultRecord(
+        scope=request.scope,
+        pageContext=empty_page_context,
+        debug={
+            "failureReason": failure_reason,
+            "safeFailure": True,
+            "retrievalScope": asdict(resolved_scope),
+            "scopeCompatibilityMode": compatibility_mode,
+            "scopeAdapterFailureReason": adapter_failure_reason,
+        },
+    )
 
 
 def _route_with_settings(
@@ -198,6 +271,9 @@ def _to_search_hit(
         excerpt=item.excerpt,
         sourceType=item.sourceType,
         documentId=item.documentId,
+        knowledgeDocumentId=item.knowledgeDocumentId,
+        v2DocumentId=item.v2DocumentId,
+        chunkId=item.chunkId,
         path=item.path,
         originalPath=item.originalPath,
         managedPath=item.managedPath,
@@ -271,32 +347,23 @@ def _lookup_semantic_info(document_id: str | None) -> dict[str, object]:
         return {}
 
 
-def _is_markdown_path(value: str | None) -> bool:
-    return str(value or "").strip().lower().endswith((".md", ".markdown"))
-
-
-def _existing_non_markdown_source_path(record: DataCenterSearchHitRecord) -> str | None:
-    for raw_path in (record.originalPath, record.managedPath, record.path):
-        path_value = str(raw_path or "").strip()
-        if not path_value or _is_markdown_path(path_value):
-            continue
-        try:
-            path = Path(path_value)
-            if path.is_file():
-                return path_value
-        except OSError:
-            continue
-    return None
-
-
 def _is_file_search_source_hit(record: DataCenterSearchHitRecord) -> bool:
+    """Keep only authority-identified, server-certified original sources.
+
+    Search records intentionally carry no filesystem path.  A path is an
+    implementation detail used later by the atomic open-original endpoint; it
+    is neither a document identity nor a capability receipt.  Conversely, a
+    path supplied without a stable document id must never enter search results.
+    """
+    if not str(record.documentId or "").strip():
+        return False
     if record.openableKind != "original_file":
         return False
     if record.sourceAvailability != "original_available":
         return False
     if record.originalAvailable is not True:
         return False
-    return bool(_existing_non_markdown_source_path(record))
+    return True
 
 
 def _filter_file_search_source_hits(records: list[DataCenterSearchHitRecord]) -> list[DataCenterSearchHitRecord]:
@@ -362,6 +429,7 @@ def compute_data_center_candidate_chain(
         evidence_decision_trace: list[dict[str, object]] = []
         selected_evidence_roles: list[str] = []
         unselected_high_priority_sources: list[dict[str, object]] = []
+        identity_conflict_document_ids: list[str] = []
         source_reachability: dict[str, object] = {}
 
         if request.mode in {"answer", "diagnostic", "search", "prep", "proposal"}:
@@ -392,6 +460,7 @@ def compute_data_center_candidate_chain(
             evidence_decision_trace = [item.model_dump(mode="json") for item in selection_result.decision_trace[:16]]
             selected_evidence_roles = [str(item) for item in selection_result.selected_roles]
             unselected_high_priority_sources = selection_result.unselected_high_priority_sources[:10]
+            identity_conflict_document_ids = list(selection_result.identity_conflict_document_ids)
             source_reachability = build_source_reachability_audit(
                 db,
                 client_id=page_context.clientId,
@@ -438,6 +507,7 @@ def compute_data_center_candidate_chain(
             evidenceDecisionTrace=evidence_decision_trace,
             selectedEvidenceRoles=selected_evidence_roles,
             unselectedHighPrioritySources=unselected_high_priority_sources,
+            identityConflictDocumentIds=identity_conflict_document_ids,
             sourceReachability=source_reachability,
             failed=False,
             failureReason=None,
@@ -455,10 +525,63 @@ def resolve_data_center_kernel(
     *,
     data_dir: Path,
     request: DataCenterRequestRecord,
+    trusted_access_context: DataCenterAccessContext,
     ai_service: Any | None = None,
 ) -> DataCenterKernelResultRecord:
     profiler = DataCenterProfiler()
-    page_context = _build_page_context(db, data_dir=data_dir, request=request)
+    preflight_strict_source_scope = resolve_strict_source_scope(
+        db,
+        client_id=request.scope.clientId,
+        prompt=request.prompt,
+        working_document_ids=request.workingDocumentIds,
+        source_scope_mode=request.sourceScopeMode,
+        access_context=trusted_access_context,
+    )
+    selected_document_ids = None
+    if preflight_strict_source_scope.applies_boundary:
+        selected_document_ids = tuple(sorted(preflight_strict_source_scope.document_ids))
+    resolution_input = build_retrieval_scope_resolution_input(
+        db,
+        request=request,
+        access_context=trusted_access_context,
+        selected_document_ids=selected_document_ids,
+    )
+    resolved_scope = resolve_retrieval_scope(
+        request=resolution_input.request,
+        authority=resolution_input.authority,
+    )
+    if preflight_strict_source_scope.applies_boundary and preflight_strict_source_scope.status != "resolved":
+        result = _strict_source_safe_failure_result(request, preflight_strict_source_scope)
+        result.debug["retrievalScope"] = asdict(resolved_scope)
+        result.debug["scopeCompatibilityMode"] = resolution_input.compatibility_mode
+        result.debug["scopeAdapterFailureReason"] = resolution_input.adapter_failure_reason
+        return result
+    if resolved_scope.decision != "PASS":
+        return _retrieval_scope_safe_failure_result(
+            request,
+            resolved_scope,
+            compatibility_mode=resolution_input.compatibility_mode,
+            adapter_failure_reason=resolution_input.adapter_failure_reason,
+        )
+    if preflight_strict_source_scope.applies_boundary:
+        # A resolved strict request still must not build the ordinary client
+        # context: that context contains unrelated tasks, meetings, judgments
+        # and narrative memory.  The only answer material will come from the
+        # allowlisted document retrieval below.
+        page_context = PageContextPackRecord(
+            page=request.scope.page,
+            scopeType=request.scope.scopeType,
+            scopeId=request.scope.scopeId,
+            clientId=request.scope.clientId,
+            boundaryNotes=["严格资料模式：仅允许读取已核验的指定文件。"],
+        )
+    else:
+        page_context = _build_page_context(
+            db,
+            data_dir=data_dir,
+            request=request,
+            access_context=trusted_access_context,
+        )
     profiler.mark("buildPageContextMs")
     answer_policy = page_context.answerPolicy or decide_answer_policy(page_context)
     retrieval_settings = get_retrieval_model_settings(db)
@@ -480,7 +603,7 @@ def resolve_data_center_kernel(
     )
     profiler.mark("routeMs")
 
-    baseline_evidence_items, baseline_trace = build_data_center_retrieval_items(
+    baseline_evidence_items, baseline_trace, baseline_strict_source_scope = build_data_center_retrieval_items(
         db,
         data_dir=data_dir,
         client_id=request.scope.clientId,
@@ -488,9 +611,14 @@ def resolve_data_center_kernel(
         page_context=page_context,
         route_decision=baseline_route,
         settings=baseline_settings,
+        access_context=trusted_access_context,
+        source_scope_mode=request.sourceScopeMode,
         working_document_ids=request.workingDocumentIds,
+        resolved_scope=resolved_scope,
     )
-    candidate_evidence_items, candidate_trace = build_data_center_retrieval_items(
+    if baseline_strict_source_scope.applies_boundary and baseline_strict_source_scope.status != "resolved":
+        return _strict_source_safe_failure_result(request, baseline_strict_source_scope)
+    candidate_evidence_items, candidate_trace, candidate_strict_source_scope = build_data_center_retrieval_items(
         db,
         data_dir=data_dir,
         client_id=request.scope.clientId,
@@ -498,8 +626,13 @@ def resolve_data_center_kernel(
         page_context=page_context,
         route_decision=candidate_route,
         settings=retrieval_settings,
+        access_context=trusted_access_context,
+        source_scope_mode=request.sourceScopeMode,
         working_document_ids=request.workingDocumentIds,
+        resolved_scope=resolved_scope,
     )
+    if candidate_strict_source_scope.applies_boundary and candidate_strict_source_scope.status != "resolved":
+        return _strict_source_safe_failure_result(request, candidate_strict_source_scope)
     profiler.mark("retrievalMs")
     include_action_suggestions = bool(request.includeActionSuggestions or request.mode in {"proposal", "prep"})
     baseline_chain = compute_data_center_candidate_chain(
@@ -525,6 +658,7 @@ def resolve_data_center_kernel(
     effective_route = baseline_route if request.shadow else candidate_route
     effective_chain = baseline_chain if request.shadow else candidate_chain
     effective_evidence_items = baseline_evidence_items if request.shadow else candidate_evidence_items
+    effective_strict_source_scope = baseline_strict_source_scope if request.shadow else candidate_strict_source_scope
     page_context.routeDecision = effective_route
     page_context.retrievalTrace = baseline_trace if request.shadow else candidate_trace
     if page_context.retrievalTrace is not None:
@@ -646,9 +780,11 @@ def resolve_data_center_kernel(
         ],
         "selectedEvidenceRoles": list(effective_chain.selectedEvidenceRoles[:10]),
         "unselectedHighPrioritySources": list(effective_chain.unselectedHighPrioritySources[:10]),
+        "identityConflictDocumentIds": list(effective_chain.identityConflictDocumentIds),
         "sourceReachability": dict(effective_chain.sourceReachability or {}),
         "priorityParseFailures": list((effective_chain.sourceReachability or {}).get("priorityParseFailures", [])[:8]),
         "supportOnlySources": list((effective_chain.sourceReachability or {}).get("supportOnlySources", [])[:8]),
+        "strictSourceScope": effective_strict_source_scope.as_dict(),
     }
     if request.mode == "diagnostic":
         debug = {

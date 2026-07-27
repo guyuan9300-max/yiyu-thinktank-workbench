@@ -8,6 +8,10 @@ from typing import Any
 from uuid import uuid4
 
 from app.db import Database, from_json, to_json
+from app.services.judgment_projection_authority import (
+    current_judgment_projection_predicate,
+)
+from app.services.source_registry_store import business_projection_source_is_readable
 
 
 TASK_CONTEXT_BRIEF_PROMPT_VERSION = "task-context-brief-v1"
@@ -182,11 +186,40 @@ def _score_chunk(row: dict[str, Any], keywords: list[str]) -> int:
     return score
 
 
-def _select_data_center_chunks(db: Database, client_id: str, keywords: list[str]) -> list[dict[str, object]]:
+def _select_data_center_chunks(
+    db: Database,
+    client_id: str,
+    event_line_id: str,
+    keywords: list[str],
+) -> list[dict[str, object]]:
     if not client_id or not keywords:
         return []
-    rows = db.fetchall(
+    relation_sql = """
+          AND (
+            (vd.source_entity_type = 'event_line' AND vd.source_entity_id = ?)
+            OR EXISTS (
+              SELECT 1 FROM source_registry sr_project
+              WHERE sr_project.client_id = vd.client_id
+                AND sr_project.project_id = ?
+                AND sr_project.status = 'active'
+                AND sr_project.raw_reference IN (vd.id, vd.document_id, d.id, d.path)
+            )
+          )
+    """
+    relation_params: tuple[str, ...] = (event_line_id, event_line_id)
+    if not event_line_id:
+        # 没有事件线的任务仍应能读取“当前有效判断”等客户级系统沉淀。
+        # 这只是背景索引入口；撤销、失效判断和来源授权仍由下面的统一来源门控住。
+        relation_sql = """
+          AND COALESCE(vd.canonical_kind, '') IN (
+            'judgment_doc',
+            'review_doc',
+            'calendar_doc'
+          )
         """
+        relation_params = ()
+    rows = db.fetchall(
+        f"""
         SELECT
             vd.id AS document_id,
             vd.file_name,
@@ -198,12 +231,30 @@ def _select_data_center_chunks(db: Database, client_id: str, keywords: list[str]
             c.content,
             c.char_count
         FROM v2_documents vd
+        JOIN documents d ON d.id = vd.document_id AND d.client_id = vd.client_id
         JOIN v2_chunks c ON c.v2_document_id = vd.id
         WHERE vd.client_id = ?
           AND COALESCE(vd.is_searchable, 1) = 1
+          AND COALESCE(d.is_searchable, 1) = 1
           AND COALESCE(vd.lifecycle_status, 'active') = 'active'
+          AND COALESCE(d.lifecycle_status, 'active') = 'active'
+          {relation_sql}
+          AND (
+            NOT EXISTS (
+              SELECT 1 FROM source_registry sr_any
+               WHERE sr_any.client_id = vd.client_id
+                 AND sr_any.raw_reference = vd.id
+            )
+            OR EXISTS (
+              SELECT 1 FROM source_registry sr_active
+               WHERE sr_active.client_id = vd.client_id
+                 AND sr_active.raw_reference = vd.id
+                 AND sr_active.status = 'active'
+            )
+          )
+          AND {current_judgment_projection_predicate("vd")}
         """,
-        (client_id,),
+        (client_id, *relation_params),
     )
     scored: list[dict[str, Any]] = []
     for raw in rows:
@@ -248,7 +299,9 @@ def _fetch_task_notes(db: Database, task_id: str) -> list[dict[str, object]]:
     return [{"note": _compact_text(row["note"], 520), "createdAt": str(row["created_at"] or "")} for row in rows if not _looks_like_noise(row["note"])]
 
 
-def _fetch_task_attachments(db: Database, task_id: str) -> list[dict[str, object]]:
+def _fetch_task_attachments(
+    db: Database, task_id: str, client_id: str
+) -> list[dict[str, object]]:
     rows = db.fetchall(
         """
         SELECT id, title, kind, source, document_id, created_at
@@ -269,6 +322,16 @@ def _fetch_task_attachments(db: Database, task_id: str) -> list[dict[str, object
             "createdAt": str(row["created_at"] or ""),
         }
         for row in rows
+        if business_projection_source_is_readable(
+            db,
+            client_id=client_id,
+            projection_source_type="attachment",
+            projection_source_id=str(row["id"] or ""),
+            projection_metadata={
+                "clientId": client_id,
+                "documentId": str(row["document_id"] or ""),
+            },
+        )
     ]
 
 
@@ -293,24 +356,15 @@ def build_task_context_brief_material_pack(db: Database, task_id: str) -> dict[s
         )
         event_tasks = [_task_row_to_pack(dict(row)) for row in event_task_rows]
 
+    # 兼容保留字段，但同客户不是项目归属证据，禁止送入模型。
     same_client_tasks: list[dict[str, object]] = []
-    if client_id:
-        client_task_rows = db.fetchall(
-            """
-            SELECT * FROM tasks
-            WHERE client_id = ? AND status NOT IN ('inbox', 'rejected')
-            ORDER BY COALESCE(due_date, updated_at, created_at), updated_at
-            LIMIT 18
-            """,
-            (client_id,),
-        )
-        same_client_tasks = [_task_row_to_pack(dict(row)) for row in client_task_rows]
 
     activity_rows = []
     if task.get("event_line_id"):
         activity_rows = db.fetchall(
             """
-            SELECT source_type, source_id, happened_at, title, summary, is_key
+            SELECT source_type, source_id, happened_at, title, summary,
+                   metadata_json, is_key
             FROM event_line_activities
             WHERE event_line_id = ?
             ORDER BY happened_at DESC, created_at DESC
@@ -329,20 +383,27 @@ def build_task_context_brief_material_pack(db: Database, task_id: str) -> dict[s
         }
         for row in activity_rows
         if not _looks_like_noise(row["summary"])
+        and business_projection_source_is_readable(
+            db,
+            client_id=client_id,
+            projection_source_type=str(row["source_type"] or ""),
+            projection_source_id=str(row["source_id"] or ""),
+            projection_metadata=str(row["metadata_json"] or ""),
+        )
     ]
 
     review_rows = []
-    if client_id:
+    if client_id and task.get("event_line_id"):
         review_rows = db.fetchall(
             """
             SELECT e.week_label, e.note, e.structured_note_json, e.reviewed_at, t.title AS task_title
             FROM weekly_review_task_entries e
             JOIN tasks t ON t.id = e.task_id
-            WHERE t.client_id = ?
+            WHERE t.client_id = ? AND t.event_line_id = ?
             ORDER BY e.reviewed_at DESC
             LIMIT 12
             """,
-            (client_id,),
+            (client_id, task.get("event_line_id")),
         )
     review_entries = []
     for row in review_rows:
@@ -377,7 +438,12 @@ def build_task_context_brief_material_pack(db: Database, task_id: str) -> dict[s
         "reviewEntries": review_entries,
     }
     keywords = _derive_keywords(seed)
-    chunks = _select_data_center_chunks(db, client_id, keywords)
+    chunks = _select_data_center_chunks(
+        db,
+        client_id,
+        str(task.get("event_line_id") or ""),
+        keywords,
+    )
     # P-D.4: 注入字典权威包作为 brief 的事实底座
     glossary_pack_text = ""
     if client_id:
@@ -389,7 +455,7 @@ def build_task_context_brief_material_pack(db: Database, task_id: str) -> dict[s
     pack = {
         **seed,
         "taskNotes": _fetch_task_notes(db, task_id),
-        "taskAttachments": _fetch_task_attachments(db, task_id),
+        "taskAttachments": _fetch_task_attachments(db, task_id, client_id),
         "dataCenterDocumentChunks": chunks,
         "glossaryAuthorityPack": glossary_pack_text,
         "keywords": keywords[:24],
@@ -486,6 +552,19 @@ def _snapshot_row_to_record(row) -> dict[str, object]:
         "generationPromptVersion": str(row["generation_prompt_version"] or ""),
         "updatedAt": str(row["updated_at"] or ""),
     }
+
+
+def get_latest_task_context_brief_snapshot(
+    db: Database,
+    task_id: str,
+) -> dict[str, object] | None:
+    """Return the latest persisted brief without building materials or invoking AI."""
+
+    row = db.fetchone(
+        "SELECT * FROM task_context_brief_snapshots WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1",
+        (task_id,),
+    )
+    return _snapshot_row_to_record(row) if row else None
 
 
 def _save_snapshot(

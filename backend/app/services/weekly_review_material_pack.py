@@ -15,7 +15,13 @@ from app.services.data_center_access import (
     normalize_access_context,
     normalize_department_ids,
 )
+from app.services.event_line_access import (
+    event_line_is_shared_memory_eligible,
+    event_line_participant_ids,
+    normalize_event_line_visibility,
+)
 from app.services.knowledge_v2 import retrieve_knowledge_bundle
+from app.services.typed_document_scope import resolve_typed_document_allowlist
 
 
 LOCAL_COMPAT_ORGANIZATION_IDS = {"", "local-device"}
@@ -120,10 +126,11 @@ def _pack_access_context(context: DataCenterAccessContext) -> DataCenterAccessCo
     if not _should_relax_local_access(context):
         return context
     return DataCenterAccessContext(
+        sandbox_id=context.sandbox_id,
         organization_id="",
         viewer_user_id=context.viewer_user_id,
-        role="ceo",
-        department_ids=(),
+        role=context.role,
+        department_ids=context.department_ids,
         include_personal=context.include_personal,
         include_inactive=context.include_inactive,
     )
@@ -131,6 +138,7 @@ def _pack_access_context(context: DataCenterAccessContext) -> DataCenterAccessCo
 
 def _local_compatible_context(context: DataCenterAccessContext) -> DataCenterAccessContext:
     return DataCenterAccessContext(
+        sandbox_id=context.sandbox_id,
         organization_id="",
         viewer_user_id=context.viewer_user_id,
         role=context.role,
@@ -173,19 +181,121 @@ def _row_visible(
     return bool(candidate_departments & visible_departments)
 
 
-def _task_visibility(row: Any) -> tuple[str, str]:
+def _task_visibility(row: Any) -> tuple[str | None, str]:
     if _text(_row_get(row, "scope_mode")).upper() == "PERSONAL_ONLY":
         return "self", "personal"
-    event_visibility = _text(_row_get(row, "event_visibility_scope")) or "project_public"
-    if event_visibility.lower() in {"self", "private", "personal"}:
+    if not _text(_row_get(row, "event_line_id")):
+        return "project_public", "work"
+    event_visibility = normalize_event_line_visibility(_row_get(row, "event_visibility_scope"))
+    if event_visibility == "private":
         return "self", "personal"
-    return "project_public", "work"
+    if event_visibility == "project_public":
+        return "project_public", "work"
+    return None, "work"
+
+
+def _bound_event_line_visible(
+    row: Any,
+    context: DataCenterAccessContext,
+    *,
+    allow_empty_organization: bool = False,
+) -> bool:
+    event_line_id = _text(_row_get(row, "event_line_id"))
+    if not event_line_id:
+        return True
+    if _text(_row_get(row, "scoped_event_line_id")) != event_line_id:
+        return False
+    event_sandbox_id = _text(_row_get(row, "event_sandbox_id"))
+    if context.sandbox_id and event_sandbox_id != context.sandbox_id:
+        return False
+
+    visibility = normalize_event_line_visibility(_row_get(row, "event_visibility_scope"))
+    if visibility is None:
+        return False
+
+    event_organization_id = _text(_row_get(row, "event_organization_id"))
+    if context.organization_id and event_organization_id != context.organization_id:
+        if not (allow_empty_organization and not event_organization_id):
+            return False
+    if not context.include_inactive and _text(_row_get(row, "event_status")) in {"deleted", "archived"}:
+        return False
+
+    if visibility == "project_public":
+        return event_line_is_shared_memory_eligible(
+            {"visibility_scope": _row_get(row, "event_visibility_scope")}
+        )
+
+    viewer_user_id = context.viewer_user_id
+    if not context.include_personal or not viewer_user_id:
+        return False
+    event_line = {
+        "owner_id": _row_get(row, "event_owner_id"),
+        "participant_ids_json": _row_get(row, "event_participant_ids_json", "[]"),
+    }
+    return bool(
+        viewer_user_id == _text(_row_get(row, "event_owner_id"))
+        or viewer_user_id in event_line_participant_ids(event_line)
+    )
+
+
+def _event_line_row_visible(
+    row: Any,
+    context: DataCenterAccessContext,
+    *,
+    allow_empty_organization: bool = False,
+) -> bool:
+    if context.sandbox_id and _text(_row_get(row, "sandbox_id")) != context.sandbox_id:
+        return False
+    visibility = normalize_event_line_visibility(_row_get(row, "visibility_scope"))
+    if visibility is None:
+        return False
+    department_id = _text(_row_get(row, "primary_department_id"))
+    if visibility == "project_public":
+        if not event_line_is_shared_memory_eligible(row):
+            return False
+        return _row_visible(
+            context=context,
+            organization_id=_text(_row_get(row, "organization_id")),
+            owner_user_id=_text(_row_get(row, "owner_id")),
+            department_id=department_id,
+            department_ids=normalize_department_ids(department_id),
+            visibility_scope="project_public",
+            content_domain="work",
+            lifecycle_status="active" if _text(_row_get(row, "status")) not in {"deleted", "archived"} else "deleted",
+            allow_empty_organization=allow_empty_organization,
+        )
+
+    viewer_user_id = context.viewer_user_id
+    if not context.include_personal or not viewer_user_id:
+        return False
+    organization_id = _text(_row_get(row, "organization_id"))
+    if context.organization_id and organization_id != context.organization_id:
+        if not (allow_empty_organization and not organization_id):
+            return False
+    if not context.include_inactive and _text(_row_get(row, "status")) in {"deleted", "archived"}:
+        return False
+    return bool(
+        viewer_user_id == _text(_row_get(row, "owner_id"))
+        or viewer_user_id in event_line_participant_ids(row)
+    )
 
 
 def _task_row_visible(row: Any, context: DataCenterAccessContext, *, allow_empty_organization: bool = False) -> bool:
-    visibility_scope, content_domain = _task_visibility(row)
-    if _is_private_visibility(visibility_scope, content_domain):
+    if context.sandbox_id and _text(_row_get(row, "sandbox_id")) != context.sandbox_id:
         return False
+    visibility_scope, content_domain = _task_visibility(row)
+    if visibility_scope is None or not _bound_event_line_visible(
+        row,
+        context,
+        allow_empty_organization=allow_empty_organization,
+    ):
+        return False
+    if _is_private_visibility(visibility_scope, content_domain):
+        organization_id = _text(_row_get(row, "organization_id"))
+        if context.organization_id and organization_id != context.organization_id:
+            if not (allow_empty_organization and not organization_id):
+                return False
+        return True
     department_id = _text(_row_get(row, "event_department_id"))
     return _row_visible(
         context=context,
@@ -302,7 +412,7 @@ def _serialize_event_line(row: Any) -> dict[str, Any]:
         "clientName": _text(_row_get(row, "primary_client_name")),
         "departmentId": _text(_row_get(row, "primary_department_id")),
         "ownerUserId": _text(_row_get(row, "owner_id")),
-        "visibilityScope": _text(_row_get(row, "visibility_scope")) or "project_public",
+        "visibilityScope": normalize_event_line_visibility(_row_get(row, "visibility_scope")) or "",
     }
 
 
@@ -488,6 +598,12 @@ def build_weekly_review_material_pack(
                     el.primary_client_id AS event_client_id,
                     el.primary_client_name AS event_client_name,
                     el.primary_department_id AS event_department_id,
+                    el.id AS scoped_event_line_id,
+                    el.sandbox_id AS event_sandbox_id,
+                    el.organization_id AS event_organization_id,
+                    el.owner_id AS event_owner_id,
+                    el.participant_ids_json AS event_participant_ids_json,
+                    el.status AS event_status,
                     el.visibility_scope AS event_visibility_scope
                 FROM tasks t
                 LEFT JOIN clients c ON c.id = t.client_id
@@ -512,6 +628,12 @@ def build_weekly_review_material_pack(
                     el.primary_client_id AS event_client_id,
                     el.primary_client_name AS event_client_name,
                     el.primary_department_id AS event_department_id,
+                    el.id AS scoped_event_line_id,
+                    el.sandbox_id AS event_sandbox_id,
+                    el.organization_id AS event_organization_id,
+                    el.owner_id AS event_owner_id,
+                    el.participant_ids_json AS event_participant_ids_json,
+                    el.status AS event_status,
                     el.visibility_scope AS event_visibility_scope
                 FROM tasks t
                 LEFT JOIN clients c ON c.id = t.client_id
@@ -535,7 +657,9 @@ def build_weekly_review_material_pack(
             if not pack_context.is_ceo and not _text(_row_get(row, "event_department_id")) and task_id not in excluded_missing_department_task_ids:
                 excluded_missing_department_task_ids.append(task_id)
             continue
-        if task_id not in explicit_task_ids and task_id not in review_by_task and not _in_week(row, week_label):
+        # 显式 task_ids 只定义“允许检查哪些任务”，不能绕过复盘周期。
+        # 唯一例外是本周已经存在 review entry：它本身就是该任务进入本周复盘的权威事实。
+        if task_id not in review_by_task and not _in_week(row, week_label):
             continue
         tasks_by_id[task_id] = _serialize_task(row, review_by_task)
     tasks = list(tasks_by_id.values())
@@ -551,16 +675,9 @@ def build_weekly_review_material_pack(
         placeholders = ",".join("?" for _ in event_line_ids)
         rows = db.fetchall(f"SELECT * FROM event_lines WHERE id IN ({placeholders})", tuple(event_line_ids))
         for row in rows:
-            department_id = _text(_row_get(row, "primary_department_id"))
-            if not _row_visible(
-                context=pack_context,
-                organization_id=_text(_row_get(row, "organization_id")),
-                owner_user_id=_text(_row_get(row, "owner_id")),
-                department_id=department_id,
-                department_ids=normalize_department_ids(department_id),
-                visibility_scope=_text(_row_get(row, "visibility_scope")) or "project_public",
-                content_domain="personal" if (_text(_row_get(row, "visibility_scope")).lower() in {"self", "private", "personal"}) else "work",
-                lifecycle_status="active" if _text(_row_get(row, "status")) not in {"deleted", "archived"} else "deleted",
+            if not _event_line_row_visible(
+                row,
+                pack_context,
                 allow_empty_organization=local_explicit_material_context,
             ):
                 continue
@@ -585,8 +702,6 @@ def build_weekly_review_material_pack(
     background_task_ids: list[str] = []
     background_review_entries: list[dict[str, Any]] = []
     current_event_line_ids = {task["eventLineId"] for task in tasks if task.get("eventLineId")}
-    current_client_ids = {task["clientId"] for task in tasks if task.get("clientId")}
-    title_tokens = _task_title_tokens([task.get("title", "") for task in tasks])
     bounds = _week_bounds(week_label)
     if tasks and bounds is not None:
         week_start, _week_end = bounds
@@ -597,12 +712,6 @@ def build_weekly_review_material_pack(
         if current_event_line_ids:
             relation_clauses.append(f"t.event_line_id IN ({','.join('?' for _ in current_event_line_ids)})")
             relation_params.extend(sorted(current_event_line_ids))
-        if current_client_ids:
-            relation_clauses.append(f"t.client_id IN ({','.join('?' for _ in current_client_ids)})")
-            relation_params.extend(sorted(current_client_ids))
-        for token in title_tokens[:8]:
-            relation_clauses.append("LOWER(t.title) LIKE ?")
-            relation_params.append(f"%{token.lower()}%")
         if relation_clauses:
             exclude_placeholders = ",".join("?" for _ in visible_task_id_set) or "''"
             background_rows = db.fetchall(
@@ -614,6 +723,12 @@ def build_weekly_review_material_pack(
                     el.primary_client_id AS event_client_id,
                     el.primary_client_name AS event_client_name,
                     el.primary_department_id AS event_department_id,
+                    el.id AS scoped_event_line_id,
+                    el.sandbox_id AS event_sandbox_id,
+                    el.organization_id AS event_organization_id,
+                    el.owner_id AS event_owner_id,
+                    el.participant_ids_json AS event_participant_ids_json,
+                    el.status AS event_status,
                     el.visibility_scope AS event_visibility_scope
                 FROM tasks t
                 LEFT JOIN clients c ON c.id = t.client_id
@@ -634,12 +749,7 @@ def build_weekly_review_material_pack(
                     continue
                 if not _task_row_visible(row, pack_context, allow_empty_organization=local_explicit_material_context):
                     continue
-                relation_reason = _background_relation_reason(
-                    row,
-                    event_line_ids=current_event_line_ids,
-                    client_ids=current_client_ids,
-                    title_tokens=title_tokens,
-                )
+                relation_reason = "same_event_line"
                 serialized = _serialize_task(row, {})
                 serialized["relationReason"] = relation_reason
                 background_by_id[task_id] = serialized
@@ -671,6 +781,7 @@ def build_weekly_review_material_pack(
             background_review_entries.append(entry)
 
     documents: list[dict[str, Any]] = []
+    document_scope_receipts: list[dict[str, Any]] = []
     if client_ids:
         query_parts = [week_label]
         query_parts.extend(task["title"] for task in tasks[:12] if task.get("title"))
@@ -678,13 +789,32 @@ def build_weekly_review_material_pack(
         query_parts.extend(entry["note"] for entry in review_entries[:8] if entry.get("note"))
         query_parts.extend(entry["note"] for entry in background_review_entries[:6] if entry.get("note"))
         retrieval_prompt = _clean(" ".join(query_parts), limit=1000) or week_label
+        as_of = (_week_bounds(week_label) or (datetime.now().date(), datetime.now().date()))[1]
+        scoped_task_ids = {*visible_task_id_set, *background_task_ids}
         for client_id in client_ids[:6]:
+            allowed_document_ids = resolve_typed_document_allowlist(
+                db,
+                client_id=client_id,
+                event_line_ids=current_event_line_ids,
+                task_ids=scoped_task_ids,
+                as_of=as_of,
+            )
+            document_scope_receipts.append(
+                {
+                    "clientId": client_id,
+                    "eventLineIds": sorted(current_event_line_ids),
+                    "taskIds": sorted(scoped_task_ids),
+                    "asOf": str(as_of),
+                    "allowedDocumentIds": allowed_document_ids,
+                }
+            )
             bundle = retrieve_knowledge_bundle(
                 db,
                 Path(data_dir),
                 client_id,
                 retrieval_prompt,
                 access_context=document_context,
+                allowed_document_ids=allowed_document_ids,
             )
             for citation in getattr(bundle, "citations", [])[:5]:
                 documents.append(
@@ -697,7 +827,7 @@ def build_weekly_review_material_pack(
                         "originType": _text(getattr(citation, "origin_type", "")),
                         "originId": _text(getattr(citation, "origin_id", "")),
                         "score": float(getattr(citation, "score", 0.0) or 0.0),
-                        "relationReason": "same_client",
+                        "relationReason": "typed_project_scope",
                     }
                 )
 
@@ -845,6 +975,7 @@ def build_weekly_review_material_pack(
         "materialBoundary": {
             "explicitTaskIds": list(explicit_task_ids),
             "usedExplicitTaskBoundary": bool(explicit_task_ids),
+            "documentScopeReceipts": document_scope_receipts,
         },
         "reviewEntries": review_entries,
         "tasks": tasks,

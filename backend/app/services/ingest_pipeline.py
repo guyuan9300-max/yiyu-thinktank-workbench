@@ -16,12 +16,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -404,6 +405,7 @@ def detect_update_relation(
     new_value: str,
     existing_facts: list[dict[str, Any]],  # 已有的同 subject+attribute 事实
     new_source_type: str,
+    new_time_anchor: str | None = None,
 ) -> UpdateRelationVerdict:
     """信息商: 判断新事实跟已有事实的关系。
 
@@ -425,8 +427,15 @@ def detect_update_relation(
         return UpdateRelationVerdict(relation="none", target_fact_id=None,
                                       reasoning="no prior fact")
 
-    # 检查是否有完全相同 value (重复信息)
-    same_value = [f for f in existing_facts if str(f.get("value_text", "")).strip() == new_value.strip()]
+    # 相同值若属于不同时间切面，仍是两个可并存的事实；时间判断必须
+    # 先于“值相同即重复”，否则年度目标/时间线会被静默吞掉。
+    new_time = str(new_time_anchor or "").strip()
+    same_value = [
+        f
+        for f in existing_facts
+        if str(f.get("value_text", "")).strip() == new_value.strip()
+        and str(f.get("time_anchor") or "").strip() == new_time
+    ]
     if same_value:
         return UpdateRelationVerdict(relation="none", target_fact_id=None,
                                       reasoning="duplicate value, no write needed")
@@ -444,9 +453,8 @@ def detect_update_relation(
         )
 
     # 检查时间锚 — 不同时间锚算 complement
-    new_time = ""  # 调用方应该传入新事实的 time_anchor, 这里简化
     diff_time = any(
-        f.get("time_anchor") and f.get("time_anchor") != new_time
+        f.get("time_anchor") and new_time and f.get("time_anchor") != new_time
         for f in existing_facts
     )
     if diff_time:
@@ -478,6 +486,10 @@ class IngestRequest:
     source_v2_document_id: str | None = None
     evidence_text: str | None = None
     ai_session_id: str | None = None  # 如果是 AI 抽的, 关联 ai_episode_log
+    authoritative_source_registry_id: str | None = None
+    authoritative_source_lifecycle_version: int | None = None
+    authoritative_source_content_hash: str | None = None
+    authority_write_guard: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -495,6 +507,25 @@ def _now_iso() -> str:
 
 def _value_normalize(text: str) -> str:
     return text.strip().lower()
+
+
+def _authoritative_fact_id(req: IngestRequest) -> str:
+    """Return the same identity for the same authoritative semantic fact.
+
+    The database primary key then becomes the final concurrency arbiter when
+    independent batch roots race after both observed an empty pre-read.
+    """
+
+    identity = "\x1f".join(
+        (
+            req.client_id.strip(),
+            req.subject_text.strip(),
+            req.attribute.strip(),
+            _value_normalize(req.value_text),
+            str(req.metadata.time_anchor or "").strip(),
+        )
+    )
+    return f"af_{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:24]}"
 
 
 # ─── V2.3 阶段 1 P2 · source_registry 映射辅助 ──────────
@@ -571,14 +602,15 @@ class IngestPipeline:
     def __init__(self, db: _DbLike, ai: Any | None = None,
                  *, ensure_v23_schema: bool = True,
                  v25_auto_derive: bool = True,
-                 v25_auto_conflict: bool = True):
+                 v25_auto_conflict: bool = True,
+                 background_work_dispatcher: Any | None = None):
         """初始化.
 
         Args:
             db: sqlite Database wrapper.
             ai: AI service (可选). 传了之后写完 atomic_facts 自动调 broadcast_data_changed.
                 不传 (None) 时跳过 broadcast (向后兼容旧调用方).
-            ensure_v23_schema: 默认 True, 启动时确保 V2.3 阶段 1 新表已建
+            ensure_v23_schema: 默认 True, 运行时只验证 V2.3 事实权威结构已建
             v25_auto_derive: V2.5 P0-1 — 写完 atomic_facts 自动派生到 4 张语义表
                 · event_line_activities / risk_signals / commitments / strategic_thought_insights
                 · 解决 B 报告 38 分 §六 修复项 1 (语义表 7 张 0 流量)
@@ -588,12 +620,17 @@ class IngestPipeline:
         """
         self._db = db
         self._ai = ai
+        self._background_work_dispatcher = background_work_dispatcher
+        if self._ai is not None and self._background_work_dispatcher is None:
+            raise RuntimeError(
+                "IngestPipeline with AI requires an app-owned broadcast dispatcher"
+            )
         self._v25_auto_derive = v25_auto_derive
         self._v25_auto_conflict = v25_auto_conflict
         self._v25_last_derive_at: dict[str, float] = {}  # client_id → last unix ts
         self._v25_throttle_seconds = 30
         if ensure_v23_schema:
-            self._ensure_v23_schema()
+            self._require_v23_schema()
 
     def _v25_maybe_derive(self, client_id: str) -> None:
         """V2.5 P0-1 + P0-2: 写完 atomic_facts 后实时派生 + 冲突检测.
@@ -632,29 +669,76 @@ class IngestPipeline:
             except Exception as exc:
                 logger.warning("V2.5 auto-conflict 失败 client=%s: %s", client_id, exc)
 
-    def _ensure_v23_schema(self) -> None:
-        """V2.3 阶段 1 P2: 确保 source_registry / confidence_history 表 + atomic_facts 新列."""
-        try:
-            from app.services.source_registry_store import ensure_schema as ensure_sr
-            from app.services.atomic_fact_confidence_history import ensure_schema as ensure_ch
-            ensure_sr(self._db)
-            ensure_ch(self._db)
-            # atomic_facts 加 source_registry_id 列 (向后兼容, 旧数据 NULL)
-            try:
-                self._db.execute(
-                    "ALTER TABLE atomic_facts ADD COLUMN source_registry_id TEXT"
-                )
-            except Exception:
-                pass  # 列已存在 (SQLite idempotent 友好)
-            try:
-                self._db.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_atomic_facts_source_registry "
-                    "ON atomic_facts (source_registry_id)"
-                )
-            except Exception:
-                pass
-        except Exception as exc:
-            logger.warning("V2.3 schema 启动失败 (跳过, 旧路径仍可用): %s", exc)
+    def _require_v23_schema(self) -> None:
+        """V2.3 fact authority structures must be installed before runtime."""
+
+        from app.services.fact_authority_schema import require_fact_authority_schema
+
+        require_fact_authority_schema(self._db)
+
+    def _write_source_evidence(self, fact_id: str, req: IngestRequest, now: str) -> None:
+        if req.authority_write_guard is not None:
+            req.authority_write_guard()
+        source_document_id = str(req.source_v2_document_id or "").strip()
+        if not source_document_id:
+            return
+        source_chunk_id = str(req.source_v2_chunk_id or "").strip()
+        evidence_text = str(req.evidence_text or "").strip()
+        source_registry_id = str(req.authoritative_source_registry_id or "").strip()
+        lifecycle_version = int(req.authoritative_source_lifecycle_version or 0)
+        content_hash = str(req.authoritative_source_content_hash or "").strip()
+        document = self._db.fetchone(
+            "SELECT client_id FROM v2_documents WHERE id=?",
+            (source_document_id,),
+        )
+        if document is None or str(document["client_id"] or "") != req.client_id:
+            raise ValueError("事实证据文档不存在或不属于当前客户")
+        if source_registry_id:
+            source = self._db.fetchone(
+                """
+                SELECT client_id, status, lifecycle_version, content_hash
+                  FROM source_registry WHERE source_id=?
+                """,
+                (source_registry_id,),
+            )
+            if source is None or (
+                str(source["client_id"] or "") != req.client_id
+                or str(source["status"] or "") != "active"
+                or int(source["lifecycle_version"] or 0) != lifecycle_version
+                or str(source["content_hash"] or "") != content_hash
+            ):
+                raise ValueError("原始权威来源已经失效、变更或不属于当前客户")
+        self._db.execute(
+            """
+            INSERT INTO atomic_fact_source_evidence(
+                fact_id, client_id, source_v2_document_id, source_v2_chunk_id,
+                source_registry_id, source_lifecycle_version, source_content_hash,
+                evidence_text, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fact_id, source_v2_document_id, source_v2_chunk_id)
+            DO UPDATE SET
+                source_registry_id=excluded.source_registry_id,
+                source_lifecycle_version=excluded.source_lifecycle_version,
+                source_content_hash=excluded.source_content_hash,
+                evidence_text=CASE
+                    WHEN excluded.evidence_text <> '' THEN excluded.evidence_text
+                    ELSE atomic_fact_source_evidence.evidence_text
+                END,
+                updated_at=excluded.updated_at
+            """,
+            (
+                fact_id,
+                req.client_id,
+                source_document_id,
+                source_chunk_id,
+                source_registry_id,
+                lifecycle_version,
+                content_hash,
+                evidence_text,
+                now,
+                now,
+            ),
+        )
 
     def ingest(self, req: IngestRequest) -> IngestResult:
         # ★ V2.3 阶段 1 P2 · 4 必填强校验 (蓝图 § 一 核心问题 2 "属于谁")
@@ -663,28 +747,6 @@ class IngestPipeline:
             raise ValueError(
                 "V2.3 P2 强校验: IngestRequest.client_id 必填 "
                 f"(path={req.path}, subject={req.subject_text[:30]})"
-            )
-
-        # ★ V2.3 阶段 1 P2 · 先 register_source (蓝图 § 八 步骤 1 进入前先分型)
-        source_registry_id: str | None = None
-        try:
-            from app.services.source_registry_store import register_source
-            source_registry_id = register_source(
-                self._db,
-                source_type=req.metadata.source_type,
-                source_channel=_infer_channel(req.path, req.metadata.source_type),
-                source_owner=req.metadata.actor_id or None,
-                client_id=req.client_id,
-                user_id=req.metadata.actor_id if req.metadata.actor_type == "human" else None,
-                source_time=req.metadata.time_anchor,
-                content=f"{req.subject_text}|{req.attribute}|{req.value_text}",
-                source_role=_infer_role_from_source_type(req.metadata.source_type),
-                raw_reference=req.source_v2_document_id or req.source_v2_chunk_id,
-                strict_4_required=False,  # 暂宽松 (向后兼容 backfill); client_id 已强校验
-            )
-        except Exception as exc:
-            logger.warning(
-                "V2.3 register_source 失败 (继续写 atomic_facts, source_id 为 None): %s", exc
             )
 
         # 1. 查同 subject+attribute 的已有事实
@@ -714,74 +776,181 @@ class IngestPipeline:
             new_value=req.value_text,
             existing_facts=existing,
             new_source_type=req.metadata.source_type,
+            new_time_anchor=req.metadata.time_anchor,
         )
 
         # 3. 'none' 且重复 → 不写
-        if verdict.relation == "none" and any(
-            _value_normalize(str(e.get("value_text"))) == _value_normalize(req.value_text)
-            for e in existing
-        ):
+        duplicate = next(
+            (
+                e
+                for e in existing
+                if _value_normalize(str(e.get("value_text")))
+                == _value_normalize(req.value_text)
+            ),
+            None,
+        )
+        if verdict.relation == "none" and duplicate is not None:
+            # Duplicate semantic content still contributes independent source
+            # evidence.  Return the stable existing fact id so callers can
+            # prove which fact was corroborated instead of losing provenance.
+            duplicate_fact_id = str(duplicate["id"])
+            now = _now_iso()
+
+            def bind_duplicate(_conn: Any = None) -> None:
+                self._write_source_evidence(duplicate_fact_id, req, now)
+
+            transaction = getattr(self._db, "run_in_transaction", None)
+            if callable(transaction):
+                transaction(bind_duplicate, mode="IMMEDIATE")
+            else:
+                bind_duplicate()
             return IngestResult(
-                fact_id="", update_relation="none",
+                fact_id=duplicate_fact_id, update_relation="none",
                 superseded_target_id=None,
                 confidence_score=req.metadata.confidence_score,
                 written=False,
             )
 
-        # 4. 如果是 supersedes, 把旧事实标 superseded
-        if verdict.relation == "supersedes" and verdict.target_fact_id:
+        # 4-5. 来源回执、旧事实失效和新事实首个引用必须同事务。
+        # 重复事实已经在上面的多来源证据账本中绑定原始来源。
+        from app.services.source_envelope import (
+            SourceEnvelope,
+            register_source_envelope_with_write,
+        )
+
+        authoritative_source_id = str(
+            req.authoritative_source_registry_id or ""
+        ).strip()
+        fact_id = (
+            _authoritative_fact_id(req)
+            if authoritative_source_id
+            else f"af_{uuid.uuid4().hex[:12]}"
+        )
+        now = _now_iso()
+
+        def write_fact(source_id: str) -> None:
+            if verdict.relation == "supersedes" and verdict.target_fact_id:
+                self._db.execute(
+                    """
+                    UPDATE atomic_facts
+                    SET validity_status = 'superseded',
+                        superseded_by_id = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (None, now, verdict.target_fact_id),
+                )
             self._db.execute(
                 """
-                UPDATE atomic_facts
-                SET validity_status = 'superseded',
-                    superseded_by_id = ?,
-                    updated_at = ?
-                WHERE id = ?
+                INSERT INTO atomic_facts (
+                    id, client_id, subject_text, attribute,
+                    value_text, value_normalized,
+                    confidence, source_v2_chunk_id, source_v2_document_id,
+                    evidence_text, status, created_at, updated_at,
+                    source_type, content_role, actor_type, actor_id,
+                    speaker_person_id, time_anchor,
+                    verification_status, confidence_source, validity_status,
+                    update_relation, reasoning_trace_id, derived_from_ids_json,
+                    source_registry_id
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, 'active', ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
+                    ?, ?, 'current',
+                    ?, ?, ?,
+                    ?
+                )
                 """,
-                (None, _now_iso(), verdict.target_fact_id),  # superseded_by_id 后面 set
+                (
+                    fact_id, req.client_id, req.subject_text, req.attribute,
+                    req.value_text, _value_normalize(req.value_text),
+                    req.metadata.confidence_score,
+                    req.source_v2_chunk_id, req.source_v2_document_id,
+                    req.evidence_text, now, now,
+                    req.metadata.source_type, req.metadata.content_role,
+                    req.metadata.actor_type, req.metadata.actor_id,
+                    req.metadata.speaker_person_id, req.metadata.time_anchor,
+                    req.metadata.verification_status, req.metadata.confidence_source,
+                    verdict.relation,
+                    req.metadata.reasoning_trace_id,
+                    json.dumps(req.metadata.derived_from_ids, ensure_ascii=False),
+                    source_id,
+                ),
             )
+            self._write_source_evidence(fact_id, req, now)
 
-        # 5. 写新事实
-        fact_id = f"af_{uuid.uuid4().hex[:12]}"
-        now = _now_iso()
-        self._db.execute(
-            """
-            INSERT INTO atomic_facts (
-                id, client_id, subject_text, attribute,
-                value_text, value_normalized,
-                confidence, source_v2_chunk_id, source_v2_document_id,
-                evidence_text, status, created_at, updated_at,
-                source_type, content_role, actor_type, actor_id,
-                speaker_person_id, time_anchor,
-                verification_status, confidence_source, validity_status,
-                update_relation, reasoning_trace_id, derived_from_ids_json,
-                source_registry_id
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, 'active', ?, ?,
-                ?, ?, ?, ?,
-                ?, ?,
-                ?, ?, 'current',
-                ?, ?, ?,
-                ?
+        if authoritative_source_id:
+            # Batch file extraction must inherit the frozen original source.
+            # Creating one synthetic source per fact would change the document
+            # lineage during extraction and make the frozen receipt self-invalidating.
+            transaction = getattr(self._db, "run_in_transaction", None)
+            try:
+                if callable(transaction):
+                    transaction(
+                        lambda _conn=None: write_fact(authoritative_source_id),
+                        mode="IMMEDIATE",
+                    )
+                else:
+                    write_fact(authoritative_source_id)
+            except sqlite3.IntegrityError:
+                # A concurrent root may have committed the same deterministic
+                # fact after our pre-read.  Only an exact semantic match may be
+                # adopted; a theoretical hash collision remains fail-closed.
+                concurrent = self._db.fetchone(
+                    """
+                    SELECT client_id, subject_text, attribute, value_normalized,
+                           COALESCE(time_anchor, '') AS time_anchor
+                      FROM atomic_facts WHERE id=? AND status='active'
+                    """,
+                    (fact_id,),
+                )
+                expected = (
+                    req.client_id,
+                    req.subject_text,
+                    req.attribute,
+                    _value_normalize(req.value_text),
+                    str(req.metadata.time_anchor or "").strip(),
+                )
+                actual = (
+                    tuple(concurrent)
+                    if concurrent is not None
+                    else None
+                )
+                if actual != expected:
+                    raise
+
+                def bind_concurrent(_conn: Any = None) -> None:
+                    self._write_source_evidence(fact_id, req, now)
+
+                if callable(transaction):
+                    transaction(bind_concurrent, mode="IMMEDIATE")
+                else:
+                    bind_concurrent()
+                return IngestResult(
+                    fact_id=fact_id,
+                    update_relation="none",
+                    superseded_target_id=None,
+                    confidence_score=req.metadata.confidence_score,
+                    written=False,
+                )
+            source_registry_id = authoritative_source_id
+        else:
+            source_registry_id, _ = register_source_envelope_with_write(
+                self._db,
+                SourceEnvelope(
+                    source_type=req.metadata.source_type,
+                    source_channel=_infer_channel(req.path, req.metadata.source_type),
+                    source_owner=req.metadata.actor_id or None,
+                    client_id=req.client_id,
+                    user_id=req.metadata.actor_id if req.metadata.actor_type == "human" else None,
+                    source_time=req.metadata.time_anchor,
+                    content=f"{req.subject_text}|{req.attribute}|{req.value_text}",
+                    source_role=_infer_role_from_source_type(req.metadata.source_type),
+                    raw_reference=req.source_v2_document_id or req.source_v2_chunk_id,
+                ),
+                write_fact,
             )
-            """,
-            (
-                fact_id, req.client_id, req.subject_text, req.attribute,
-                req.value_text, _value_normalize(req.value_text),
-                req.metadata.confidence_score,
-                req.source_v2_chunk_id, req.source_v2_document_id,
-                req.evidence_text, now, now,
-                req.metadata.source_type, req.metadata.content_role,
-                req.metadata.actor_type, req.metadata.actor_id,
-                req.metadata.speaker_person_id, req.metadata.time_anchor,
-                req.metadata.verification_status, req.metadata.confidence_source,
-                verdict.relation,
-                req.metadata.reasoning_trace_id,
-                json.dumps(req.metadata.derived_from_ids, ensure_ascii=False),
-                source_registry_id,  # V2.3 阶段 1 P2 · 关联 source_registry
-            ),
-        )
 
         # ★ V2.3 阶段 1 P2 · 写 atomic_fact_confidence_history (initial_extract)
         # 蓝图 § 四 机制一 "置信度不是固定数字, 而是不断变化的状态"
@@ -886,8 +1055,11 @@ class IngestPipeline:
                 from app.services.data_center_broadcast import broadcast_data_changed
                 broadcast_data_changed(
                     self._db, self._ai,
+                    dispatcher=self._background_work_dispatcher,
                     client_id=req.client_id,
                     scope=f"ingest_pipeline:{req.path}",
+                    input_version=f"atomic_fact:{fact_id}",
+                    idempotency_key=f"atomic_fact:{fact_id}",
                 )
             except Exception as exc:
                 logger.warning(
@@ -904,5 +1076,14 @@ class IngestPipeline:
         )
 
 
-def get_ingest_pipeline(db: _DbLike, ai: Any | None = None) -> IngestPipeline:
-    return IngestPipeline(db, ai)
+def get_ingest_pipeline(
+    db: _DbLike,
+    ai: Any | None = None,
+    *,
+    background_work_dispatcher: Any | None = None,
+) -> IngestPipeline:
+    return IngestPipeline(
+        db,
+        ai,
+        background_work_dispatcher=background_work_dispatcher,
+    )

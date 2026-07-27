@@ -119,3 +119,27 @@ def test_invalid_feishu_config_does_not_override_existing_valid_config(tmp_path,
     audit_statuses = {item["validationStatus"] for item in current_payload["recentAudits"]}
     assert "failed" in audit_statuses
     assert "success" in audit_statuses
+
+
+def test_feishu_invalid_param_is_reported_as_actionable_credential_error(tmp_path, monkeypatch):
+    client = make_client(tmp_path, monkeypatch)
+    headers = auth_headers(client, "admin@yiyu-system.com", "Admin123!")
+
+    def raise_invalid_param(**_kwargs):
+        raise HTTPException(status_code=400, detail="invalid param")
+
+    monkeypatch.setattr(cloud_main, "_feishu_fetch_app_access_token", raise_invalid_param)
+    failed = client.post(
+        "/api/v1/org-integrations/feishu/validate-and-save",
+        json={"appId": "cli_invalid", "appSecret": "secret_invalid"},
+        headers=headers,
+    )
+
+    assert failed.status_code == 400, failed.text
+    assert failed.json()["detail"] == "飞书 App ID 或 App Secret 校验失败，请检查后重试。"
+
+    current = client.get("/api/v1/org-integrations/feishu", headers=headers)
+    assert current.status_code == 200, current.text
+    payload = current.json()
+    assert payload["enabled"] is False
+    assert payload["recentAudits"][0]["validationMessage"] == "飞书 App ID 或 App Secret 校验失败，请检查后重试。"

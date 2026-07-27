@@ -43,29 +43,26 @@ def _scoped_pull_key(base_key: str, sandbox_id: str | None) -> str:
 
 def mark_signal_pending(db: Database, signal_id: str) -> None:
     """真signal INSERT 后真调. 真幂等."""
-    db.conn.execute(
+    db.execute(
         "UPDATE growth_signal_events SET sync_status='pending', pending_sync_action='upsert', updated_at=? WHERE id = ?",
         (_now_iso(), signal_id),
     )
-    db.conn.commit()
 
 
 def mark_evidence_pending(db: Database, evidence_id: str) -> None:
     """真evidence INSERT 后真调. 真幂等."""
-    db.conn.execute(
+    db.execute(
         "UPDATE growth_evidence_records SET sync_status='pending', pending_sync_action='upsert', updated_at=? WHERE id = ?",
         (_now_iso(), evidence_id),
     )
-    db.conn.commit()
 
 
 def mark_validation_event_pending(db: Database, event_id: str) -> None:
     """真validation event INSERT 后真调. 真幂等."""
-    db.conn.execute(
+    db.execute(
         "UPDATE growth_validation_events SET sync_status='pending', pending_sync_action='upsert', updated_at=? WHERE id = ?",
         (_now_iso(), event_id),
     )
-    db.conn.commit()
 
 
 # ──────────────────────────────────────────────────────────────────

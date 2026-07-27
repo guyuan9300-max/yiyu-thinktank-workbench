@@ -13,7 +13,9 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from app import main as app_main  # noqa: E402
 from app.main import create_app, now_iso  # noqa: E402
 from app.services import understanding_builder  # noqa: E402
+from app.services.data_center_access import DataCenterAccessContext  # noqa: E402
 from app.services.narrative_collector import collect_client_fact_bundle  # noqa: E402
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 def make_client(tmp_path: Path) -> TestClient:
@@ -26,7 +28,14 @@ def create_workspace(client: TestClient, name: str) -> str:
         json={"kind": "organization", "name": name, "cloudApiUrl": f"https://{name}.example.test"},
     )
     assert response.status_code == 200, response.text
-    return str(response.json()["activeSandboxId"])
+    sandbox_id = str(response.json()["activeSandboxId"])
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id=f"org_{name.replace('-', '_')}",
+        online=False,
+    )
+    return sandbox_id
 
 
 def create_client_record(client: TestClient, name: str) -> str:
@@ -170,6 +179,10 @@ def test_task_read_routes_guard_before_cache_or_query(tmp_path: Path) -> None:
             """
             INSERT INTO task_understanding_cache(task_id, snapshot_json, task_hash, created_at, updated_at)
             VALUES(?, '{"secret":"sandbox-a-understanding"}', 'scope-test', ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                snapshot_json=excluded.snapshot_json,
+                task_hash=excluded.task_hash,
+                updated_at=excluded.updated_at
             """,
             (task_id, timestamp, timestamp),
         )
@@ -192,6 +205,434 @@ def test_task_read_routes_guard_before_cache_or_query(tmp_path: Path) -> None:
             response = client.get(f"/api/v1/tasks/{task_id}/{suffix}")
             assert response.status_code == 404, (suffix, response.status_code, response.text)
             assert "sandbox-a" not in response.text
+
+
+def test_data_center_rejects_foreign_task_and_contradictory_page_scope_before_kernel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with make_client(tmp_path) as client:
+        create_workspace(client, "data-center-scope-a")
+        client_a = create_client_record(client, "数据中心客户 A")
+        task_a = create_task_record(client, "数据中心任务 A", client_a)
+        module_response = client.post(
+            f"/api/v1/clients/{client_a}/project-modules",
+            json={"name": "TENANT_A_SECRET_MODULE", "description": "A 模块机密"},
+        )
+        assert module_response.status_code == 200, module_response.text
+        module_a = str(module_response.json()["id"])
+        flow_response = client.post(
+            f"/api/v1/clients/{client_a}/project-flows",
+            json={"moduleId": module_a, "name": "TENANT_A_SECRET_FLOW", "steps": ["A 流程机密"]},
+        )
+        assert flow_response.status_code == 200, flow_response.text
+        flow_a = str(flow_response.json()["id"])
+        meeting_a = "meeting_data_center_scope_a"
+        timestamp = now_iso()
+        client.app.state.app_state.db.execute(
+            """
+            INSERT INTO meetings(id, client_id, title, stage, transcript_text, notes, created_at, updated_at)
+            VALUES(?, ?, 'TENANT_A_SECRET_MEETING', 'completed', 'A 会议机密', '', ?, ?)
+            """,
+            (meeting_a, client_a, timestamp, timestamp),
+        )
+
+        create_workspace(client, "data-center-scope-b")
+        client_b = create_client_record(client, "数据中心客户 B")
+
+        def forbidden_kernel(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("scope guard must reject before data-center kernel")
+
+        monkeypatch.setattr(app_main, "resolve_data_center_kernel", forbidden_kernel)
+
+        foreign_task = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "task_detail",
+                    "scopeType": "task",
+                    "scopeId": task_a,
+                    "taskId": task_a,
+                    "clientId": client_a,
+                },
+                "mode": "page_context",
+            },
+        )
+        assert foreign_task.status_code == 404, foreign_task.text
+        assert "数据中心任务 A" not in foreign_task.text
+
+        contradictory_scope = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "task_detail",
+                    "scopeType": "client",
+                    "scopeId": client_b,
+                    "taskId": task_a,
+                    "clientId": client_b,
+                },
+                "mode": "page_context",
+            },
+        )
+        assert contradictory_scope.status_code == 400, contradictory_scope.text
+        assert "page and scope type do not match" in contradictory_scope.text
+
+        foreign_page_requests = (
+            f"/api/v1/clients/{client_b}/page-context?page=task_detail&taskId={task_a}",
+            f"/api/v1/clients/{client_b}/page-context?page=meeting_detail&meetingId={meeting_a}",
+            f"/api/v1/clients/{client_b}/page-context?page=project_module_detail&projectModuleId={module_a}",
+            f"/api/v1/clients/{client_b}/page-context?page=project_flow_detail&projectFlowId={flow_a}",
+            f"/api/v1/meetings/{meeting_a}/page-context",
+            f"/api/v1/clients/{client_b}/meetings/{meeting_a}/page-context",
+            f"/api/v1/clients/{client_b}/project-modules/{module_a}/page-context",
+            f"/api/v1/clients/{client_b}/project-flows/{flow_a}/page-context",
+        )
+        for path in foreign_page_requests:
+            response = client.get(path)
+            assert response.status_code == 404, (path, response.status_code, response.text)
+            assert "TENANT_A_SECRET" not in response.text
+            assert "A 会议机密" not in response.text
+
+
+def test_data_center_task_context_requires_the_same_viewer_capability_as_task_detail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with make_client(tmp_path) as client:
+        create_workspace(client, "data-center-viewer-capability")
+        client_id = create_client_record(client, "任务查看权限客户")
+        task_id = create_task_record(client, "UNRELATED_TASK_SECRET_OMEGA", client_id)
+        orphan_task_id = create_task_record(client, "ORPHAN_TASK_MUST_NOT_JOIN_CLIENT_OMEGA")
+        orphan_event_response = client.post(
+            "/api/v1/event-lines",
+            json={"name": "ORPHAN_EVENT_MUST_NOT_JOIN_CLIENT_OMEGA", "kind": "project_line"},
+        )
+        assert orphan_event_response.status_code == 200, orphan_event_response.text
+        orphan_event_id = str(orphan_event_response.json()["id"])
+        db = client.app.state.app_state.db
+
+        # 把测试任务改成同一组织、同一沙箱内的另一组成员任务。这样可以证明
+        # 沙箱归属检查本身不够，数据中心还必须执行 readDetail 查看者能力门。
+        db.execute(
+            "UPDATE tasks SET creator_id = 'other_creator', owner_id = 'other_owner' WHERE id = ?",
+            (task_id,),
+        )
+        db.execute("DELETE FROM task_collaborators WHERE task_id = ?", (task_id,))
+
+        direct = client.get(f"/api/v1/tasks/{task_id}/page-context")
+        assert direct.status_code in {403, 404}, direct.text
+        assert "UNRELATED_TASK_SECRET_OMEGA" not in direct.text
+        orphan_direct = client.get(f"/api/v1/tasks/{orphan_task_id}/page-context")
+        assert orphan_direct.status_code == 200, orphan_direct.text
+        orphan_event_direct = client.get(f"/api/v1/event-lines/{orphan_event_id}/page-context")
+        assert orphan_event_direct.status_code == 200, orphan_event_direct.text
+
+        def forbidden_kernel(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("viewer capability guard must reject before data-center kernel")
+
+        monkeypatch.setattr(app_main, "resolve_data_center_kernel", forbidden_kernel)
+
+        data_center = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "task_detail",
+                    "scopeType": "task",
+                    "scopeId": task_id,
+                    "taskId": task_id,
+                    "clientId": client_id,
+                },
+                "mode": "page_context",
+            },
+        )
+        assert data_center.status_code in {403, 404}, data_center.text
+        assert "UNRELATED_TASK_SECRET_OMEGA" not in data_center.text
+
+        aggregate = client.get(
+            f"/api/v1/clients/{client_id}/page-context?page=task_detail&taskId={task_id}",
+        )
+        assert aggregate.status_code in {403, 404}, aggregate.text
+        assert "UNRELATED_TASK_SECRET_OMEGA" not in aggregate.text
+
+        orphan_data_center = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "task_detail",
+                    "scopeType": "task",
+                    "scopeId": orphan_task_id,
+                    "taskId": orphan_task_id,
+                    "clientId": client_id,
+                },
+                "mode": "page_context",
+            },
+        )
+        assert orphan_data_center.status_code == 404, orphan_data_center.text
+        assert "ORPHAN_TASK_MUST_NOT_JOIN_CLIENT_OMEGA" not in orphan_data_center.text
+
+        orphan_aggregate = client.get(
+            f"/api/v1/clients/{client_id}/page-context?page=task_detail&taskId={orphan_task_id}",
+        )
+        assert orphan_aggregate.status_code == 404, orphan_aggregate.text
+        assert "ORPHAN_TASK_MUST_NOT_JOIN_CLIENT_OMEGA" not in orphan_aggregate.text
+
+        orphan_event_data_center = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "event_line_detail",
+                    "scopeType": "event_line",
+                    "scopeId": orphan_event_id,
+                    "eventLineId": orphan_event_id,
+                    "clientId": client_id,
+                },
+                "mode": "page_context",
+            },
+        )
+        assert orphan_event_data_center.status_code == 404, orphan_event_data_center.text
+        assert "ORPHAN_EVENT_MUST_NOT_JOIN_CLIENT_OMEGA" not in orphan_event_data_center.text
+
+        orphan_event_aggregate = client.get(
+            f"/api/v1/clients/{client_id}/page-context?page=event_line_detail&eventLineId={orphan_event_id}",
+        )
+        assert orphan_event_aggregate.status_code == 404, orphan_event_aggregate.text
+        assert "ORPHAN_EVENT_MUST_NOT_JOIN_CLIENT_OMEGA" not in orphan_event_aggregate.text
+
+
+def test_event_line_private_visibility_is_shared_by_all_read_and_write_surfaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with make_client(tmp_path) as client:
+        create_workspace(client, "event-line-private-visibility")
+        client_id = create_client_record(client, "事件线私密权限客户")
+        actor_id = "user_org_event_line_private_visibility"
+
+        hidden_response = client.post(
+            "/api/v1/event-lines",
+            json={
+                "name": "PRIVATE_EVENT_SECRET_OMEGA",
+                "kind": "project_line",
+                "primaryClientId": client_id,
+            },
+        )
+        assert hidden_response.status_code == 200, hidden_response.text
+        hidden_id = str(hidden_response.json()["id"])
+
+        owned_response = client.post(
+            "/api/v1/event-lines",
+            json={
+                "name": "当前用户私密事件线",
+                "kind": "project_line",
+                "visibilityScope": "private",
+                "primaryClientId": client_id,
+            },
+        )
+        assert owned_response.status_code == 200, owned_response.text
+        owned_id = str(owned_response.json()["id"])
+        assert owned_response.json()["ownerId"] == actor_id
+
+        db = client.app.state.app_state.db
+        db.execute(
+            """
+            UPDATE event_lines
+            SET visibility_scope = 'private', owner_id = 'other_user',
+                participant_ids_json = '[]'
+            WHERE id = ?
+            """,
+            (hidden_id,),
+        )
+
+        listed = client.get("/api/v1/event-lines")
+        assert listed.status_code == 200, listed.text
+        listed_ids = {str(item["id"]) for item in listed.json()}
+        assert owned_id in listed_ids
+        assert hidden_id not in listed_ids
+        assert "PRIVATE_EVENT_SECRET_OMEGA" not in listed.text
+
+        hidden_paths = (
+            f"/api/v1/event-lines/{hidden_id}",
+            f"/api/v1/event-lines/{hidden_id}/memory",
+            f"/api/v1/event-lines/{hidden_id}/context-bundle",
+            f"/api/v1/event-lines/{hidden_id}/page-context?prompt=这条事件线现在进展如何",
+            f"/api/v1/clients/{client_id}/page-context?page=event_line_detail&eventLineId={hidden_id}&prompt=这条事件线现在进展如何",
+        )
+        for path in hidden_paths:
+            response = client.get(path)
+            assert response.status_code == 404, (path, response.status_code, response.text)
+            assert "PRIVATE_EVENT_SECRET_OMEGA" not in response.text
+
+        activity_count = db.scalar(
+            "SELECT COUNT(*) FROM event_line_activities WHERE event_line_id = ?",
+            (hidden_id,),
+        )
+        note_response = client.post(
+            f"/api/v1/event-lines/{hidden_id}/notes",
+            json={"text": "unauthorized write"},
+        )
+        assert note_response.status_code == 404, note_response.text
+        assert db.scalar(
+            "SELECT COUNT(*) FROM event_line_activities WHERE event_line_id = ?",
+            (hidden_id,),
+        ) == activity_count
+
+        orphan_owner = client.patch(
+            f"/api/v1/event-lines/{owned_id}",
+            json={"ownerId": "other_user", "participantIds": []},
+        )
+        assert orphan_owner.status_code == 403, orphan_owner.text
+        assert db.fetchone(
+            "SELECT owner_id FROM event_lines WHERE id = ?",
+            (owned_id,),
+        )["owner_id"] == actor_id
+
+        def forbidden_kernel(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("private event line must be rejected before data-center kernel")
+
+        monkeypatch.setattr(app_main, "resolve_data_center_kernel", forbidden_kernel)
+        data_center = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "event_line_detail",
+                    "scopeType": "event_line",
+                    "scopeId": hidden_id,
+                    "eventLineId": hidden_id,
+                    "clientId": client_id,
+                },
+                "prompt": "这条事件线现在进展如何",
+                "mode": "page_context",
+                "shadow": False,
+            },
+        )
+        assert data_center.status_code == 404, data_center.text
+        assert "PRIVATE_EVENT_SECRET_OMEGA" not in data_center.text
+
+        # 智能导入既会读事件线，也会把解析结果写回数据中心；绑定阶段必须
+        # 走同一 contribute 权限门，不能只凭同沙箱放行。
+        import_session_count = db.scalar("SELECT COUNT(*) FROM import_story_sessions")
+        hidden_import = client.post(
+            "/api/v1/smart-import/sessions",
+            json={
+                "clientId": client_id,
+                "projectEventLineId": hidden_id,
+                "title": "不得绑定私密事件线",
+            },
+        )
+        assert hidden_import.status_code == 404, hidden_import.text
+        assert db.scalar("SELECT COUNT(*) FROM import_story_sessions") == import_session_count
+
+        unbound_import = client.post(
+            "/api/v1/smart-import/sessions",
+            json={"clientId": client_id, "title": "授权变化测试"},
+        )
+        assert unbound_import.status_code == 200, unbound_import.text
+        import_session_id = str(unbound_import.json()["session"]["id"])
+        hidden_bind = client.patch(
+            f"/api/v1/smart-import/sessions/{import_session_id}",
+            json={"projectEventLineId": hidden_id},
+        )
+        assert hidden_bind.status_code == 404, hidden_bind.text
+        assert not db.fetchone(
+            "SELECT project_event_line_id FROM import_story_sessions WHERE id = ?",
+            (import_session_id,),
+        )["project_event_line_id"]
+
+        # participant 与 owner 使用同一查看合同；补入当前用户后，各读取面恢复可见。
+        db.execute(
+            "UPDATE event_lines SET participant_ids_json = ? WHERE id = ?",
+            (json.dumps([actor_id]), hidden_id),
+        )
+        participant_detail = client.get(f"/api/v1/event-lines/{hidden_id}")
+        assert participant_detail.status_code == 200, participant_detail.text
+        participant_context = client.get(
+            f"/api/v1/event-lines/{hidden_id}/page-context",
+        )
+        assert participant_context.status_code == 200, participant_context.text
+
+        bound_import = client.patch(
+            f"/api/v1/smart-import/sessions/{import_session_id}",
+            json={"projectEventLineId": hidden_id},
+        )
+        assert bound_import.status_code == 200, bound_import.text
+        db.execute(
+            "UPDATE event_lines SET participant_ids_json = '[]' WHERE id = ?",
+            (hidden_id,),
+        )
+        from app.services import agent_governance
+
+        def forbidden_governance(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("revoked event-line access must fail before governance side effects")
+
+        monkeypatch.setattr(agent_governance, "check_idempotency", forbidden_governance)
+        monkeypatch.setattr(agent_governance, "record_idempotency", forbidden_governance)
+        monkeypatch.setattr(agent_governance, "log_agent_run_start", forbidden_governance)
+        revoked_commit = client.post(
+            f"/api/v1/smart-import/sessions/{import_session_id}/commit",
+            headers={"Idempotency-Key": "must-not-be-recorded"},
+        )
+        assert revoked_commit.status_code == 404, revoked_commit.text
+        assert db.fetchone(
+            "SELECT status FROM import_story_sessions WHERE id = ?",
+            (import_session_id,),
+        )["status"] == "drafting"
+
+
+def test_event_line_progress_context_uses_a_supported_analysis_intent(
+    tmp_path: Path,
+) -> None:
+    with make_client(tmp_path) as client:
+        create_workspace(client, "event-line-progress-intent")
+        client_id = create_client_record(client, "事件线进展查询客户")
+        event_response = client.post(
+            "/api/v1/event-lines",
+            json={
+                "name": "进展查询主线",
+                "kind": "project_line",
+                "primaryClientId": client_id,
+                "summary": "当前处于材料核对阶段",
+                "nextStep": "完成理事会材料",
+            },
+        )
+        assert event_response.status_code == 200, event_response.text
+        event_id = str(event_response.json()["id"])
+        prompt = "这条事件线现在进展如何，下一步是什么？"
+
+        direct = client.get(
+            f"/api/v1/event-lines/{event_id}/page-context",
+            params={"prompt": prompt},
+        )
+        assert direct.status_code == 200, direct.text
+        assert direct.json()["scopeType"] == "event_line"
+
+        aggregate = client.get(
+            f"/api/v1/clients/{client_id}/page-context",
+            params={
+                "page": "event_line_detail",
+                "eventLineId": event_id,
+                "prompt": prompt,
+            },
+        )
+        assert aggregate.status_code == 200, aggregate.text
+        assert aggregate.json()["scopeId"] == event_id
+
+        data_center = client.post(
+            "/api/v1/data-center/resolve",
+            json={
+                "scope": {
+                    "page": "event_line_detail",
+                    "scopeType": "event_line",
+                    "scopeId": event_id,
+                    "eventLineId": event_id,
+                    "clientId": client_id,
+                },
+                "prompt": prompt,
+                "mode": "page_context",
+                "shadow": False,
+            },
+        )
+        assert data_center.status_code == 200, data_center.text
+        assert data_center.json()["pageContext"]["scopeId"] == event_id
 
 
 def test_task_mutation_routes_fail_closed_before_any_write(tmp_path: Path) -> None:
@@ -301,6 +742,15 @@ def test_fact_bundle_and_narrative_cache_use_client_workspace_scope(
         )
         db.execute(
             """
+            INSERT INTO client_narrative_source_dependencies(
+                client_id, dependency_type, dependency_id,
+                authorized_sandbox_id, authorized_organization_id, authorized_at
+            ) VALUES(?, 'authorization_snapshot', 'verified', ?, ?, ?)
+            """,
+            (client_a, sandbox_a, "org_route_client_a", timestamp),
+        )
+        db.execute(
+            """
             INSERT INTO narrative_stale_signals(client_id, marked_at, last_doc_title, reason)
             VALUES(?, ?, 'sandbox-a-document', 'sandbox-a-stale-secret')
             """,
@@ -321,14 +771,26 @@ def test_fact_bundle_and_narrative_cache_use_client_workspace_scope(
         collected_bundle = collect_client_fact_bundle(
             db,
             client_a,
+            viewer_user_id="user_org_route_client_a",
             sandbox_id=sandbox_a,
+            organization_id="org_route_client_a",
+            access_context=DataCenterAccessContext(
+                sandbox_id=sandbox_a,
+                organization_id="org_route_client_a",
+                viewer_user_id="user_org_route_client_a",
+            ),
         )
         collected_task_ids = {item.id for item in collected_bundle.tasks}
-        assert task_a in collected_task_ids
+        # Shared narratives only inherit tasks attached to an explicitly public
+        # event line.  The general fact-bundle endpoint above still exposes the
+        # viewer-readable unbound task; the shared generator must not persist it.
+        assert task_a not in collected_task_ids
         assert task_b not in collected_task_ids
         narrative_response = client.get(f"/api/v1/clients/{client_a}/narrative")
-        assert narrative_response.status_code == 200, narrative_response.text
-        assert "sandbox-a-narrative-secret" in narrative_response.text
+        # A legacy authorization sentinel has neither the complete public-input
+        # manifest nor the methodology receipt, so it must fail closed.
+        assert narrative_response.status_code == 409, narrative_response.text
+        assert "sandbox-a-narrative-secret" not in narrative_response.text
         generated_dimension = {
             "narrative": "sandbox-a-regenerated-secret",
             "confidence": "high",

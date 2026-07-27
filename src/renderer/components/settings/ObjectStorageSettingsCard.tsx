@@ -91,6 +91,18 @@ export function ObjectStorageSettingsCard({
     await onSave(draft);
   };
 
+  const handleClearCredentials = async () => {
+    if (!window.confirm('确定清除对象存储密钥并停用对象存储吗？清除后，录音中转和在线转写将不可用。')) {
+      return;
+    }
+    await onSave({
+      ...draft,
+      credentials: {},
+      enabled: false,
+      clearCredentials: true,
+    });
+  };
+
   const handleTest = async () => {
     if (!draft.provider) return;
     setTesting(true);
@@ -242,6 +254,16 @@ export function ObjectStorageSettingsCard({
                   )}
                 </div>
               </div>
+            )}
+            {canEdit && settings?.hasCredentials && (
+              <button
+                type="button"
+                onClick={() => void handleClearCredentials()}
+                disabled={isSaving || testing}
+                className="ml-auto rounded-2xl border border-rose-200 bg-white px-4 py-2 text-[12px] font-bold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                清除密钥并停用
+              </button>
             )}
           </div>
         </>

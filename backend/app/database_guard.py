@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -764,3 +765,78 @@ def init_database_with_migration_guard(
         data_dir=data_dir,
         keep_backups=keep_backups,
     )
+
+
+def open_frozen_lab_database(data_dir: Path) -> tuple[Database, None]:
+    """Open the signed schema-only template without migrations or live DDL."""
+
+    from app.services.lab_database_template import (
+        TEMPLATE_IDENTITY_RELATIVE_PATH,
+        inspect_schema_only_database,
+        verify_schema_only_database_template,
+    )
+    from app.services.lab_runtime_authority import (
+        LabAuthorityError,
+        require_lab_runtime_authority,
+        seal_lab_sqlite_schema_mutations,
+    )
+    from app.services.runtime_schema_contracts import assert_runtime_schema_contracts
+
+    authority = require_lab_runtime_authority()
+    resolved_data_dir = Path(data_dir).resolve(strict=True)
+    if resolved_data_dir != Path(authority.workbench_data_dir):
+        raise LabAuthorityError("冻结数据库目录与实验运行绑定不一致")
+    database_path = resolved_data_dir / "app.db"
+    identity_path_value = str(
+        os.environ.get("YIYU_LAB_DATABASE_TEMPLATE_IDENTITY_PATH", "")
+    ).strip()
+    identity_sha256 = str(
+        os.environ.get("YIYU_LAB_DATABASE_TEMPLATE_IDENTITY_SHA256", "")
+    ).strip()
+    expected_database_sha256 = str(
+        os.environ.get("YIYU_LAB_DATABASE_TEMPLATE_SHA256", "")
+    ).strip()
+    if (
+        not identity_path_value
+        or not Path(identity_path_value).is_absolute()
+        or not re.fullmatch(r"[a-f0-9]{64}", identity_sha256)
+        or not re.fullmatch(r"[a-f0-9]{64}", expected_database_sha256)
+    ):
+        raise LabAuthorityError("缺少由总监督进程注入的冻结数据库模板身份")
+    identity_path = Path(identity_path_value).resolve(strict=True)
+    expected_identity_path = (
+        Path(authority.synthetic_fixture_root) / TEMPLATE_IDENTITY_RELATIVE_PATH
+    ).resolve(strict=True)
+    if identity_path != expected_identity_path:
+        raise LabAuthorityError("数据库模板身份不属于签名合成夹具根目录")
+    if _sha256_file(identity_path) != identity_sha256:
+        raise LabAuthorityError("数据库模板身份摘要与总监督进程绑定不一致")
+
+    template_receipt = verify_schema_only_database_template(
+        Path(authority.synthetic_fixture_root)
+    )
+    if (
+        template_receipt["identityPath"] != str(identity_path)
+        or template_receipt["identitySha256"] != identity_sha256
+        or template_receipt["databaseSha256"] != expected_database_sha256
+    ):
+        raise LabAuthorityError("签名模板、模板身份与监督进程声明不一致")
+
+    installed = inspect_schema_only_database(database_path)
+    if installed["databaseSha256"] != expected_database_sha256:
+        raise LabAuthorityError("工作台 app.db 不是获签模板的精确字节副本")
+    if installed["schemaDigest"] != template_receipt["schemaDigest"]:
+        raise LabAuthorityError("工作台 app.db Schema 与获签模板不一致")
+
+    before_sha256 = _sha256_file(database_path)
+    database = Database(database_path, initialize_schema=False)
+    try:
+        assert_runtime_schema_contracts(database)
+        seal_lab_sqlite_schema_mutations(database.conn)
+        after_sha256 = _sha256_file(database_path)
+        if after_sha256 != before_sha256:
+            raise LabAuthorityError("verify-only 打开数据库时发生了字节漂移")
+    except Exception:
+        database.conn.close()
+        raise
+    return database, None

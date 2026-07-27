@@ -20,6 +20,7 @@ import type {
 import {
   draftReportBlueprint,
   draftReportSections,
+  getLatestReportRun,
   getReportFileDownloadUrl,
   getReportRun,
   renderReport,
@@ -79,6 +80,9 @@ export default function AIReportGeneratorModal({
   onClose,
   onDownload,
 }: AIReportGeneratorModalProps): JSX.Element {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [phase, setPhase] = useState<Phase>('intent');
   const [intent, setIntent] = useState<IntentForm>(() => {
     const p = defaultPeriod();
@@ -91,10 +95,49 @@ export default function AIReportGeneratorModal({
     };
   });
   const [busy, setBusy] = useState(false);
+  const [restoring, setRestoring] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [run, setRun] = useState<ReportRunSummary | null>(null);
   const [pollEnabled, setPollEnabled] = useState(false);
   const pollRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRestoring(true);
+    void getLatestReportRun(eventLineId)
+      .then((latest) => {
+        if (cancelled || !latest || !latest.blueprint) return;
+        setRun(latest);
+        if (latest.status === 'rendered' || latest.status === 'published') {
+          setPhase('rendered');
+          return;
+        }
+        if (latest.status === 'failed') {
+          setPhase('failed');
+          setErrorMsg('上次报告生成失败，可以重新设置意图后再试。');
+          return;
+        }
+        if (latest.status === 'drafting') {
+          setPhase('drafting-sections');
+          const stillRunning = (latest.sections_status || []).some(
+            (status) => status === 'pending' || status === 'drafting',
+          );
+          setPollEnabled(stillRunning);
+          return;
+        }
+        setPhase('reviewing-blueprint');
+      })
+      .catch(() => {
+        // No recoverable run (or an old backend without this read endpoint)
+        // should not block starting a new report.
+      })
+      .finally(() => {
+        if (!cancelled) setRestoring(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [eventLineId]);
 
   const handleStart = useCallback(async () => {
     setErrorMsg(null);
@@ -225,6 +268,57 @@ export default function AIReportGeneratorModal({
     }
   }, [phase]);
 
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return undefined;
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const focusableSelector = [
+      'button:not([disabled])',
+      'input:not([disabled])',
+      'textarea:not([disabled])',
+      'select:not([disabled])',
+      'a[href]',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',');
+    const focusable = () =>
+      Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
+        .filter((element) => !element.hidden && element.getClientRects().length > 0);
+    (focusable()[0] || dialog).focus();
+
+    const handleDialogKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleDialogKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', handleDialogKeyDown, true);
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, []);
+
   const allSectionsDone = useMemo(() => {
     if (!run) return false;
     const statuses = run.sections_status || [];
@@ -233,7 +327,14 @@ export default function AIReportGeneratorModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-      <div className="flex h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ai-report-generator-title"
+        tabIndex={-1}
+        className="flex h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+      >
         <Header
           eventLineName={eventLineName}
           clientName={clientName}
@@ -253,7 +354,7 @@ export default function AIReportGeneratorModal({
               intent={intent}
               onChange={setIntent}
               onSubmit={handleStart}
-              busy={busy}
+              busy={busy || restoring}
             />
           )}
 
@@ -309,7 +410,7 @@ function Header({ eventLineName, clientName, phase, onClose }: HeaderProps) {
           <Sparkles size={18} />
         </div>
         <div>
-          <h2 className="text-[15px] font-bold text-gray-900">AI 报告生成器</h2>
+          <h2 id="ai-report-generator-title" className="text-[15px] font-bold text-gray-900">AI 报告生成器</h2>
           <p className="mt-0.5 text-[12px] text-gray-500">
             {eventLineName && <span className="font-medium text-gray-700">{eventLineName}</span>}
             {clientName && <> · {clientName}</>}

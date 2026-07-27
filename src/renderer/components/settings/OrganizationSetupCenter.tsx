@@ -964,6 +964,10 @@ export function OrganizationSetupCenter({
   }, [onChange, value]);
 
   const commitOrganizationNameInput = useCallback(() => {
+    if (!organizationNameInput.trim()) {
+      showToast('组织名称不能为空');
+      return value;
+    }
     const nextValue = applyOrganizationNameDraft(value, organizationNameInput);
     if (nextValue !== value) {
       onChange(nextValue);
@@ -971,7 +975,7 @@ export function OrganizationSetupCenter({
     setOrganizationNameInput(nextValue.organization.name);
     clearOrganizationNameDraft();
     return nextValue;
-  }, [clearOrganizationNameDraft, onChange, organizationNameInput, value]);
+  }, [clearOrganizationNameDraft, onChange, organizationNameInput, showToast, value]);
 
   const commitOrganizationLeaderNameInput = useCallback(() => {
     const nextValue = applyOrganizationLeaderNameDraft(value, organizationLeaderNameInput);
@@ -1560,6 +1564,10 @@ export function OrganizationSetupCenter({
 
   const handleSaveOrganizationCard = useCallback(async () => {
     if (!canEdit || isSaving) return;
+    if (!organizationNameInput.trim()) {
+      showToast('组织名称不能为空');
+      return;
+    }
     let nextValue = applyOrganizationNameDraft(value, organizationNameInput);
     nextValue = applyOrganizationLeaderNameDraft(nextValue, organizationLeaderNameInput);
     if (pendingOrganizationIntroDocument) {
@@ -1671,6 +1679,10 @@ export function OrganizationSetupCenter({
   ]);
 
   const handleSave = useCallback(async () => {
+    if (!organizationNameInput.trim()) {
+      showToast('组织名称不能为空');
+      return;
+    }
     const hasDepartmentLeaderDrafts = Object.keys(departmentLeaderNameInputs).length > 0;
     let nextValue = applyOrganizationNameDraft(value, organizationNameInput);
     nextValue = applyOrganizationLeaderNameDraft(nextValue, organizationLeaderNameInput);

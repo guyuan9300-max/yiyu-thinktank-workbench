@@ -48,12 +48,17 @@ class _FakeAi:
 def test_path_optimization_uses_qwen_generate_and_persists(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
-    monkeypatch.setattr(mod, "_load_document_context", lambda db, kid: {"client_id": "c1", "document_title": "X"})
-    monkeypatch.setattr(mod, "get_local_model_optimization_settings", lambda db: {"parseModelMode": "online"})
+    monkeypatch.setattr(mod, "_load_document_context", lambda *args, **kwargs: {"client_id": "c1", "document_title": "X"})
+    monkeypatch.setattr(mod, "get_local_model_optimization_settings", lambda *args, **kwargs: {"parseModelMode": "online"})
 
     db = _CaptureDb()
     ai = _FakeAi(captured)
-    task = {"knowledge_document_id": "kd1", "model_name": "qwen", "input_hash": "h1"}
+    task = {
+        "sandbox_id": "sbx_test",
+        "knowledge_document_id": "kd1",
+        "model_name": "qwen",
+        "input_hash": "h1",
+    }
 
     result = mod._process_path_optimization_task(db, ai, task)
 
@@ -74,14 +79,18 @@ def test_path_optimization_uses_qwen_generate_and_persists(monkeypatch: Any) -> 
 
 def test_path_optimization_low_confidence_pending(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
-    monkeypatch.setattr(mod, "_load_document_context", lambda db, kid: {"client_id": "c1"})
-    monkeypatch.setattr(mod, "get_local_model_optimization_settings", lambda db: {"parseModelMode": "online"})
+    monkeypatch.setattr(mod, "_load_document_context", lambda *args, **kwargs: {"client_id": "c1"})
+    monkeypatch.setattr(mod, "get_local_model_optimization_settings", lambda *args, **kwargs: {"parseModelMode": "online"})
 
     class _LowAi:
         def _qwen_generate(self, *a: Any, **k: Any) -> dict[str, Any]:
             captured["called"] = True
             return {"virtual_path": "X/Y", "confidence": 0.4, "classification_tags": [], "evidence": []}
 
-    result = mod._process_path_optimization_task(_CaptureDb(), _LowAi(), {"knowledge_document_id": "kd2"})
+    result = mod._process_path_optimization_task(
+        _CaptureDb(),
+        _LowAi(),
+        {"sandbox_id": "sbx_test", "knowledge_document_id": "kd2"},
+    )
     # 低置信度 → pending_confirmation(不自动应用)
     assert result["applyStatus"] == "pending_confirmation"

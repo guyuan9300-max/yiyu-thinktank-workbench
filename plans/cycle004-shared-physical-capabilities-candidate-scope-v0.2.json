@@ -1,0 +1,90 @@
+{
+  "schema_version": "CYCLE004-CANDIDATE-SCOPE-v0.2",
+  "candidate_go_id": "cycle004-shared-physical-capabilities",
+  "authorization_state": "NOT_AUTHORIZED",
+  "schema_allowed": false,
+  "task_domain_rule_go": false,
+  "dccr_frozen_runtime_version": null,
+  "lab_root": "/Users/guyuanyuan/.openclaw/workspace/yiyu-db-highway-inspector/architecture-program/yiyu-database-fortress-v1/proposals/data-highway-evolution-v3/lab/candidate-runtime-cycle004-shared-physical-20260722",
+  "candidate_database": "/Users/guyuanyuan/.openclaw/workspace/yiyu-db-highway-inspector/architecture-program/yiyu-database-fortress-v1/proposals/data-highway-evolution-v3/lab/candidate-runtime-cycle004-shared-physical-20260722/data/app.db",
+  "ports": {
+    "frontend": 4184,
+    "backend": 47841,
+    "inspector": 8084,
+    "cdp": 9234
+  },
+  "nonce": "cycle004-20260722-a1f7c6e4",
+  "fixtures": {
+    "sandbox_id": "sbx_cycle004_t1",
+    "organization_id": "org_cycle004_t1",
+    "client_id": "client_cycle004_t1",
+    "project_id": "project_cycle004_t1",
+    "event_line_id": "eventline_cycle004_t1",
+    "actor_id": "user_cycle004_t1",
+    "document_family_id": "docfamily_cycle004_t1"
+  },
+  "fixture_manifest": {
+    "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-0.28.3-repair/plans/fixtures/cycle004-t1/fixture-manifest-v0.1.json",
+    "sha256": "6119c54f7ed3d8266bde59f5a4ef78a881502b9ac77ecb6f3dd754117046df20"
+  },
+  "allowed_evidence_tier": "T1_SYNTHETIC_DISPOSABLE_ONLY",
+  "forbidden": {
+    "shared_dev_urls": [
+      "http://127.0.0.1:4174",
+      "http://127.0.0.1:47831",
+      "http://127.0.0.1:9231"
+    ],
+    "shared_dev_database": "/Users/guyuanyuan/.openclaw/workspace/yiyu-db-highway-inspector/architecture-program/yiyu-database-fortress-v1/proposals/data-highway-evolution-v3/lab/candidate-runtime-20260720/app.db",
+    "real_user_data": true,
+    "external_model": true,
+    "remote_sync": true,
+    "formal_business_write": true
+  },
+  "parent_hashes": {
+    "main_repo_head": "5db9588c3ce3974b50ae8e8cb8f0daf3099f172e",
+    "backend_main_py": "6b4102c3462ff3c509fe9c1335d8426e2ad4ebd13574e51ff61812443afac08d",
+    "smart_file_import_py": "dc6968bc8a6201aff14a40912f941c55e71d300e035bffc9413c341e79e7f9a3",
+    "data_gap_contract_py": "3121d8a47369c381ed5d4fdbd9ec382edfd796b4d24925baf8f80aa0e4f50704",
+    "data_gap_compensator_py": "3105e1f6d5de2ef2866b0f4a078542727bec4c62ad390918d5310b49a69325db",
+    "activation_claim_draft": "29bfc84846c6fa95e79e50ccc546352577f16189f917126d88c4aa3a463e7790",
+    "data_gap_authority_draft": "e39ed0122b0fbb6a80962ea8c0f6c705fcbc1ec19a6cc71c5759dc835d9a2ca2",
+    "shared_physical_adr": "c884dacc4933abcf487887ec37ef338f93fdc3d85bbb37efe347091ffbfb5728",
+    "dccr_v0_10_7_manifest_rejected_as_runtime_baseline": "daf0a65daa3a8c7567210e51c5af29e27c2e401f8e455588232404ce681c221e",
+    "task_domain_user_decisions_manifest": "c787211e79a1f9718dff92e1a2f1d859893ae4c4fb5fe9d1fc0dc4ec59844e00"
+  },
+  "parent_files": [
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-0.28.3-repair/backend/app/main.py",
+      "sha256": "6b4102c3462ff3c509fe9c1335d8426e2ad4ebd13574e51ff61812443afac08d"
+    },
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-0.28.3-repair/backend/app/services/smart_file_import.py",
+      "sha256": "dc6968bc8a6201aff14a40912f941c55e71d300e035bffc9413c341e79e7f9a3"
+    },
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-0.28.3-repair/backend/app/services/data_gap_compensation_contract.py",
+      "sha256": "3121d8a47369c381ed5d4fdbd9ec382edfd796b4d24925baf8f80aa0e4f50704"
+    },
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-0.28.3-repair/backend/app/services/data_gap_compensator.py",
+      "sha256": "3105e1f6d5de2ef2866b0f4a078542727bec4c62ad390918d5310b49a69325db"
+    },
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-db-highway-inspector/architecture-program/yiyu-database-fortress-v1/proposals/data-highway-evolution-v3/contracts/adr-shared-physical-capabilities-convergence-v0.1-draft-20260722.md",
+      "sha256": "c884dacc4933abcf487887ec37ef338f93fdc3d85bbb37efe347091ffbfb5728"
+    },
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-db-highway-inspector/architecture-program/yiyu-database-fortress-v1/proposals/data-highway-evolution-v3/contracts/dccr-r1-authority-highway-v0.10.7.manifest.json",
+      "sha256": "daf0a65daa3a8c7567210e51c5af29e27c2e401f8e455588232404ce681c221e"
+    },
+    {
+      "path": "/Users/guyuanyuan/.openclaw/workspace/yiyu-db-highway-inspector/architecture-program/yiyu-database-fortress-v1/proposals/data-highway-evolution-v3/contracts/task-domain-contract-v1-user-decisions-v0.manifest.json",
+      "sha256": "c787211e79a1f9718dff92e1a2f1d859893ae4c4fb5fe9d1fc0dc4ec59844e00"
+    }
+  ],
+  "approval": {
+    "required": true,
+    "evidence_sha256": null,
+    "live_preflight_passed": false
+  }
+}

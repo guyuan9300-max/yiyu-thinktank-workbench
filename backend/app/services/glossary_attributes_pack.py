@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from app.services.source_registry_store import require_active_source_receipt
+
 
 @dataclass(frozen=True)
 class VerifiedAttribute:
@@ -27,11 +29,89 @@ class VerifiedAttribute:
     source_evidence: str
 
 
+def _linked_source_is_readable(
+    db: Any,
+    *,
+    client_id: str,
+    source_type: str,
+    source_doc_id: str,
+    verified_by: str,
+) -> bool:
+    """Require living lineage for AI/document-derived verified values.
+
+    Human-entered values may be independent business authority.  A value born
+    from AI or a document never becomes independent merely because somebody
+    clicked "verify": revoking its evidence revokes its right to enter AI
+    context.  Legacy rows with a concrete document reference are resolved
+    through source_registry; ambiguous families fail closed when any matching
+    receipt is inactive.
+    """
+
+    normalized_source_type = str(source_type or "").strip().lower()
+    normalized_doc_id = str(source_doc_id or "").strip()
+    normalized_verifier = str(verified_by or "").strip().lower()
+    governed = normalized_source_type in {
+        "ai_inferred",
+        "document",
+        "document_ingest",
+        "file_import",
+        "v2_document",
+    } or normalized_verifier in {"auto_verify_rule", "ai", "system"}
+    if not normalized_doc_id:
+        return not governed
+    try:
+        rows = db.fetchall(
+            """
+            SELECT DISTINCT sr.source_id, sr.status
+              FROM source_registry sr
+             WHERE sr.client_id = ?
+               AND (
+                    sr.source_id = ?
+                 OR sr.raw_reference = ?
+                 OR sr.raw_reference IN (
+                        SELECT vd.id
+                          FROM v2_documents vd
+                         WHERE vd.id = ? OR vd.document_id = ?
+                    )
+                 OR sr.raw_reference IN (
+                        SELECT vd.id
+                          FROM knowledge_documents kd
+                          JOIN v2_documents vd
+                            ON vd.document_id = kd.document_id
+                           AND vd.client_id = kd.client_id
+                         WHERE kd.id = ? AND kd.client_id = ?
+                    )
+               )
+            """,
+            (
+                client_id,
+                normalized_doc_id,
+                normalized_doc_id,
+                normalized_doc_id,
+                normalized_doc_id,
+                normalized_doc_id,
+                client_id,
+            ),
+        )
+        if not rows or any(str(row["status"] or "").strip() != "active" for row in rows):
+            return False
+        for row in rows:
+            require_active_source_receipt(
+                db,
+                source_id=str(row["source_id"] or "").strip(),
+                client_id=client_id,
+            )
+    except Exception:
+        return False
+    return True
+
+
 def fetch_verified_attributes(db: Any, client_id: str) -> list[VerifiedAttribute]:
     """读取一个客户所有 verified 字典属性, 按 term/attr 字典序排."""
     rows = db.fetchall(
         """SELECT cg.term, ga.attribute_name, ga.value_text, ga.value_unit,
-                  ga.scope, ga.as_of_date, ga.source_evidence
+                  ga.scope, ga.as_of_date, ga.source_evidence,
+                  ga.source_type, ga.source_doc_id, ga.verified_by
            FROM glossary_attributes ga
            JOIN client_glossary cg ON cg.id = ga.term_id
            WHERE ga.client_id = ?
@@ -50,6 +130,13 @@ def fetch_verified_attributes(db: Any, client_id: str) -> list[VerifiedAttribute
             source_evidence=r["source_evidence"] or "",
         )
         for r in rows
+        if _linked_source_is_readable(
+            db,
+            client_id=client_id,
+            source_type=str(r["source_type"] or ""),
+            source_doc_id=str(r["source_doc_id"] or ""),
+            verified_by=str(r["verified_by"] or ""),
+        )
     ]
 
 

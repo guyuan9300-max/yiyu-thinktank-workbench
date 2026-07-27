@@ -43,13 +43,15 @@ interface UpdateEventPayload {
 
 contextBridge.exposeInMainWorld('yiyuWorkbench', {
   backendBaseUrl,
+  allowInsecureCloudHttpForTests: process.env.YIYU_ALLOW_INSECURE_CLOUD_HTTP_FOR_TESTS === '1',
   // 迷你面板:进入/退出桌面挂件模式(缩小窗 + 置顶);主进程做窗口 resize。
   setMiniMode: (enter: boolean): Promise<{ mini: boolean }> => ipcRenderer.invoke('yiyu-workbench:setMiniMode', enter),
   setUpdateOrgIdentity: (identity: UpdateOrgIdentity | null): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke('yiyu-workbench:setUpdateOrgIdentity', identity),
   setUpdateOrgCode: (orgCode: string | null): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke('yiyu-workbench:setUpdateOrgCode', orgCode),
   getDesktopAppInfo: (): Promise<DesktopAppInfo> => ipcRenderer.invoke('yiyu-workbench:getDesktopAppInfo'),
   resumeFromStartupGate: (): Promise<DesktopStartupGateResumeResult> => ipcRenderer.invoke('yiyu-workbench:resumeFromStartupGate'),
-  selectFiles: (): Promise<string[]> => ipcRenderer.invoke('yiyu-workbench:selectFiles'),
+  selectFiles: (labUiAction?: import('../shared/types.js').DocqaLabUiActionBindingPayload | null): Promise<string[]> =>
+    ipcRenderer.invoke('yiyu-workbench:selectFiles', labUiAction ?? null),
   selectFolder: (): Promise<string | null> => ipcRenderer.invoke('yiyu-workbench:selectFolder'),
   selectCollabRepo: (): Promise<string | null> => ipcRenderer.invoke('yiyu-workbench:selectCollabRepo'),
   getCollabRepoStatus: (repoPath?: string | null): Promise<CollabRepoStatus> =>
@@ -85,6 +87,12 @@ contextBridge.exposeInMainWorld('yiyuWorkbench', {
   },
   readTextFile: (targetPath: string): Promise<string> => ipcRenderer.invoke('yiyu-workbench:readTextFile', targetPath),
   openPath: (targetPath: string): Promise<boolean> => ipcRenderer.invoke('yiyu-workbench:openPath', targetPath),
+  openPathWithReceipt: (request: import('../shared/types.js').ExactFileOpenRequest) =>
+    ipcRenderer.invoke('yiyu-workbench:openPathWithReceipt', request),
+  armDocqaLabObservation: (request: import('../shared/types.js').DocqaLabObservationArmRequest) =>
+    ipcRenderer.invoke('yiyu-workbench:armDocqaLabObservation', request),
+  armDocqaLabImportSelection: (request: import('../shared/types.js').DocqaLabImportSelectionArmRequest) =>
+    ipcRenderer.invoke('yiyu-workbench:armDocqaLabImportSelection', request),
   openExternalUrl: (targetUrl: string): Promise<boolean> => ipcRenderer.invoke('yiyu-workbench:openExternalUrl', targetUrl),
   revealInFinder: (targetPath: string): Promise<boolean> => ipcRenderer.invoke('yiyu-workbench:revealInFinder', targetPath),
   saveFileAs: (sourcePath: string, suggestedName?: string): Promise<string | null> =>

@@ -20,6 +20,10 @@ This project is licensed under the GNU Affero General Public License v3.0 only. 
 - `backend/`: Local Python service for file processing, knowledge workflows, and local AI integration.
 - `cloud_backend/`: Shared organization collaboration service used by the workbench.
 - `scripts/`: Build, packaging, release, update-feed, and verification helpers.
+- 数据库三层循环记忆、高速公路主线、权威边界和维护规则见
+  [`docs/益语智库数据库高速公路-中文维护导航.md`](docs/益语智库数据库高速公路-中文维护导航.md)。
+- 从具体前台功能追到代码、权威、失败门和验收证据时，先查
+  [`docs/数据库高速公路-核心功能中文维护卡-v1.md`](docs/数据库高速公路-核心功能中文维护卡-v1.md)。
 
 The desktop package embeds a platform-specific runtime seed in `dist/packaged-runtime` before Electron Builder creates the installer.
 

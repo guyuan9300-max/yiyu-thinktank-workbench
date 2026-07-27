@@ -16,7 +16,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 LIGHTHOUSE_RUNNER_REL = "backend/runtime/lighthouse/run_audit.mjs"
 LIGHTHOUSE_TIMEOUT_SECONDS = 240
@@ -61,7 +61,10 @@ class WebsiteAuditResult:
 
 
 def _scan_downloadable_docs_from_corpus(
-    conn: sqlite3.Connection, client_id: str
+    conn: sqlite3.Connection,
+    client_id: str,
+    *,
+    organization_id: str,
 ) -> list[dict[str, str]]:
     """从 brand_official_corpus 已抓 markdown 里扫所有 PDF/DOC/XLS 链接.
 
@@ -73,8 +76,10 @@ def _scan_downloadable_docs_from_corpus(
         SELECT v.markdown_content
         FROM v2_documents v
         WHERE v.client_id = ? AND v.content_domain = 'brand_official_corpus'
+          AND COALESCE(v.lifecycle_status, 'active') = 'active'
+          AND (COALESCE(v.organization_id, '') = '' OR v.organization_id = ?)
         """,
-        (client_id,),
+        (client_id, organization_id),
     )
     seen: set[str] = set()
     docs: list[dict[str, str]] = []
@@ -128,7 +133,10 @@ def run_website_audit(
     conn: sqlite3.Connection,
     *,
     client_id: str,
+    sandbox_id: str,
+    organization_id: str,
     target_url: str,
+    authorize_before_persist: Callable[[], None] | None = None,
 ) -> WebsiteAuditResult:
     """同步跑一次网站评测 → 入库 → 返回快照.
 
@@ -152,7 +160,11 @@ def run_website_audit(
     stats = payload.get("stats") or {}
     final_url = str(stats.get("finalUrl") or target_url)
     # 从已爬语料库扫 PDF/DOC, 比 lighthouse 单页 network requests 准确.
-    corpus_docs = _scan_downloadable_docs_from_corpus(conn, client_id)
+    corpus_docs = _scan_downloadable_docs_from_corpus(
+        conn,
+        client_id,
+        organization_id=organization_id,
+    )
     # 合并 lighthouse 报告里 first-party 页面里直接出现的下载链接 (一般是空, 但兜底).
     for entry in payload.get("downloadableDocs") or []:
         url = str(entry.get("url") or "")
@@ -177,19 +189,23 @@ def run_website_audit(
         error=error,
     )
 
+    if authorize_before_persist is not None:
+        authorize_before_persist()
     conn.execute(
         """
         INSERT INTO website_audit_snapshots (
-            id, client_id, target_url, final_url,
+            id, client_id, sandbox_id, organization_id, target_url, final_url,
             performance, accessibility, best_practices, seo,
             mobile_friendly, requests, transfer_kb,
             downloadable_docs_count, downloadable_docs_json, raw_json, error,
             fetched_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             result.snapshot_id,
             client_id,
+            sandbox_id,
+            organization_id,
             result.target_url,
             result.final_url,
             result.scores.get("performance"),
@@ -212,7 +228,11 @@ def run_website_audit(
 
 
 def latest_website_audit(
-    conn: sqlite3.Connection, *, client_id: str
+    conn: sqlite3.Connection,
+    *,
+    client_id: str,
+    sandbox_id: str,
+    organization_id: str,
 ) -> dict[str, Any] | None:
     cur = conn.execute(
         """
@@ -221,11 +241,11 @@ def latest_website_audit(
                downloadable_docs_count, downloadable_docs_json, error,
                fetched_at, created_at
         FROM website_audit_snapshots
-        WHERE client_id = ?
+        WHERE client_id = ? AND sandbox_id = ? AND organization_id = ?
         ORDER BY created_at DESC
         LIMIT 1
         """,
-        (client_id,),
+        (client_id, sandbox_id, organization_id),
     )
     row = cur.fetchone()
     if not row:

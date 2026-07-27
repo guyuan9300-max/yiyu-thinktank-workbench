@@ -21,7 +21,6 @@ import json
 import logging
 import os
 import shutil
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,9 @@ from app.services.async_job_scope import (
     load_persisted_job_workspace_context,
     resolve_client_workspace_context,
 )
+from app.services.background_work_registry import BackgroundWorkRegistry
+from app.services.lab_runtime_authority import authority_id
+from app.services.vector_projection import enqueue_vector_projection
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,7 @@ def _now() -> str:
 
 
 def _new_id(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+    return authority_id(prefix, random_length=12)
 
 
 def _safe_json_loads(text: str | None, default: Any) -> Any:
@@ -78,6 +80,78 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
 
 class SmartImportScopeNotFound(ValueError):
     """Direct-id smart-import object is absent from the caller's frozen sandbox."""
+
+
+class SmartImportActivationUnavailable(RuntimeError):
+    """The standard authority pipeline is not available to smart import.
+
+    Smart import must never fall back to calling the raw parser.  The adapter
+    named below is expected to own the existing prepared-document activation,
+    standard precommit check, durable workspace publication and terminal
+    reconciliation.  Keeping this boundary explicit prevents a second,
+    subtly different activation implementation from growing here.
+    """
+
+
+class SmartImportActivationReceiptError(RuntimeError):
+    """A standard activation attempt did not produce public queryable authority."""
+
+
+def _require_authoritative_activation_receipt(
+    item: dict[str, Any], receipt: Any,
+) -> dict[str, Any]:
+    """Fail closed unless one file reached the shared public-success boundary.
+
+    This is deliberately a receipt validator, not another activation engine.
+    The adapter remains responsible for all database/file transactions and
+    must normalize the shared terminal authority result into these fields.
+    """
+
+    if not isinstance(receipt, dict):
+        raise SmartImportActivationReceiptError("统一激活未返回结构化权威回执")
+    required_keys = {
+        "import_id",
+        "attempt_id",
+        "document_id",
+        "state",
+        "lifecycle_status",
+        "queryable",
+        "authoritative",
+        "authoritative_document_count",
+        "projection_status",
+        "dedup_skipped",
+    }
+    actual_keys = set(receipt)
+    if actual_keys != required_keys:
+        missing = sorted(required_keys - actual_keys)
+        unknown = sorted(actual_keys - required_keys)
+        detail = f"missing={missing}, unknown={unknown}"
+        raise SmartImportActivationReceiptError(f"统一激活回执字段不完整: {detail}")
+    required_matches = {
+        "import_id": item["import_id"],
+        "attempt_id": item["attempt_id"],
+        "document_id": item["doc_id"],
+    }
+    for key, expected in required_matches.items():
+        value = receipt[key]
+        if not isinstance(value, str) or value != expected:
+            raise SmartImportActivationReceiptError(f"统一激活回执的 {key} 不匹配")
+    if type(receipt["dedup_skipped"]) is not bool:  # bool is intentionally exact
+        raise SmartImportActivationReceiptError("去重标记类型不合法")
+    if receipt["dedup_skipped"] is True:
+        raise SmartImportActivationReceiptError("去重跳过不能计为导入成功")
+    if receipt["projection_status"] != "ready":
+        raise SmartImportActivationReceiptError("空投影或失败投影不能计为导入成功")
+    authoritative_count = receipt["authoritative_document_count"]
+    if type(authoritative_count) is not int or authoritative_count != 1:
+        raise SmartImportActivationReceiptError("没有权威文档，不能计为导入成功")
+    if receipt["state"] != "committed":
+        raise SmartImportActivationReceiptError("统一激活尚未提交")
+    if receipt["lifecycle_status"] != "active":
+        raise SmartImportActivationReceiptError("来源生命周期不是有效状态")
+    if receipt["queryable"] is not True or receipt["authoritative"] is not True:
+        raise SmartImportActivationReceiptError("文档尚未成为可查询的权威资料")
+    return receipt
 
 
 def _require_sandbox_id(db: Any, sandbox_id: str) -> str:
@@ -1050,7 +1124,10 @@ def commit_session(
     sandbox_id: str,
     session_id: str,
     data_dir: str | Path,
+    background_work_dispatcher: Any,
+    background_work_registry: BackgroundWorkRegistry,
     ingest_document_fn: Any = None,  # ingest_document_knowledge from knowledge_v2
+    activation_adapter: Any = None,
 ) -> dict[str, Any]:
     """把 session 的 LLM 解析结果一次性写入数据中心.
 
@@ -1076,6 +1153,21 @@ def commit_session(
         raise ValueError("session has no client_id - must bind to a client before commit")
     event_line_id = str(session_row["project_event_line_id"] or "").strip() or None
 
+    pending_file_count = int(
+        db.scalar(
+            "SELECT COUNT(*) FROM import_staged_files "
+            "WHERE session_id = ? AND document_id IS NULL",
+            (session_id,),
+        )
+        or 0
+    )
+    if pending_file_count:
+        raise SmartImportActivationUnavailable(
+            "智能导入尚未接入持久派发的统一资料激活服务；已停止，未写入任何业务数据。"
+            "当前 activation_adapter 仅是候选合同，不能启用进程内线程激活，"
+            "也禁止用原始解析函数代替权威激活。"
+        )
+
     # 把 pending / failed 的 chunks 重新 parse 一次
     pending_chunks = db.fetchall(
         "SELECT id FROM import_story_chunks WHERE session_id = ? "
@@ -1087,6 +1179,19 @@ def commit_session(
             parse_chunk(db, ai, c["id"], sandbox_id=sandbox_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[smart-import commit] chunk %s reparse failed: %s", c["id"], exc)
+
+    unresolved_chunk_count = int(
+        db.scalar(
+            "SELECT COUNT(*) FROM import_story_chunks WHERE session_id = ? "
+            "AND parse_status IN ('pending','failed') AND raw_text != ''",
+            (session_id,),
+        )
+        or 0
+    )
+    if unresolved_chunk_count:
+        raise ValueError(
+            f"仍有 {unresolved_chunk_count} 段讲述未完成解析，不能宣布导入成功"
+        )
 
     plan = aggregate_session_to_plan(db, session_id, sandbox_id=sandbox_id)
     now = _now()
@@ -1117,6 +1222,21 @@ def commit_session(
             raise ValueError("session already imported (race detected)")
         if cur_status == "discarded":
             raise ValueError("session is discarded (race detected)")
+        # Recheck under the IMMEDIATE lock.  A file attached between the first
+        # gate and this transaction must not slip into the provisional
+        # in-process adapter path.  Until a durable dispatcher and shared
+        # activation service are frozen, every file-bearing commit is NO-GO.
+        if int(
+            db.scalar(
+                "SELECT COUNT(*) FROM import_staged_files "
+                "WHERE session_id = ? AND document_id IS NULL",
+                (session_id,),
+            )
+            or 0
+        ):
+            raise SmartImportActivationUnavailable(
+                "智能导入统一激活仍未冻结；事务内检测到待导入文件，已安全中止"
+            )
 
         # === 1. entities upsert ===
         entity_name_to_id: dict[str, str] = {}
@@ -1138,6 +1258,16 @@ def commit_session(
             import re as _re
             return _re.sub(r"[\s,。.·、\-\—_;:;:!?！？]+", "", str(s or "").strip().lower())
 
+        # 来源登记与事实写入必须处在同一个外层事务里。任何登记异常都要
+        # 穿透单条业务容错，触发整批 ROLLBACK，不能留下部分实体或事实。
+        from app.services.fact_authority_schema import require_fact_authority_schema
+        from app.services.atomic_fact_confidence_history import (
+            record_confidence_change,
+        )
+        from app.services.source_envelope import SourceEnvelope, register_source_envelope
+
+        require_fact_authority_schema(db)
+
         # === 2. opinions → atomic_facts (按 holder+subject+polarity 去重) ===
         seen_opinions: set[tuple] = set()
         for op in plan["opinions"]:
@@ -1151,36 +1281,24 @@ def commit_session(
             if dedup_key in seen_opinions:
                 continue
             seen_opinions.add(dedup_key)
-            try:
-                # ★ V2.3 阶段 2 M-D2.1: smart_file_import opinion 接 source_registry
-                # 蓝图 § 七 第 1 层 + B AI K-3 §1 错层修
-                fact_id = _new_id("af")
-                source_registry_id: str | None = None
-                try:
-                    from app.services.source_registry_store import register_source, ensure_schema
-                    from app.services.atomic_fact_confidence_history import (
-                        ensure_schema as ensure_ch, record_confidence_change,
-                    )
-                    ensure_schema(db)
-                    ensure_ch(db)
-                    try:
-                        db.execute("ALTER TABLE atomic_facts ADD COLUMN source_registry_id TEXT")
-                    except Exception:
-                        pass
-                    source_registry_id = register_source(
-                        db,
-                        source_type="oral_claim",  # 智能导入讲述
-                        source_channel="smart_import_narration",
-                        source_owner="smart_file_import",
-                        client_id=client_id,
-                        content=f"{holder}|{subj}|{polarity}",
-                        source_role="user_oral",
-                        raw_reference=f"smart_import_session={session_id}",
-                        strict_4_required=False,
-                    )
-                except Exception as exc:
-                    pass  # 失败则 source_registry_id=None, 仍写 atomic_facts
+            # 登记放在单条容错 try 之外：失败必须让 commit_session 整笔回滚。
+            fact_id = _new_id("af")
+            source_registry_id = register_source_envelope(
+                db,
+                SourceEnvelope(
+                    source_type="oral_claim",
+                    source_channel="smart_import_narration",
+                    source_owner=str(recheck_row["narrator_user_id"] or "").strip() or None,
+                    client_id=client_id,
+                    user_id=str(recheck_row["narrator_user_id"] or "").strip() or None,
+                    sandbox_id=sandbox_id,
+                    content=f"{holder}|{subj}|{polarity}",
+                    source_role="user_oral",
+                    raw_reference=f"smart_import_session={session_id}",
+                ),
+            )
 
+            try:
                 db.execute(
                     """INSERT INTO atomic_facts
                        (id, client_id, subject_entity_id, subject_text, attribute,
@@ -1200,18 +1318,16 @@ def commit_session(
                     ),
                 )
                 # V2.3 confidence_history initial_extract
-                if source_registry_id:
-                    try:
-                        from app.services.atomic_fact_confidence_history import record_confidence_change
-                        record_confidence_change(
-                            db, fact_id=fact_id, new_confidence=0.92,
-                            trigger_event="initial_extract",
-                            evidence_link=source_registry_id,
-                            actor_id="smart_file_import",
-                            reasoning_note=f"smart_import_opinion {holder}→{subj}",
-                        )
-                    except Exception:
-                        pass
+                try:
+                    record_confidence_change(
+                        db, fact_id=fact_id, new_confidence=0.92,
+                        trigger_event="initial_extract",
+                        evidence_link=source_registry_id,
+                        actor_id="smart_file_import",
+                        reasoning_note=f"smart_import_opinion {holder}→{subj}",
+                    )
+                except Exception:
+                    pass
                 stats["atomic_facts_created"] += 1
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(f"opinion '{holder}→{subj}': {exc}")
@@ -1306,8 +1422,10 @@ def commit_session(
                 except Exception as exc:  # noqa: BLE001
                     stats["errors"].append(f"event '{summary[:30]}': {exc}")
 
-        # === 6. files → documents (复制文件 + INSERT, ingest 异步后台跑) ===
-        # 取所有 staged_files
+        # === 6. files → standard activation requests ===
+        # Do not copy files or insert an "active" document here.  The shared
+        # activation adapter owns prepared ingest, precommit, publication and
+        # terminal reconciliation as one compensatable authority command.
         files_classified_by_filename = {
             str(f.get("original_filename") or ""): f for f in plan["files_classified"]
         }
@@ -1315,7 +1433,8 @@ def commit_session(
             "SELECT * FROM import_staged_files WHERE session_id = ? AND document_id IS NULL",
             (session_id,),
         )
-        # 收集需要后台 ingest 的文件列表 (异步处理)
+        # Every queued file carries stable correlation ids.  They are persisted
+        # in the knowledge job payload before the background attempt starts.
         ingest_queue: list[dict[str, Any]] = []
         for sf in all_staged:
             try:
@@ -1327,63 +1446,48 @@ def commit_session(
                 )
                 if role not in VALID_ROLES:
                     role = "unknown"
-                subject_entity = str(fclass.get("subject_entity_name") or "").strip()
-
-                # 复制文件到客户工作区
                 src = Path(sf["storage_path"])
                 if not src.exists():
                     stats["errors"].append(f"file missing: {sf['storage_path']}")
                     continue
-                dest = _file_dest_path(data_dir, client_id, role, sf["original_filename"])
-                base, suffix = dest.stem, dest.suffix
-                counter = 1
-                while dest.exists():
-                    counter += 1
-                    dest = dest.with_name(f"{base}_{counter}{suffix}")
-                shutil.copy2(src, dest)
-                copied_files.append(dest)  # 事务 rollback 时 cleanup 用
-
                 doc_id = _new_id("doc")
+                import_id = _new_id("imp")
+                attempt_id = _new_id("iatt")
                 kind = (sf["mime_type"] or "").lower()
                 kind_short = "pdf" if "pdf" in kind else ("docx" if "word" in kind or sf["original_filename"].endswith(".docx") else "file")
                 excerpt = (fclass.get("narrator_hint") or "")[:140]
-
-                db.execute(
-                    """INSERT INTO documents
-                       (id, client_id, title, path, original_source_path, kind, source,
-                        excerpt, tags_json, created_at,
-                        document_role, subject_entity_name, import_story_session_id,
-                        owner_user_id, visibility_scope, content_domain, lifecycle_status)
-                       VALUES (?, ?, ?, ?, ?, ?, 'smart_import', ?, ?, ?,
-                               ?, ?, ?, ?, 'project_public', 'work', 'active')""",
-                    (
-                        doc_id, client_id, sf["original_filename"],
-                        str(dest), str(dest),
-                        kind_short, excerpt,
-                        json.dumps(["smart_import", role], ensure_ascii=False),
-                        now, role, subject_entity, session_id,
-                        str(session_row["narrator_user_id"] or ""),
-                    ),
-                )
-                db.execute(
-                    "UPDATE import_staged_files SET document_id=?, document_inserted_at=? WHERE id=?",
-                    (doc_id, now, sf["id"]),
-                )
-                stats["documents_created"] += 1
-                # 加入后台 ingest 队列
                 ingest_queue.append({
+                    "staged_file_id": str(sf["id"]),
+                    "session_id": session_id,
+                    "import_id": import_id,
+                    "attempt_id": attempt_id,
                     "doc_id": doc_id,
-                    "dest": str(dest),
+                    "source_path": str(src),
                     "title": sf["original_filename"],
                     "kind": kind_short,
                     "excerpt": excerpt,
+                    "document_role": role,
+                    "subject_entity_name": str(
+                        fclass.get("subject_entity_name") or ""
+                    ).strip(),
                 })
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(f"file '{sf['original_filename']}': {exc}")
 
+        # A file import is one authority command, not a best-effort batch.  If
+        # even one staged file could not be linked to an authoritative document
+        # row, committing the session would strand copied files and let the
+        # frontend announce a success that cannot be retrieved later.  Raising
+        # here rolls back all document/staged-file writes and the outer handler
+        # removes every file copied during this attempt.
+        if stats["errors"]:
+            raise RuntimeError(
+                "智能导入未完整写入，已回滚：" + "；".join(stats["errors"][:8])
+            )
+
         # === 7. 创建 knowledge_jobs 让工作台进度条接管 OCR 进度 ===
         ingest_job_id = ""
-        if ingest_queue and ingest_document_fn:
+        if ingest_queue:
             ingest_job_id = _new_id("kjob")
             workspace_context = resolve_client_workspace_context(db, client_id)
             if workspace_context.sandbox_id != sandbox_id:
@@ -1401,16 +1505,31 @@ def commit_session(
                     json.dumps({
                         "sessionId": session_id,
                         "fileCount": len(ingest_queue),
+                        "activationContract": "smart-import-standard-activation-v1",
+                        "attempts": [
+                            {
+                                "stagedFileId": item["staged_file_id"],
+                                "documentId": item["doc_id"],
+                                "importId": item["import_id"],
+                                "attemptId": item["attempt_id"],
+                            }
+                            for item in ingest_queue
+                        ],
                     }, ensure_ascii=False),
                     len(ingest_queue), now, now, now,
                 ),
             )
 
-        # === 8. 标记 session imported ===
+        # A session with files remains non-success until every file has a
+        # committed+active+queryable terminal receipt.  "parsing" is an
+        # existing retry-safe session state; the worker moves it to imported
+        # only after all receipts pass, or back to ready_for_review on failure.
+        next_status = "parsing" if ingest_queue else "imported"
+        imported_at = None if ingest_queue else now
         db.execute(
-            "UPDATE import_story_sessions SET status='imported', imported_at=?, updated_at=? "
+            "UPDATE import_story_sessions SET status=?, imported_at=?, updated_at=? "
             "WHERE id=? AND COALESCE(sandbox_id, '')=?",
-            (now, now, session_id, sandbox_id),
+            (next_status, imported_at, now, session_id, sandbox_id),
         )
         db.commit_transaction()
     except Exception:
@@ -1428,16 +1547,25 @@ def commit_session(
         logger.exception("[smart-import commit] failed for session %s", session_id)
         raise
 
-    # === 9. 启动后台 daemon 线程异步跑 ingest(让 commit 接口立刻返回)===
-    # 工作台进度条会实时显示 ingest 进度
-    if ingest_queue and ingest_document_fn and ingest_job_id:
-        import threading
-        threading.Thread(
-            target=_bg_ingest_files,
-            args=(db, ingest_document_fn, ai, data_dir, client_id, ingest_sandbox_id, ingest_job_id, ingest_queue),
+    # === 9. 经 app-owned registry 异步跑父 ingest(让 commit 接口立刻返回)===
+    # 工作台进度条会实时显示 ingest 进度；shutdown 必须先 join 它再关 DB。
+    if ingest_queue and ingest_job_id:
+        background_work_registry.start_thread(
+            name=f"smart-import-activate-{ingest_job_id}",
+            target=lambda _stop_event: _bg_activate_files(
+                db,
+                activation_adapter,
+                ai,
+                data_dir,
+                client_id,
+                session_id,
+                ingest_sandbox_id,
+                ingest_job_id,
+                ingest_queue,
+                background_work_dispatcher,
+            ),
             daemon=True,
-            name=f"smart-import-ingest-{session_id[:12]}",
-        ).start()
+        )
 
     stats["ingest_job_id"] = ingest_job_id  # type: ignore[assignment]
     stats["ingest_pending_count"] = len(ingest_queue)  # type: ignore[assignment]
@@ -1500,6 +1628,217 @@ def _reap_stale_knowledge_jobs(db: Any, *, max_running_minutes: int = 30) -> int
         return 0
 
 
+def _run_bg_activation_files_scoped(
+    db: Any,
+    activation_adapter: Any,
+    ai: Any,
+    data_dir: str | Path,
+    client_id: str,
+    session_id: str,
+    sandbox_id: str,
+    workspace_context: Any,
+    job_id: str,
+    queue: list[dict[str, Any]],
+    background_work_dispatcher: Any,
+) -> None:
+    """Run smart files through the one shared activation boundary.
+
+    The adapter is intentionally injected.  This module validates terminal
+    receipts and owns smart-session/job bookkeeping only; it does not
+    reimplement prepared ingest, family claim, activation or file publication.
+    """
+
+    succeeded = 0
+    failed = 0
+    last_error = ""
+    fatal_error = ""
+    try:
+        for item in queue:
+            try:
+                receipt = activation_adapter(
+                    db=db,
+                    data_dir=Path(data_dir),
+                    ai_service=ai,
+                    client_id=client_id,
+                    sandbox_id=sandbox_id,
+                    workspace_context=workspace_context,
+                    request=dict(item),
+                    background_work_dispatcher=background_work_dispatcher,
+                )
+                _require_authoritative_activation_receipt(item, receipt)
+
+                def bind_one_staged_file(conn: Any) -> None:
+                    cursor = conn.execute(
+                        """UPDATE import_staged_files
+                           SET document_id=?, document_inserted_at=?
+                           WHERE id=? AND session_id=? AND document_id IS NULL""",
+                        (item["doc_id"], _now(), item["staged_file_id"], session_id),
+                    )
+                    if cursor.rowcount != 1:
+                        raise SmartImportActivationReceiptError(
+                            "权威文档未能唯一绑定到原始暂存文件"
+                        )
+
+                db.run_in_transaction(bind_one_staged_file, mode="IMMEDIATE")
+                succeeded += 1
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                last_error = f"{item['title']}: {str(exc)[:240]}"
+                logger.exception(
+                    "[smart-import activation] import=%s attempt=%s failed",
+                    item.get("import_id"),
+                    item.get("attempt_id"),
+                )
+            finally:
+                db.execute(
+                    """UPDATE knowledge_jobs
+                       SET processed_items=?, last_error=?, updated_at=?
+                       WHERE id=? AND sandbox_id=?""",
+                    (succeeded, last_error[:500], _now(), job_id, sandbox_id),
+                )
+                db.conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        fatal_error = f"{type(exc).__name__}: {str(exc)[:240]}"
+        logger.exception("[smart-import activation] fatal job=%s", job_id)
+    finally:
+        all_authoritative = bool(queue) and not fatal_error and failed == 0 and succeeded == len(queue)
+        finished = _now()
+        final_error = fatal_error or last_error
+        final_status = "completed" if all_authoritative else "failed"
+        session_status = "imported" if all_authoritative else "ready_for_review"
+        imported_at = finished if all_authoritative else None
+        try:
+            db.execute(
+                """UPDATE knowledge_jobs
+                   SET status=?, processed_items=?, last_error=?, finished_at=?, updated_at=?
+                   WHERE id=? AND sandbox_id=?""",
+                (
+                    final_status,
+                    succeeded,
+                    final_error[:500],
+                    finished,
+                    finished,
+                    job_id,
+                    sandbox_id,
+                ),
+            )
+            db.execute(
+                """UPDATE import_story_sessions
+                   SET status=?, imported_at=?, updated_at=?
+                   WHERE id=? AND COALESCE(sandbox_id, '')=?""",
+                (session_status, imported_at, finished, session_id, sandbox_id),
+            )
+            db.conn.commit()
+        except Exception:
+            logger.exception("[smart-import activation] terminal bookkeeping failed job=%s", job_id)
+            return
+
+    if not all_authoritative:
+        return
+    try:
+        enqueue_vector_projection(
+            db,
+            client_id=client_id,
+            reason=f"smart_import_completed:{job_id}",
+        )
+        from app.services.data_center_broadcast import broadcast_data_changed
+
+        broadcast_data_changed(
+            db,
+            ai,
+            dispatcher=background_work_dispatcher,
+            client_id=client_id,
+            scope="smart_import_story",
+            sandbox_id=sandbox_id,
+            input_version=f"knowledge_job:{job_id}",
+            idempotency_key=f"smart_import_story:{job_id}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[smart-import activation] downstream publication failed job=%s", job_id)
+        finished = _now()
+        db.execute(
+            """UPDATE knowledge_jobs
+               SET status='failed', last_error=?, finished_at=?, updated_at=?
+               WHERE id=? AND sandbox_id=?""",
+            (
+                f"权威资料已提交，但下游发布失败：{str(exc)[:300]}",
+                finished,
+                finished,
+                job_id,
+                sandbox_id,
+            ),
+        )
+        db.execute(
+            """UPDATE import_story_sessions
+               SET status='ready_for_review', imported_at=NULL, updated_at=?
+               WHERE id=? AND COALESCE(sandbox_id, '')=?""",
+            (finished, session_id, sandbox_id),
+        )
+        db.conn.commit()
+
+
+def _bg_activate_files(
+    db: Any,
+    activation_adapter: Any,
+    ai: Any,
+    data_dir: str | Path,
+    client_id: str,
+    session_id: str,
+    sandbox_id: str,
+    job_id: str,
+    queue: list[dict[str, Any]],
+    background_work_dispatcher: Any,
+) -> None:
+    """Bind the persisted workspace scope before invoking the authority adapter."""
+
+    try:
+        workspace_context = load_persisted_job_workspace_context(
+            db,
+            sandbox_id=sandbox_id,
+            client_id=client_id,
+        )
+        use_sandbox = getattr(ai, "use_sandbox", None)
+        if not callable(use_sandbox):
+            raise AsyncJobScopeError(
+                "ai_scope_binding_unavailable",
+                client_id=client_id,
+                sandbox_id=sandbox_id,
+            )
+        with use_sandbox(workspace_context.sandbox_id):
+            _run_bg_activation_files_scoped(
+                db,
+                activation_adapter,
+                ai,
+                data_dir,
+                client_id,
+                session_id,
+                workspace_context.sandbox_id,
+                workspace_context,
+                job_id,
+                queue,
+                background_work_dispatcher,
+            )
+    except Exception as error:
+        logger.exception("[smart-import activation] scope validation failed job=%s", job_id)
+        finished = _now()
+        try:
+            db.execute(
+                """UPDATE knowledge_jobs
+                   SET status='failed', processed_items=0, last_error=?, finished_at=?, updated_at=?
+                   WHERE id=? AND COALESCE(sandbox_id, '')=?""",
+                (str(error)[:500], finished, finished, job_id, str(sandbox_id or "")),
+            )
+            db.execute(
+                """UPDATE import_story_sessions
+                   SET status='ready_for_review', imported_at=NULL, updated_at=?
+                   WHERE id=? AND COALESCE(sandbox_id, '')=?""",
+                (finished, session_id, str(sandbox_id or "")),
+            )
+            db.conn.commit()
+        except Exception:
+            logger.exception("[smart-import activation] scope failure finalization failed job=%s", job_id)
+
+
 def _run_bg_ingest_files_scoped(
     db: Any,
     ingest_document_fn: Any,
@@ -1510,6 +1849,7 @@ def _run_bg_ingest_files_scoped(
     workspace_context: Any,
     job_id: str,
     queue: list[dict[str, Any]],
+    background_work_dispatcher: Any,
 ) -> None:
     """后台 daemon 线程: 逐个文件跑 ingest, 实时更新 knowledge_jobs 进度.
 
@@ -1517,6 +1857,8 @@ def _run_bg_ingest_files_scoped(
           不留 'running' 孤儿状态. 末尾还会跑 timeout reaper 清前的孤儿 job.
     """
     processed = 0
+    succeeded = 0
+    failed = 0
     last_error = ""
     fatal_error: str | None = None  # outer 致命错误标记
     from app.services.knowledge_v2 import _resolve_team_context_for_async_worker
@@ -1539,12 +1881,15 @@ def _run_bg_ingest_files_scoped(
                     fallback_excerpt=item["excerpt"],
                     created_at=_now(),
                     ai_service=ai,
+                    background_work_dispatcher=background_work_dispatcher,
                     organization_id=team_context.get("organization_id", ""),
                     owner_user_id=team_context.get("owner_user_id", ""),
                     department_id=team_context.get("department_id", ""),
                     visibility_scope=team_context.get("visibility_scope", "project_public"),
                 )
+                succeeded += 1
             except Exception as exc:  # noqa: BLE001
+                failed += 1
                 logger.exception("[smart-import bg ingest] doc=%s failed", item["doc_id"])
                 last_error = f"{item['title']}: {str(exc)[:120]}"
             finally:
@@ -1566,14 +1911,14 @@ def _run_bg_ingest_files_scoped(
         logger.exception("[smart-import bg ingest] fatal job=%s", job_id)
     finally:
         # 必须把 job 标记到终态, 不留 'running' 孤儿
-        final_status = "failed" if fatal_error else "completed"
+        final_status = "failed" if fatal_error or failed > 0 else "completed"
         final_error = fatal_error if fatal_error else (last_error if last_error else None)
         try:
             finished = _now()
             db.execute(
                 """UPDATE knowledge_jobs SET status = ?, processed_items = ?,
                    last_error = ?, finished_at = ?, updated_at = ? WHERE id = ? AND sandbox_id = ?""",
-                (final_status, processed, (final_error or "")[:500], finished, finished, job_id, sandbox_id),
+                (final_status, succeeded, (final_error or "")[:500], finished, finished, job_id, sandbox_id),
             )
             db.conn.commit()
         except Exception:
@@ -1584,14 +1929,43 @@ def _run_bg_ingest_files_scoped(
         except Exception:
             logger.exception("[smart-import bg ingest] reap_stale failed")
 
+    if succeeded > 0:
+        try:
+            enqueue_vector_projection(
+                db,
+                client_id=client_id,
+                reason=f"smart_import_completed:{job_id}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[smart-import bg ingest] vector projection enqueue failed job=%s", job_id)
+            finished = _now()
+            db.execute(
+                """
+                UPDATE knowledge_jobs
+                SET status = 'failed', last_error = ?, finished_at = ?, updated_at = ?
+                WHERE id = ? AND sandbox_id = ?
+                """,
+                (
+                    f"资料已入库，但语义索引入队失败：{str(exc)[:300]}",
+                    finished,
+                    finished,
+                    job_id,
+                    sandbox_id,
+                ),
+            )
+
     # 全部 ingest 完成后, 走数据中心统一 broadcast 钩子
     # → 入队 analysis_job + 标 narrative_stale + 后台跑 portrait/narrative
     try:
         from app.services.data_center_broadcast import broadcast_data_changed
         broadcast_data_changed(
             db, ai,
+            dispatcher=background_work_dispatcher,
             client_id=client_id,
             scope="smart_import_story",
+            sandbox_id=sandbox_id,
+            input_version=f"knowledge_job:{job_id}",
+            idempotency_key=f"smart_import_story:{job_id}",
         )
     except Exception:
         logger.exception("[smart-import bg ingest] broadcast failed")
@@ -1606,6 +1980,7 @@ def _bg_ingest_files(
     sandbox_id: str,
     job_id: str,
     queue: list[dict[str, Any]],
+    background_work_dispatcher: Any,
 ) -> None:
     """Validate and bind the persisted scope before the daemon touches business data or AI."""
 
@@ -1633,6 +2008,7 @@ def _bg_ingest_files(
                 workspace_context,
                 job_id,
                 queue,
+                background_work_dispatcher,
             )
     except Exception as error:
         logger.exception("[smart-import bg ingest] scope validation failed job=%s", job_id)

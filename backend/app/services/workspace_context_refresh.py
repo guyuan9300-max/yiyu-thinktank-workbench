@@ -7,6 +7,10 @@ from typing import Literal
 from app.db import Database
 from app.models import WorkspaceContextRefreshEventRecord
 from app.services.async_job_scope import resolve_client_workspace_context
+from app.services.runtime_schema_contracts import (
+    WORKSPACE_CONTEXT_REFRESH_SCHEMA,
+    require_runtime_schema_contract,
+)
 from app.services.knowledge_v2 import new_id
 
 ACTIVE_REFRESH_STATUSES = ("queued", "running")
@@ -74,6 +78,13 @@ def ensure_workspace_context_refresh_schema(db: Database) -> None:
         ON workspace_context_refresh_events(sandbox_id, status, updated_at DESC)
         """
     )
+    require_runtime_schema_contract(db, WORKSPACE_CONTEXT_REFRESH_SCHEMA)
+
+
+def require_workspace_context_refresh_schema(db: Database) -> None:
+    """Verify the frozen schema without attempting runtime DDL."""
+
+    require_runtime_schema_contract(db, WORKSPACE_CONTEXT_REFRESH_SCHEMA)
 
 
 def _row_to_refresh_event(row) -> WorkspaceContextRefreshEventRecord:
@@ -107,7 +118,7 @@ def enqueue_workspace_context_refresh(
     scope_id: str | None = None,
     priority: Literal["low", "normal", "high"] = "normal",
 ) -> tuple[WorkspaceContextRefreshEventRecord, bool]:
-    ensure_workspace_context_refresh_schema(db)
+    require_workspace_context_refresh_schema(db)
     normalized_client_id = str(client_id or "").strip()
     normalized_scope_type = str(scope_type or "client").strip() or "client"
     normalized_scope_id = str(scope_id or "").strip() or (
@@ -190,7 +201,7 @@ def mark_workspace_context_refresh_event_status(
     job_id: str | None = None,
     error: str | None = None,
 ) -> WorkspaceContextRefreshEventRecord:
-    ensure_workspace_context_refresh_schema(db)
+    require_workspace_context_refresh_schema(db)
     now = _now_iso()
     def _mark(conn):
         existing = conn.execute(
@@ -230,7 +241,7 @@ def list_workspace_context_refresh_events(
     active_only: bool = False,
     limit: int = 50,
 ) -> list[WorkspaceContextRefreshEventRecord]:
-    ensure_workspace_context_refresh_schema(db)
+    require_workspace_context_refresh_schema(db)
     workspace_context = resolve_client_workspace_context(db, client_id)
     where_sql = "sandbox_id = ? AND client_id = ?"
     params: list[object] = [workspace_context.sandbox_id, client_id]
@@ -333,7 +344,7 @@ def recover_stale_workspace_context_refresh_events(
     max_age_minutes: int = 30,
     queued_max_age_minutes: int = 120,
 ) -> dict[str, int]:
-    ensure_workspace_context_refresh_schema(db)
+    require_workspace_context_refresh_schema(db)
     now = datetime.now()
     running_threshold = (now - timedelta(minutes=max(1, max_age_minutes))).isoformat()
     queued_threshold = (now - timedelta(minutes=max(1, queued_max_age_minutes))).isoformat()

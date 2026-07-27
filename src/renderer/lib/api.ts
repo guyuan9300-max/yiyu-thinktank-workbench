@@ -1,3 +1,33 @@
+import { parseDocumentLifecycleMutationReceipt } from './documentLifecycleReceipt';
+import type {
+  DeleteClientDocumentReceipt,
+  RestoreClientDocumentReceipt,
+} from './documentLifecycleReceipt';
+import {
+  assertAuthorizedContentBytes,
+  parseAuthorizedContentEnvelope,
+  parseDocumentAuthorityReceipt,
+} from './documentAuthorityReceipt';
+import type {
+  DocumentAuthorityPurpose,
+  DocumentAuthorityRepresentation,
+} from '../../shared/types';
+import {
+  withClaimedDocqaLabUiActionHeaders,
+  withDocqaLabUiActionHeaders,
+} from './docqaLabUiAction';
+import type { DocqaLabUiActionBinding } from './docqaLabUiAction';
+export {
+  parseDocumentLifecycleMutationReceipt,
+} from './documentLifecycleReceipt';
+export type {
+  DeleteClientDocumentReceipt,
+  DocumentLifecycleEffectReceipt,
+  DocumentLifecycleMutationReceipt,
+  DocumentLifecycleReceiptExpectation,
+  RestoreClientDocumentReceipt,
+} from './documentLifecycleReceipt';
+
 import type {
   AnalysisJob,
   AnalysisBackfillMainChainPayload,
@@ -27,6 +57,7 @@ import type {
   AuthState,
   ChatMessage,
   ChatStartResponse,
+  WorkingDocumentReceipt,
   ChatThreadDetailResponse,
   ClientDnaModule,
   ClientDnaModulesResponse,
@@ -120,6 +151,7 @@ import type {
   MentionCandidate,
   OrgIntroDocumentSettings,
   OrgIntroDocumentUploadPayload,
+  OrgDepartmentPlanSettings,
   OrgModelSettings,
   OrganizationDnaUploadPayload,
   MeetingPipelineResult,
@@ -319,6 +351,8 @@ import type {
   IntelligenceRefreshPayload,
   IntelligenceRefreshResult,
   IntelligenceRefreshRun,
+  IntelligenceAutoRefreshDuePayload,
+  IntelligenceAutoRefreshDueResult,
   IntelligenceVerificationRule,
   IntelligenceVerificationRulePayload,
   IntelligenceVerificationFeedbackPayload,
@@ -362,6 +396,7 @@ function createBrowserWorkbenchFallback(): Window['yiyuWorkbench'] {
 
   return {
     backendBaseUrl,
+    allowInsecureCloudHttpForTests: false,
     setMiniMode: async () => ({ mini: false }),
     setUpdateOrgIdentity: async () => ({ ok: false, reason: 'browser preview' }),
     setUpdateOrgCode: async () => ({ ok: false, reason: 'browser preview' }),
@@ -453,6 +488,26 @@ function createBrowserWorkbenchFallback(): Window['yiyuWorkbench'] {
     getDroppedFilePath: () => null,
     readTextFile: async () => notAvailable('读取本地文件'),
     openPath: async () => notAvailable('打开本地路径'),
+    openPathWithReceipt: async (request) => ({
+      contract: 'exact-file-open-receipt-v1',
+      opened: false,
+      requestedPath: String(request.targetPath || ''),
+      openedPath: String(request.targetPath || ''),
+      contentSha256: '',
+      sizeBytes: 0,
+      modifiedAtMs: 0,
+      integrityStable: false,
+      authorityReceiptId: null,
+      authorityGeneratedAt: null,
+      purpose: request.purpose ?? null,
+      clientId: request.clientId ?? null,
+      documentId: request.documentId ?? null,
+      evidenceId: request.evidenceId ?? null,
+      versionNumber: request.versionNumber ?? null,
+      expectedContentSha256: request.expectedContentSha256 ?? null,
+      errorCode: 'open_failed',
+      errorMessage: '打开本地原文仅在桌面版可用',
+    }),
     openExternalUrl: async (targetUrl: string) => {
       window.open(targetUrl, '_blank', 'noopener,noreferrer');
       return true;
@@ -533,11 +588,27 @@ function normalizeApiErrorDetail(detail: string): string {
   return message;
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+type RequestRetryPolicy = {
+  disableRetries?: boolean;
+};
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly detailPayload: unknown;
+
+  constructor(message: string, status: number, detailPayload?: unknown) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.detailPayload = detailPayload;
+  }
+}
+
+async function request<T>(path: string, options?: RequestInit, retryPolicy: RequestRetryPolicy = {}): Promise<T> {
   const method = (options?.method ?? 'GET').toUpperCase();
   const isGet = method === 'GET';
-  const networkRetryBudget = isGet ? 8 : 2;
-  const statusRetryBudget = 3;
+  const networkRetryBudget = retryPolicy.disableRetries ? 0 : isGet ? 8 : 2;
+  const statusRetryBudget = retryPolicy.disableRetries ? 0 : 3;
   let networkAttempts = 0;
   let statusAttempts = 0;
 
@@ -569,9 +640,11 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 
     const text = await response.text();
     let detail = text;
+    let detailPayload: unknown = undefined;
     let isRetriablePayload = false;
     try {
       const payload = JSON.parse(text) as { detail?: unknown; retriable?: boolean };
+      detailPayload = payload.detail;
       // FastAPI validation error 时 detail 是数组对象（[{loc, msg, type}, ...]）
       // 不能直接当字符串 throw，否则会变成 "[object Object]"
       if (typeof payload.detail === 'string') {
@@ -589,7 +662,10 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
           })
           .join('; ');
       } else if (payload.detail && typeof payload.detail === 'object') {
-        detail = JSON.stringify(payload.detail);
+        const objectDetail = payload.detail as { messageZh?: unknown };
+        detail = typeof objectDetail.messageZh === 'string'
+          ? objectDetail.messageZh
+          : JSON.stringify(payload.detail);
       } else {
         detail = text;
       }
@@ -610,7 +686,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
       continue;
     }
 
-    throw new Error(normalizeApiErrorDetail(detail) || `HTTP ${status}`);
+    throw new ApiRequestError(normalizeApiErrorDetail(detail) || `HTTP ${status}`, status, detailPayload);
   }
 }
 
@@ -688,6 +764,36 @@ async function requestForm<T>(path: string, formData: FormData, options?: FormRe
 
 export async function getHealth() {
   return request<HealthResponse>('/api/v1/system/health');
+}
+
+export type ClarificationDecision = 'confirm' | 'dismiss';
+
+export type ClarificationActionRecord = {
+  id: string;
+  status: 'pending' | 'answered' | 'dismissed';
+  answerText?: string | null;
+  recordVersion: number;
+  resolvedFactIds: string[];
+};
+
+export async function getClarification(id: string): Promise<ClarificationActionRecord> {
+  return request<ClarificationActionRecord>(
+    `/api/v1/clarifications/${encodeURIComponent(id)}`,
+  );
+}
+
+export async function answerClarification(
+  id: string,
+  payload: { answer?: string; decision: ClarificationDecision; expectedVersion?: number },
+): Promise<ClarificationActionRecord> {
+  return request<ClarificationActionRecord>(
+    `/api/v1/clarifications/${encodeURIComponent(id)}/answer`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1023,6 +1129,21 @@ export async function getBotPermissions(botMemberId: string): Promise<BotPermiss
   return request(`/api/v1/org/bots/${encodeURIComponent(botMemberId)}/permissions`);
 }
 
+export type ContextSourceSelectionMode = 'automatic' | 'preferred' | 'strict';
+
+export interface ContextSourceScopeInput {
+  selection_mode: ContextSourceSelectionMode;
+  selected_document_ids: string[];
+  project: { type: 'event_line' | 'project_module'; id: string };
+}
+
+export interface CreateAITaskPlanStep {
+  module?: string;
+  action?: string;
+  expected_result?: string;
+  source_scope?: ContextSourceScopeInput;
+}
+
 export interface CreateAITaskPlanPayload {
   plan_title: string;
   plan_text?: string;
@@ -1030,7 +1151,9 @@ export interface CreateAITaskPlanPayload {
   event_line_id?: string;
   task_id?: string;
   required_modules?: string[];
-  steps?: Array<{ module?: string; action?: string; expected_result?: string }>;
+  steps?: CreateAITaskPlanStep[];
+  /** API 适配器会把它固化到每个 documents.generate step，不依赖新增 Schema。 */
+  source_scope?: ContextSourceScopeInput;
   expected_outputs?: string[];
   write_actions?: Array<Record<string, unknown>>;
   approval_required?: boolean;
@@ -1055,10 +1178,16 @@ export async function createBotTaskPlan(
   botMemberId: string,
   payload: CreateAITaskPlanPayload,
 ): Promise<AITaskPlanCreateResponse> {
+  const { source_scope: sourceScope, ...wirePayload } = payload;
+  const steps = wirePayload.steps?.map((step) => (
+    sourceScope && (step.module || '').toLowerCase().includes('document')
+      ? { ...step, source_scope: step.source_scope || sourceScope }
+      : step
+  ));
   return request(`/api/v1/org/bots/${encodeURIComponent(botMemberId)}/task-plans`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...wirePayload, steps }),
   });
 }
 
@@ -1780,6 +1909,7 @@ export type TaskAiParseResult = {
   desc: string;
   dueDate: string | null;
   dueTime: string | null;
+  durationMinutes: number | null;
   priority: 'low' | 'normal' | 'high';
   clientId: string | null;
   clientName: string | null;
@@ -1989,7 +2119,7 @@ export async function updateTaskSettings(payload: TaskSettingsPayload) {
   return request<TaskSettings>('/api/v1/settings/tasks', {
     method: 'POST',
     body: JSON.stringify(payload),
-  });
+  }, { disableRetries: true });
 }
 
 // === 输入广度线程：语音识别模型配置 ===
@@ -2133,6 +2263,22 @@ export async function updateOrgModelProfile(payload: OrgModelSettings) {
   });
 }
 
+export async function updateOrgDepartmentPlan(
+  payload: OrgDepartmentPlanSettings,
+  options: { expectedUpdatedAt?: string | null } = {},
+) {
+  const query = options.expectedUpdatedAt
+    ? `?expectedUpdatedAt=${encodeURIComponent(options.expectedUpdatedAt)}`
+    : '';
+  return request<OrgDepartmentPlanSettings>(
+    `/api/v1/settings/org-model/department-plans/${encodeURIComponent(payload.id)}${query}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
 export async function parseOrgIntroDocument(payload: OrgIntroDocumentUploadPayload) {
   return request<OrgIntroDocumentSettings>('/api/v1/settings/org-model/intro-document', {
     method: 'POST',
@@ -2165,7 +2311,7 @@ export async function updateTopicsSettings(payload: TopicsSettingsPayload) {
   return request<TopicsSettings>('/api/v1/settings/topics', {
     method: 'POST',
     body: JSON.stringify(payload),
-  });
+  }, { disableRetries: true });
 }
 
 export async function getAnalysisWorkbenchSettings() {
@@ -2187,7 +2333,7 @@ export async function updateHandbookSettings(payload: HandbookSettingsPayload) {
   return request<HandbookSettings>('/api/v1/settings/handbook', {
     method: 'POST',
     body: JSON.stringify(payload),
-  });
+  }, { disableRetries: true });
 }
 
 export async function getSystemAdminSettings() {
@@ -2446,7 +2592,12 @@ export async function exportSystemLogs(params?: {
   if (params?.keyword) search.set('keyword', params.keyword);
   const suffix = search.toString() ? `?${search.toString()}` : '';
   const res = await fetch(`${baseUrl}/api/v1/logs/export${suffix}`);
-  return res.text();
+  const body = await res.text();
+  if (!res.ok) {
+    const detail = body.trim().slice(0, 300);
+    throw new Error(`日志导出失败（HTTP ${res.status}）${detail ? `：${detail}` : ''}`);
+  }
+  return body;
 }
 
 export async function getLogDates() {
@@ -2524,6 +2675,16 @@ export async function submitSoftwareFeedback(payload: {
   return requestForm<SoftwareFeedbackSubmitResponse>('/api/v1/software-feedback', formData, {
     method: 'POST',
   });
+}
+
+export async function retrySoftwareFeedback(localOutboxId: string) {
+  return request<SoftwareFeedbackSubmitResponse>(
+    `/api/v1/software-feedback/${encodeURIComponent(localOutboxId)}/retry`,
+    {
+      method: 'POST',
+    },
+    { disableRetries: true },
+  );
 }
 
 export async function getEmployees() {
@@ -2607,6 +2768,7 @@ export interface TeamSyncRunResult {
   accepted?: number;
   duplicates?: number;
   rejected?: number;
+  requeued?: number;
   error?: string;
 }
 
@@ -2617,6 +2779,13 @@ export async function getTeamSyncStats(): Promise<TeamSyncStats> {
 export async function enqueueTeamSyncAll(): Promise<{ inserted: number; total_scanned: number }> {
   return request<{ inserted: number; total_scanned: number }>(
     '/api/v1/data-center/team-sync/enqueue-all',
+    { method: 'POST' },
+  );
+}
+
+export async function retryFailedTeamSync(): Promise<{ retried: number }> {
+  return request<{ retried: number }>(
+    '/api/v1/data-center/team-sync/retry-failed',
     { method: 'POST' },
   );
 }
@@ -2736,18 +2905,124 @@ export async function deleteClientFolder(clientId: string, folderId: string) {
 }
 
 export async function deleteClientDocument(clientId: string, documentId: string) {
-  return request<{
-    deleted: boolean;
-    documentId: string;
-    fileName: string;
-    recycledPath: string;
-  }>(`/api/v1/clients/${clientId}/documents/${documentId}`, {
+  const response = await request<unknown>(`/api/v1/clients/${encodeURIComponent(clientId)}/documents/${encodeURIComponent(documentId)}`, withDocqaLabUiActionHeaders({
     method: 'DELETE',
+  }, ['DOCQA-LC-S10-CONFIRM-V1-REVOKE']));
+  return parseDocumentLifecycleMutationReceipt(response, {
+    operation: 'revoke',
+    clientId,
+    documentId,
+  }) as DeleteClientDocumentReceipt;
+}
+
+/**
+ * @deprecated 仅保留给尚未迁移的显示/预检兼容调用。它不携带内容，绝不能与旧正文接口
+ * 拼成“回执 -> 正文 -> 回执”的伪原子读取；资料正文和引用必须使用 authorized-content。
+ */
+export async function getDocumentAuthorityReceipt(
+  clientId: string,
+  documentId: string,
+  purpose: DocumentAuthorityPurpose,
+  evidenceId?: string | null,
+) {
+  const params = new URLSearchParams({ purpose });
+  if (evidenceId) params.set('evidenceId', evidenceId);
+  const response = await request<unknown>(
+    `/api/v1/clients/${encodeURIComponent(clientId)}/documents/${encodeURIComponent(documentId)}/authority-receipt?${params.toString()}`,
+  );
+  return parseDocumentAuthorityReceipt(response, { clientId, documentId, purpose, evidenceId });
+}
+
+function bytesToSha256Hex(bytes: Uint8Array): Promise<string> {
+  // 复制到普通 ArrayBuffer，避免 SharedArrayBuffer 兼容类型被 Web Crypto 接受为输入。
+  const stableBuffer = Uint8Array.from(bytes).buffer;
+  return crypto.subtle.digest('SHA-256', stableBuffer).then((digest) => (
+    Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, '0')).join('')
+  ));
+}
+
+/**
+ * 在服务器同一个只读快照中取得当前权威机器正文，并在 renderer 重新核对 UTF-8
+ * 字节数和 SHA256。旧的 /documents/{id}/text 不具备这条原子授权边界。
+ */
+export async function getAuthorizedDocumentText(
+  clientId: string,
+  documentId: string,
+  purpose: Extract<DocumentAuthorityPurpose, 'document_edit' | 'candidate_generation' | 'external_sync'> = 'document_edit',
+) {
+  const representation: DocumentAuthorityRepresentation = 'machine_text';
+  const params = new URLSearchParams({ purpose, representation });
+  const response = await request<unknown>(
+    `/api/v1/clients/${encodeURIComponent(clientId)}/documents/${encodeURIComponent(documentId)}/authorized-content?${params.toString()}`,
+  );
+  const envelope = parseAuthorizedContentEnvelope(response, {
+    clientId,
+    documentId,
+    purpose,
+    representation,
   });
+  if (envelope.content.encoding !== 'utf8') {
+    throw new Error('权威机器正文没有使用 UTF-8 编码');
+  }
+  const bytes = new TextEncoder().encode(envelope.content.body);
+  const actualSha256 = await bytesToSha256Hex(bytes);
+  assertAuthorizedContentBytes(envelope, bytes, actualSha256);
+  return {
+    documentText: {
+      clientId: envelope.receipt.clientId,
+      revision: envelope.content.revision,
+      content: envelope.content.body,
+      kind: envelope.content.kind,
+      title: envelope.content.title,
+    } satisfies DocumentTextResponse,
+    authority: envelope.receipt,
+  };
+}
+
+export type RecoverableClientDocument = {
+  documentId: string;
+  clientId: string;
+  fileName: string;
+  revokeCommandId: string;
+  deletedAt: string;
+  retentionUntil: string;
+  lifecycleState: string;
+  effectState: string;
+  restorable: boolean;
+};
+
+export async function listRecoverableClientDocuments(clientId: string) {
+  return request<{ items: RecoverableClientDocument[] }>(
+    `/api/v1/clients/${encodeURIComponent(clientId)}/documents/recoverable`,
+    withDocqaLabUiActionHeaders({}, ['DOCQA-LC-S12-OPEN-TRASH-AND-LOCATE-V1']),
+  );
+}
+
+export async function restoreClientDocument(
+  clientId: string,
+  documentId: string,
+  revokeCommandId: string,
+) {
+  const response = await request<unknown>(
+    `/api/v1/clients/${encodeURIComponent(clientId)}/documents/${encodeURIComponent(documentId)}/restore`,
+    withDocqaLabUiActionHeaders({
+      method: 'POST',
+      headers: {
+        'Idempotency-Key': `files-tab-restore-${documentId}-${revokeCommandId}`,
+      },
+      body: JSON.stringify({ revokeCommandId }),
+    }, ['DOCQA-LC-S13-RESTORE-V1']),
+  );
+  return parseDocumentLifecycleMutationReceipt(response, {
+    operation: 'restore',
+    clientId,
+    documentId,
+    revokeCommandId,
+  }) as RestoreClientDocumentReceipt;
 }
 
 export async function getClientWorkspace(id: string) {
-  return request<ClientWorkspace>(`/api/v1/clients/${id}/workspace`);
+  return request<ClientWorkspace>(`/api/v1/clients/${id}/workspace?compactPayload=true`);
 }
 
 export async function createAnalysisJob(payload: AnalysisJobCreatePayload) {
@@ -3224,6 +3499,7 @@ export type StrategicDocEntry = {
   mdContent: string;
   uploadedAt: string;
   uploadedBy: string;
+  revision: number;
 };
 
 export type StrategicDocsResponse = {
@@ -3242,8 +3518,19 @@ export async function getStrategicDocs(clientId: string): Promise<StrategicDocsR
 
 export async function uploadStrategicDoc(
   clientId: string,
-  payload: { docType: StrategicDocType; fileName: string; mdContent: string },
-): Promise<{ ok: boolean; docType: string; fileName: string }> {
+  payload: {
+    docType: StrategicDocType;
+    fileName: string;
+    mdContent: string;
+    expectedRevision: number;
+  },
+): Promise<{
+  ok: boolean;
+  docType: string;
+  fileName: string;
+  revision: number;
+  contentSha256: string;
+}> {
   return request(
     `/api/v1/clients/${encodeURIComponent(clientId)}/strategic-docs`,
     { method: 'POST', body: JSON.stringify(payload) },
@@ -3374,6 +3661,7 @@ export async function regenerateClientNarrative(
       method: 'POST',
       body: JSON.stringify(payload),
     },
+    { disableRetries: true },
   );
 }
 
@@ -3437,8 +3725,8 @@ export async function logSuggestionAction(
     sourceDocTitle: string;
     sourceDocId: string;
   },
-): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>(
+): Promise<{ ok: boolean; fingerprint: string; action: SuggestionAction }> {
+  return request<{ ok: boolean; fingerprint: string; action: SuggestionAction }>(
     `/api/v1/clients/${encodeURIComponent(clientId)}/suggestions/log`,
     { method: 'POST', body: JSON.stringify(payload) },
   );
@@ -3473,7 +3761,7 @@ export async function getMeetingActionItems(clientId: string): Promise<MeetingAc
 
 export type NextStepItem = {
   fingerprint: string;
-  kind: 'meeting' | 'commitment' | 'task' | 'meeting_action' | 'event_line';
+  kind: 'meeting' | 'commitment' | 'task' | 'meeting_action' | 'event_line' | 'narrative_candidate';
   actor: string;
   text: string;
   dueDate: string;
@@ -3548,6 +3836,7 @@ export type GlossaryAttributeRecord = {
   rejection_note: string;
   created_at: string;
   updated_at: string;
+  revision: string;
 };
 
 export async function listGlossaryAttributes(
@@ -3561,6 +3850,7 @@ export async function listGlossaryAttributes(
 }
 
 export interface GlossaryAttributeClarifyPayload {
+  revision?: string;
   verifiedBy?: string;
   termId?: string;          // 改归属 term
   attributeName?: string;
@@ -3574,8 +3864,11 @@ export async function verifyGlossaryAttribute(
   clientId: string,
   attrId: string,
   payload: GlossaryAttributeClarifyPayload = {},
-): Promise<{ ok: boolean; id: string; status: string }> {
-  const body: Record<string, unknown> = { verifiedBy: payload.verifiedBy ?? 'user' };
+): Promise<{ ok: boolean; id: string; status: string; revision: string; linkedTasksMarkedDone: number }> {
+  // 执行者由服务端已验证工作区身份决定；verifiedBy 仅保留在旧调用类型中，
+  // 不再由 renderer 发送成“自报身份”。
+  const body: Record<string, unknown> = {};
+  if (payload.revision !== undefined) body.revision = payload.revision;
   for (const key of ['termId', 'attributeName', 'valueText', 'valueUnit', 'scope', 'asOfDate'] as const) {
     if (payload[key] !== undefined) body[key] = payload[key];
   }
@@ -3591,7 +3884,7 @@ export async function verifyGlossaryAttribute(
 // 统一待办 — 跨 tasks/action_items/commitments union
 export interface UnifiedTodo {
   id: string;
-  source: 'task' | 'meeting_action' | 'commitment';
+  source: 'task' | 'meeting_action' | 'commitment' | 'event_line' | 'narrative_candidate';
   title: string;
   owner: string;
   due_date: string;
@@ -3603,12 +3896,23 @@ export interface UnifiedTodo {
   /** "下一步要做什么" 区块转任务时, AI 从原文 chunk 总结的 80-100 字背景说明,
    *  promoteHandler 会用此预填任务编辑器 desc 字段, 让接手同事看到上下文 */
   description?: string;
+  /** Renderer-only promotion receipt context. It is never trusted as a task fact;
+   *  App uses it after the task create receipt to consume the recommendation. */
+  suggestionFingerprint?: string;
+  suggestionActor?: string;
+  suggestionText?: string;
 }
 
 export interface UnifiedTodosResponse {
   todos: UnifiedTodo[];
   total: number;
-  by_source: { task: number; meeting_action: number; commitment: number };
+  by_source: {
+    task: number;
+    meeting_action: number;
+    commitment: number;
+    event_line: number;
+    narrative_candidate: number;
+  };
   by_severity: { high: number; medium: number; low: number };
 }
 
@@ -3698,13 +4002,13 @@ export async function dismissUnifiedTodo(
 export async function rejectGlossaryAttribute(
   clientId: string,
   attrId: string,
-  note = '',
-): Promise<{ ok: boolean; id: string; status: string }> {
+  payload: { note?: string; revision?: string } = {},
+): Promise<{ ok: boolean; id: string; status: string; revision: string }> {
   return request(
     `/api/v1/clients/${encodeURIComponent(clientId)}/glossary-attributes/${encodeURIComponent(attrId)}/reject`,
     {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify(payload),
     },
   );
 }
@@ -3976,32 +4280,11 @@ export async function createWorkspaceAnswerActionProposal(messageId: string) {
   );
 }
 
-export async function createWorkspaceAnswerActionTask(messageId: string) {
-  return request<WorkspaceAnswerActionCardResult>(
-    `/api/v1/workspace-answer-action-cards/${encodeURIComponent(messageId)}/create-task`,
-    {
-      method: 'POST',
-    },
-  );
-}
-
 export async function createWorkspaceAnswerActionEvidenceRequest(messageId: string) {
   return request<WorkspaceAnswerActionCardResult>(
     `/api/v1/workspace-answer-action-cards/${encodeURIComponent(messageId)}/request-evidence`,
     {
       method: 'POST',
-    },
-  );
-}
-
-// Stage 1：用户在客户工作台问答现场把答案沉淀为客户判断（写 judgment_versions）。
-// 不必绕到战略陪伴 tab 再操作 —— 直接在答案下方点「采纳为判断」即可。
-export async function promoteWorkspaceAnswerToJudgment(messageId: string, note?: string) {
-  return request<WorkspaceAnswerActionCardResult>(
-    `/api/v1/workspace-answer/${encodeURIComponent(messageId)}/promote-to-judgment`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ note: note || '' }),
     },
   );
 }
@@ -4216,18 +4499,48 @@ export async function getDataCenterProposalDrafts(params?: {
   return request<DataCenterProposalDraft[]>(`/api/v1/data-center/proposal-drafts?${query.toString()}`);
 }
 
-export async function markDataCenterProposalDraftReviewed(draftId: string, payload?: { note?: string }) {
+export interface BusinessCommandContext {
+  clientId: string;
+  revision: string;
+}
+
+function businessCommandHeaders(context: BusinessCommandContext): Record<string, string> {
+  const clientId = String(context?.clientId || '').trim();
+  const revision = String(context?.revision || '').trim();
+  if (!clientId) {
+    throw new Error('当前客户已经变化，请刷新后重试。');
+  }
+  if (!revision) {
+    throw new Error('当前内容缺少稳定版本，请刷新后重试。');
+  }
+  return {
+    'X-Yiyu-Client-Id': clientId,
+    'If-Match': revision,
+  };
+}
+
+export async function markDataCenterProposalDraftReviewed(
+  draftId: string,
+  payload: { note?: string } | undefined,
+  context: BusinessCommandContext,
+) {
   return request<DataCenterProposalDraft>(`/api/v1/data-center/proposal-drafts/${encodeURIComponent(draftId)}/mark-reviewed`, {
     method: 'POST',
+    headers: businessCommandHeaders(context),
     body: JSON.stringify({
       note: payload?.note ?? '',
     }),
   });
 }
 
-export async function rejectDataCenterProposalDraft(draftId: string, payload?: { reason?: string }) {
+export async function rejectDataCenterProposalDraft(
+  draftId: string,
+  payload: { reason?: string } | undefined,
+  context: BusinessCommandContext,
+) {
   return request<DataCenterProposalDraft>(`/api/v1/data-center/proposal-drafts/${encodeURIComponent(draftId)}/reject`, {
     method: 'POST',
+    headers: businessCommandHeaders(context),
     body: JSON.stringify({
       reason: payload?.reason ?? '',
     }),
@@ -4236,17 +4549,19 @@ export async function rejectDataCenterProposalDraft(draftId: string, payload?: {
 
 export async function promoteDataCenterProposalDraft(
   draftId: string,
-  payload?: {
+  payload: {
     createdBy?: string;
     note?: string;
     promoteTo?: 'proposal' | 'proposal_record' | 'task' | 'evidence_request' | 'meeting_prep' | 'judgment_confirmation' | 'context_refresh';
     options?: Record<string, unknown>;
-  },
+  } | undefined,
+  context: BusinessCommandContext,
 ) {
   return request<DataCenterProposalDraftPromoteResponse>(
     `/api/v1/data-center/proposal-drafts/${encodeURIComponent(draftId)}/promote`,
     {
       method: 'POST',
+      headers: businessCommandHeaders(context),
       body: JSON.stringify({
         createdBy: payload?.createdBy ?? 'data_center',
         note: payload?.note ?? '',
@@ -4361,11 +4676,19 @@ export async function generateClientDnaCandidates(clientId: string, payload?: { 
   });
 }
 
-export async function importPaths(clientId: string, mode: 'folder' | 'file', paths: string[], options?: { allowLegacy?: boolean }) {
-  return request<ImportRecord[]>('/api/v1/imports', {
+export async function importPaths(
+  clientId: string,
+  mode: 'folder' | 'file',
+  paths: string[],
+  options?: { allowLegacy?: boolean; labUiAction?: DocqaLabUiActionBinding | null },
+) {
+  return request<ImportRecord[]>('/api/v1/imports', withClaimedDocqaLabUiActionHeaders({
     method: 'POST',
     body: JSON.stringify({ clientId, mode, paths, allowLegacy: options?.allowLegacy ?? false }),
-  });
+  }, options?.labUiAction, [
+    'DOCQA-LC-S02-IMPORT-V1',
+    'DOCQA-LC-S20-IMPORT-SAME-NAME-CHANGED-V2',
+  ]));
 }
 
 export async function getDocumentReadingPreview(clientId: string, documentId: string) {
@@ -4385,7 +4708,7 @@ export async function startClientMessage(
 ) {
   const workingDocumentIds = Array.isArray(workingDocumentIdsOrOptions) ? workingDocumentIdsOrOptions : [];
   const requestOptions = Array.isArray(workingDocumentIdsOrOptions) ? options : workingDocumentIdsOrOptions;
-  return request<ChatStartResponse>(`/api/v1/clients/${clientId}/workspace/chat/start`, {
+  return request<ChatStartResponse>(`/api/v1/clients/${clientId}/workspace/chat/start`, withDocqaLabUiActionHeaders({
     method: 'POST',
     body: JSON.stringify({
       prompt,
@@ -4397,7 +4720,28 @@ export async function startClientMessage(
       creativityMode: creativityMode || 'balanced',
     }),
     ...requestOptions,
-  });
+  }, [
+    'DOCQA-LC-S06-SEND-V1-QUESTION',
+    'DOCQA-LC-S16-SEND-RESTORED-V1-QUESTION',
+    'DOCQA-LC-S23-SEND-V2-QUESTION',
+  ]));
+}
+
+export async function authorizeClientWorkingDocuments(
+  clientId: string,
+  workingDocumentIds: string[],
+) {
+  return request<WorkingDocumentReceipt>(
+    `/api/v1/clients/${encodeURIComponent(clientId)}/workspace/working-documents/authorize`,
+    withDocqaLabUiActionHeaders({
+      method: 'POST',
+      body: JSON.stringify({ workingDocumentIds }),
+    }, [
+      'DOCQA-LC-S05-ATTACH-V1',
+      'DOCQA-LC-S15-ATTACH-RESTORED-V1',
+      'DOCQA-LC-S22-ATTACH-V2',
+    ]),
+  );
 }
 
 // ---------- R6: writing skills (写作风格 skill) ----------------------
@@ -4494,10 +4838,43 @@ export async function cancelVectorizeAnswer(clientId: string, messageId: string)
   );
 }
 
-export async function getDocumentText(documentId: string) {
-  return request<{ content: string; kind: string; title: string }>(
+export interface DocumentTextResponse {
+  clientId: string;
+  revision: string;
+  content: string;
+  kind: string;
+  title: string;
+}
+
+export interface ClientTextDocumentResponse {
+  clientId: string;
+  documentId: string;
+  title: string;
+  fileName: string;
+  path: string;
+  revision?: string | null;
+}
+
+/**
+ * @deprecated 旧正文兼容接口没有把授权裁决与内容捕获绑定在同一服务器快照中。
+ * 数据中心正文、AI 上下文、引用展示和原件打开都禁止调用；新代码使用 getAuthorizedDocumentText。
+ */
+export async function getDocumentText(documentId: string, expectedClientId: string) {
+  const clientId = String(expectedClientId || '').trim();
+  if (!clientId) {
+    throw new Error('当前客户已经变化，请重新打开文档。');
+  }
+  const response = await request<DocumentTextResponse>(
     `/api/v1/documents/${encodeURIComponent(documentId)}/text`,
+    { headers: { 'X-Yiyu-Client-Id': clientId } },
   );
+  if (String(response.clientId || '').trim() !== clientId) {
+    throw new Error('文档所属客户已经变化，请回到当前客户后重新打开。');
+  }
+  if (!String(response.revision || '').trim()) {
+    throw new Error('文档缺少稳定版本，无法安全打开，请刷新后重试。');
+  }
+  return response;
 }
 
 export async function exportAnswer(
@@ -4517,7 +4894,7 @@ export async function exportAnswer(
 }
 
 export async function createClientTextDocument(clientId: string, payload: { title?: string | null; content: string }) {
-  return request<{ clientId: string; documentId: string; title: string; fileName: string; path: string }>(`/api/v1/clients/${clientId}/documents/from-text`, {
+  return request<ClientTextDocumentResponse>(`/api/v1/clients/${clientId}/documents/from-text`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -4525,9 +4902,14 @@ export async function createClientTextDocument(clientId: string, payload: { titl
 
 // 覆盖式保存:把 markdown 渲染回原 docx 文件,documentId/path 不变。
 // 用于「智能编辑器 → 保存」按钮:用户从 docx 打开编辑后期望覆盖原文件。
-export async function updateDocumentContent(documentId: string, payload: { title?: string | null; content: string }) {
-  return request<{ clientId: string; documentId: string; title: string; fileName: string; path: string }>(`/api/v1/documents/${encodeURIComponent(documentId)}/content`, {
+export async function updateDocumentContent(
+  documentId: string,
+  payload: { title?: string | null; content: string },
+  context: BusinessCommandContext,
+) {
+  return request<ClientTextDocumentResponse>(`/api/v1/documents/${encodeURIComponent(documentId)}/content`, {
     method: 'PATCH',
+    headers: businessCommandHeaders(context),
     body: JSON.stringify(payload),
   });
 }
@@ -4546,6 +4928,7 @@ export type DocumentAiAction =
   | 'extract'
   | 'translate'
   | 'style_distilled'
+  | 'task_format'
   // B 类 · 资料增强（P13b/c 接入；前端 UI 暂未暴露这些 op）
   | 'insert_from_materials'
   | 'rewrite_by_strategy'
@@ -4601,13 +4984,16 @@ export async function documentAiAction(
     // 后端会作为 priority_document_ids 优先召回。
     workingDocumentIds?: string[];
   },
+  options: { signal?: AbortSignal } = {},
 ) {
   return request<DocumentAiActionResponse>(
     `/api/v1/clients/${clientId}/documents/ai-action`,
     {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: options.signal,
     },
+    { disableRetries: true },
   );
 }
 
@@ -5069,9 +5455,18 @@ export async function upsertDna(clientId: string, payload: { category: string; c
   });
 }
 
-export async function getTaskBoard(options?: { syncMode?: 'background' | 'blocking' }) {
-  const suffix = options?.syncMode === 'blocking' ? '?syncMode=blocking' : '';
-  return request<{ tasks: Task[]; lists: TaskList[]; tags: TaskTag[] }>(`/api/v1/tasks${suffix}`);
+export async function getTaskBoard(options?: {
+  syncMode?: 'background' | 'blocking';
+  projection?: 'summary' | 'full';
+}) {
+  const search = new URLSearchParams();
+  if (options?.syncMode === 'blocking') search.set('syncMode', 'blocking');
+  search.set('projection', options?.projection || 'summary');
+  return request<{ tasks: Task[]; lists: TaskList[]; tags: TaskTag[] }>(`/api/v1/tasks?${search.toString()}`);
+}
+
+export async function getTaskDetail(taskId: string) {
+  return request<Task>(`/api/v1/tasks/${encodeURIComponent(taskId)}/detail`);
 }
 
 export async function createSupportRequest(payload: SupportRequestCreatePayload) {
@@ -5229,6 +5624,7 @@ export async function deleteTaskTag(id: string) {
 
 type WorkspaceScopedMutationOptions = {
   sandboxId?: string | null;
+  idempotencyKey?: string | null;
   clientMutationId?: string | null;
   clientMutationSession?: string | null;
   clientMutationOrder?: number | null;
@@ -5236,11 +5632,13 @@ type WorkspaceScopedMutationOptions = {
 
 function workspaceScopedHeaders(options?: WorkspaceScopedMutationOptions): HeadersInit | undefined {
   const sandboxId = (options?.sandboxId || '').trim();
+  const idempotencyKey = (options?.idempotencyKey || '').trim();
   const clientMutationId = (options?.clientMutationId || '').trim();
   const clientMutationSession = (options?.clientMutationSession || '').trim();
   const clientMutationOrder = Math.trunc(options?.clientMutationOrder || 0);
   const headers: Record<string, string> = {};
   if (sandboxId) headers['X-Yiyu-Sandbox-Id'] = sandboxId;
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
   if (clientMutationId) headers['X-Yiyu-Client-Mutation-Id'] = clientMutationId;
   if (clientMutationSession) headers['X-Yiyu-Client-Mutation-Session'] = clientMutationSession;
   if (clientMutationOrder > 0) headers['X-Yiyu-Client-Mutation-Order'] = String(clientMutationOrder);
@@ -5290,15 +5688,22 @@ export async function uploadTaskAttachment(
   });
 }
 
-// 删附件：syncKnowledge=true 时连带删除数据中心里的文档行 + 物理文件。
-// 用户点附件 × 按钮 → 弹窗里勾选 "同步删除数据中心" 默认勾选 → 调这里。
+// 删附件：syncKnowledge=true 时沿统一来源生命周期从数据中心撤销并进入回收保留期。
+// 用户点附件 × 按钮 → 弹窗里勾选 "同步从数据中心撤销" 默认勾选 → 调这里。
 export async function deleteTaskAttachment(
   taskId: string,
   attachmentId: string,
   syncKnowledge: boolean,
 ) {
   const qs = syncKnowledge ? '?syncKnowledge=true' : '?syncKnowledge=false';
-  return request<{ deleted: boolean; knowledgeDeleted: boolean; fileDeleted: boolean }>(
+  return request<{
+    deleted: boolean;
+    knowledgeDeleted: boolean;
+    fileDeleted: boolean;
+    lifecycleState?: string | null;
+    retentionUntil?: string | null;
+    knowledgeRetainedReason?: string | null;
+  }>(
     `/api/v1/tasks/${taskId}/attachments/${attachmentId}${qs}`,
     { method: 'DELETE' },
   );
@@ -5334,11 +5739,11 @@ export async function getEventLines() {
 
 export async function createEventLine(
   payload: EventLineMutationPayload,
-  options: { idempotencyKey?: string } = {},
+  options: WorkspaceScopedMutationOptions = {},
 ) {
   return request<EventLine>('/api/v1/event-lines', {
     method: 'POST',
-    headers: options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : undefined,
+    headers: workspaceScopedHeaders(options),
     body: JSON.stringify(payload),
   });
 }
@@ -5349,6 +5754,52 @@ export async function getEventLine(id: string) {
 
 export async function getEventLineReportSnapshot(id: string) {
   return request<EventLineReportSnapshot>(`/api/v1/event-lines/${id}/report-snapshot`);
+}
+
+export async function getEventLineTaskCandidates(
+  id: string,
+  options: { q?: string; scope?: 'client' | 'organization'; limit?: number } = {},
+) {
+  const params = new URLSearchParams();
+  if (options.q?.trim()) params.set('q', options.q.trim());
+  params.set('scope', options.scope || 'client');
+  params.set('limit', String(options.limit || 40));
+  return request<import('../../shared/types').EventLineTaskCandidate[]>(
+    `/api/v1/event-lines/${id}/task-candidates?${params.toString()}`,
+  );
+}
+
+export async function linkTaskToEventLine(
+  eventLineId: string,
+  taskId: string,
+  expectedUpdatedAt: string,
+  allowReassign: boolean,
+) {
+  return request<{
+    eventLine: EventLine;
+    task: import('../../shared/types').Task;
+    activity?: import('../../shared/types').EventLineActivity | null;
+    previousEventLine?: EventLine | null;
+  }>(`/api/v1/event-lines/${eventLineId}/tasks/${taskId}/link`, {
+    method: 'POST',
+    body: JSON.stringify({ expectedUpdatedAt, allowReassign }),
+  });
+}
+
+export async function setEventLineTaskMilestone(
+  eventLineId: string,
+  taskId: string,
+  isMilestone: boolean,
+  expectedUpdatedAt: string,
+) {
+  return request<{
+    eventLine: EventLine;
+    task: import('../../shared/types').Task;
+    activity?: import('../../shared/types').EventLineActivity | null;
+  }>(`/api/v1/event-lines/${eventLineId}/tasks/${taskId}/milestone`, {
+    method: 'PATCH',
+    body: JSON.stringify({ isMilestone, expectedUpdatedAt }),
+  });
 }
 
 export async function getEventLineTimelineNarrative(id: string) {
@@ -5500,14 +5951,24 @@ export async function generateEventLineClarificationDraft(
 }
 
 export async function confirmTask(id: string) {
-  return request<Task>(`/api/v1/tasks/${id}/confirm`, { method: 'POST' });
+  // 邀请终态转换不是普通可重复写：服务端成功但响应丢失时，自动重发会把
+  // 第二次 409 误报成首次失败。由收件箱保留按钮并让用户显式重试/刷新对账。
+  return request<Task>(
+    `/api/v1/tasks/${id}/confirm`,
+    { method: 'POST' },
+    { disableRetries: true },
+  );
 }
 
 export async function rejectTask(id: string, reason: string) {
-  return request<Task>(`/api/v1/tasks/${id}/reject`, {
-    method: 'POST',
-    body: JSON.stringify({ reason }),
-  });
+  return request<Task>(
+    `/api/v1/tasks/${id}/reject`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    },
+    { disableRetries: true },
+  );
 }
 
 export async function approveTaskReview(id: string) {
@@ -5756,13 +6217,9 @@ export async function shareIntelligenceItem(
 }
 
 export async function runDueIntelligenceProfiles(_options?: { limit?: number }) {
-  try {
-    return await request<{ triggeredCount?: number; refreshedCount?: number; fetchedCount?: number; results?: unknown[] }>('/api/v1/intelligence/profiles/run-due', {
-      method: 'POST',
-    });
-  } catch {
-    return { triggeredCount: 0, refreshedCount: 0, fetchedCount: 0, results: [] };
-  }
+  return request<{ triggeredCount?: number; refreshedCount?: number; fetchedCount?: number; results?: unknown[] }>('/api/v1/intelligence/profiles/run-due', {
+    method: 'POST',
+  });
 }
 
 export async function refreshIntelligenceProfile(id: string, payload?: Record<string, unknown>) {
@@ -5941,6 +6398,12 @@ export async function getGrowthBadges() {
   return request<BadgeBoard>('/api/v1/growth/badges');
 }
 
+export async function reconcileGrowthBadges() {
+  return request<BadgeBoard>('/api/v1/growth/badges/reconcile', {
+    method: 'POST',
+  });
+}
+
 export async function getGrowthLedger(params?: { abilityKey?: string; weekLabel?: string }) {
   const search = new URLSearchParams();
   if (params?.abilityKey) search.set('abilityKey', params.abilityKey);
@@ -6070,6 +6533,14 @@ export async function getReportRun(
   );
 }
 
+export async function getLatestReportRun(
+  eventLineId: string,
+): Promise<import('../../shared/types.js').ReportRunSummary | null> {
+  return request<import('../../shared/types.js').ReportRunSummary | null>(
+    `/api/v1/reports/latest?event_line_id=${encodeURIComponent(eventLineId)}`,
+  );
+}
+
 export function getReportFileDownloadUrl(
   reportRunId: string,
   format: import('../../shared/types.js').ReportFileFormat,
@@ -6116,6 +6587,7 @@ export async function getIntelligenceItems(params: {
   contentKind?: IntelligenceItem['contentKind'];
   workObjectType?: IntelligenceWorkObject['type'];
   workObjectId?: string;
+  userStatus?: IntelligenceItem['userStatus'];
   sort?: 'published_desc' | 'published_asc' | 'captured_desc' | 'captured_asc';
   page?: number;
   pageSize?: number;
@@ -6124,6 +6596,7 @@ export async function getIntelligenceItems(params: {
   if (params.contentKind) query.set('contentKind', params.contentKind);
   if (params.workObjectType) query.set('workObjectType', params.workObjectType);
   if (params.workObjectId) query.set('workObjectId', params.workObjectId);
+  if (params.userStatus) query.set('userStatus', params.userStatus);
   if (params.sort) query.set('sort', params.sort);
   if (params.page) query.set('page', String(params.page));
   if (params.pageSize) query.set('pageSize', String(params.pageSize));
@@ -6133,6 +6606,13 @@ export async function getIntelligenceItems(params: {
 
 export async function refreshIntelligenceSupply(payload: IntelligenceRefreshPayload) {
   return request<IntelligenceRefreshResult>('/api/v1/intelligence/refresh', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function autoRefreshIntelligenceDue(payload: IntelligenceAutoRefreshDuePayload) {
+  return request<IntelligenceAutoRefreshDueResult>('/api/v1/intelligence/auto-refresh-due', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -6205,8 +6685,18 @@ export async function followIntelligenceItem(id: string, payload: IntelligenceFo
   });
 }
 
+export async function restoreIntelligenceItem(id: string) {
+  return request<IntelligenceItem>(`/api/v1/intelligence/items/${id}/restore`, {
+    method: 'POST',
+  });
+}
+
 export async function getIntelligenceTaskDraft(id: string) {
-  return request<IntelligenceTaskDraftResponse>(`/api/v1/intelligence/items/${id}/task-draft`, { method: 'POST' });
+  return request<IntelligenceTaskDraftResponse>(
+    `/api/v1/intelligence/items/${id}/task-draft`,
+    { method: 'POST' },
+    { disableRetries: true },
+  );
 }
 
 export async function createIntelligenceTask(id: string, payload: IntelligenceTaskCreatePayload) {
@@ -6218,13 +6708,15 @@ export async function createIntelligenceTask(id: string, payload: IntelligenceTa
 
 export async function askIntelligenceItemQuestion(id: string, payload: TopicCandidateChatPayload) {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 25000);
+  // 后端真实模型窗口为 70 秒；前端必须覆盖完整服务窗口和少量传输余量，
+  // 否则会在后端成功前先报假超时，随后丢弃已经返回的 200 回执。
+  const timeoutId = window.setTimeout(() => controller.abort(), 90000);
   try {
     return await request<IntelligenceItemChatResponse>(`/api/v1/intelligence/items/${id}/chat`, {
       method: 'POST',
       body: JSON.stringify(payload),
       signal: controller.signal,
-    });
+    }, { disableRetries: true });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     if (/abort|aborted|signal is aborted/i.test(detail)) {
@@ -6262,6 +6754,7 @@ export type SentimentProfile = {
   negativeCount: number;
   neutralCount: number;
   positiveCount: number;
+  lastCapturedAt?: string | null;
   topNegativeSources: { source: string; count: number }[];
   topSources: { source: string; count: number }[];
 };
@@ -6273,6 +6766,11 @@ export type SentimentRefreshResult = {
   negativeCount: number;
   neutralCount: number;
   positiveCount: number;
+  themesRecomputeNote?: string | null;
+  auditRecomputeNote?: string | null;
+  queryStrategyPath?: string;
+  queryCount?: number;
+  signalsHealth?: unknown;
 };
 
 export async function refreshSentiment(payload: {
@@ -6525,7 +7023,11 @@ export async function recomputeBrandAudit(payload: {
 // P13-D 品牌镜子 (brand mirror) - 后端 LLM 画像快照
 // ──────────────────────────────────────────────────────────
 
-import type { BrandMirrorSnapshot } from '../../shared/types';
+import type {
+  BrandMirrorSnapshot,
+  OfficialChannel,
+  OfficialChannelCollection,
+} from '../../shared/types';
 
 export async function fetchBrandMirrorSnapshot(clientId: string) {
   return request<{ snapshot: BrandMirrorSnapshot | null }>(
@@ -6537,6 +7039,66 @@ export async function triggerBrandMirrorAnalysis(clientId: string) {
   return request<BrandMirrorSnapshot & { snapshotId: string; clientId: string }>(
     '/api/v1/intelligence/brand-mirror/analyze',
     { method: 'POST', body: JSON.stringify({ clientId }) },
+    { disableRetries: true },
+  );
+}
+
+export async function fetchOfficialChannels(clientId: string) {
+  return request<OfficialChannelCollection>(
+    `/api/v1/intelligence/brand-mirror/official-channels?clientId=${encodeURIComponent(clientId)}`,
+  );
+}
+
+export async function updateOfficialChannels(
+  clientId: string,
+  expectedRevision: number,
+  channels: OfficialChannel[],
+) {
+  return request<OfficialChannelCollection>(
+    '/api/v1/intelligence/brand-mirror/official-channels',
+    {
+      method: 'PUT',
+      body: JSON.stringify({ clientId, expectedRevision, channels }),
+    },
+  );
+}
+
+export type BrandMirrorCrawlStatus = {
+  jobId: string;
+  clientId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
+  totalItems: number;
+  processedItems: number;
+  lastError: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string;
+};
+
+export async function triggerBrandMirrorCrawl(clientId: string) {
+  return request<{
+    jobId: string;
+    clientId: string;
+    seedUrls: string[];
+    seedCount: number;
+    maxPages: number;
+    maxDepth: number;
+    status: 'queued';
+  }>(
+    '/api/v1/intelligence/brand-mirror/crawl',
+    { method: 'POST', body: JSON.stringify({ clientId }) },
+  );
+}
+
+export async function fetchBrandMirrorCrawlStatus(jobId: string) {
+  return request<BrandMirrorCrawlStatus>(
+    `/api/v1/intelligence/brand-mirror/crawl/${encodeURIComponent(jobId)}`,
+  );
+}
+
+export async function fetchLatestBrandMirrorCrawlStatus(clientId: string) {
+  return request<{ job: BrandMirrorCrawlStatus | null }>(
+    `/api/v1/intelligence/brand-mirror/crawl/latest?clientId=${encodeURIComponent(clientId)}`,
   );
 }
 
@@ -6560,11 +7122,26 @@ export async function triggerBrandStrategyExtraction(clientId: string) {
 /** 用户手动编辑 LLM 抽取的战略主张 + 方法学 (200 字以内). 不影响 stakeholders / sources / hash. */
 export async function updateBrandStrategyExtract(
   clientId: string,
-  payload: { strategicObjective: string; methodology: string },
+  payload: {
+    strategicObjective: string;
+    methodology: string;
+    expectedRevision: number;
+  },
 ) {
   return request<{ extract: BrandStrategyExtract }>(
     '/api/v1/intelligence/brand-mirror/strategy-extract',
     { method: 'PUT', body: JSON.stringify({ clientId, ...payload }) },
+  );
+}
+
+/** 以当前可信工作空间操作者确认一版完整且未过期的战略推演树。 */
+export async function confirmBrandStrategyExtract(
+  clientId: string,
+  expectedRevision: number,
+) {
+  return request<{ extract: BrandStrategyExtract }>(
+    '/api/v1/intelligence/brand-mirror/strategy-extract/confirm',
+    { method: 'POST', body: JSON.stringify({ clientId, expectedRevision }) },
   );
 }
 
@@ -6584,6 +7161,8 @@ export type LocalAiHealthRecord = {
   on_ac_power: boolean;
   memory_pressure: 'normal' | 'warn' | 'critical' | 'unknown';
   ollama_reachable: boolean;
+  parse_model_mode: 'online' | 'local';
+  ollama_required: boolean;
   in_run_window: boolean;
   enabled: boolean;
   paused: boolean;
@@ -6620,6 +7199,7 @@ export type LocalAiRunNowResponse = {
   failed: number;
   skipped: number;
   status: string;
+  failure_reason?: string | null;
   governor_reason?: string;
   governor_retry_after?: number;
 };
@@ -6925,8 +7505,16 @@ export async function getSmartImportPreview(sessionId: string): Promise<SmartImp
   return request<SmartImportPreviewPlan>(`/api/v1/smart-import/sessions/${sessionId}/preview`);
 }
 
-export async function commitSmartImportSession(sessionId: string): Promise<{ ok: boolean; stats: SmartImportCommitStats }> {
-  return request<{ ok: boolean; stats: SmartImportCommitStats }>(
+export interface SmartImportCommitResult {
+  ok: boolean;
+  committed?: boolean;
+  postprocessStatus?: 'not_required' | 'queued' | 'completed';
+  message?: string;
+  stats: SmartImportCommitStats;
+}
+
+export async function commitSmartImportSession(sessionId: string): Promise<SmartImportCommitResult> {
+  return request<SmartImportCommitResult>(
     `/api/v1/smart-import/sessions/${sessionId}/commit`,
     { method: 'POST' },
   );

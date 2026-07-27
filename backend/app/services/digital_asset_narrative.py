@@ -1,3 +1,11 @@
+"""数字资产叙事生成卫星及其精确依赖快照。
+
+叙事只是在当前授权资料和正式事实之上的可重建生成物，不是客观事实。生成前必须冻结
+客户、组织、沙箱和每项依赖版本；读取时由统一派生投影权威重新核验，任一来源撤销或
+版本变化都要失败关闭。旧助手抽取事实由 ``memory_fact_authority`` 统一排除，不能通过
+叙事层重新包装成“已确认背景”。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +17,24 @@ from uuid import uuid4
 
 from app.db import Database, from_json, to_json
 from app.models import DigitalAssetClientDetailRecord, DigitalAssetNarrativeRecord
-from app.services.digital_asset_center import build_client_digital_assets
+from app.services.derived_projection_access import (
+    DIGITAL_ASSET_NARRATIVE,
+    ProjectionDependency,
+    authorize_derived_projection,
+    list_authorized_client_dna_rows,
+    replace_projection_dependencies_in_transaction,
+)
+from app.services.digital_asset_center import (
+    AuthorizedAssetDocumentScope,
+    _authorized_evidence_card_ids,
+    _authorized_judgment_version_rows,
+    _authorized_open_question_rows,
+    _authorized_theme_cluster_rows,
+    build_client_digital_assets,
+    get_authorized_asset_document_scope,
+)
+from app.services.memory_foundation import refresh_organization_notebook_snapshot
+from app.services.memory_fact_authority import formal_memory_fact_source_predicate
 
 
 NOISE_PATTERN = re.compile(
@@ -93,11 +118,23 @@ def _safe_rows(db: Database, query: str, params: tuple[object, ...]) -> list[dic
         return []
 
 
+def _derived_analysis_readable(db: Database, *, client_id: str, run_id: object) -> bool:
+    authorization = authorize_derived_projection(
+        db,
+        projection_type="client_analysis_run",
+        projection_id=str(run_id or ""),
+        client_id=client_id,
+    )
+    return authorization.allowed or authorization.reason == "legacy_projection_unverified"
+
+
 CLIENT_TASK_WHERE = """
 FROM tasks t
 LEFT JOIN event_lines e ON t.event_line_id = e.id
 WHERE (e.primary_client_id = ? OR (t.source_type = 'client' AND t.source_id = ?))
   AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+  AND COALESCE(t.sandbox_id, '') = ?
+  AND COALESCE(t.organization_id, '') = ?
 """
 
 
@@ -119,17 +156,25 @@ def _content_is_noise(*parts: object) -> bool:
     return bool(NOISE_PATTERN.search(" ".join(str(part or "") for part in parts)))
 
 
-def _build_selected_materials(db: Database, client_id: str) -> tuple[list[dict[str, object]], int]:
+def _build_selected_materials(
+    db: Database,
+    client_id: str,
+    document_scope: AuthorizedAssetDocumentScope,
+) -> tuple[list[dict[str, object]], int]:
+    if not document_scope.v2_document_ids:
+        return [], 0
+    placeholders = ",".join("?" for _ in document_scope.v2_document_ids)
     rows = _safe_rows(
         db,
-        """
+        f"""
         SELECT file_name, material_layer, visible_category, secondary_category, parse_status,
                COALESCE(NULLIF(markdown_content,''), NULLIF(preview_text,''), NULLIF(doc_index_text,''), '') AS content,
                updated_at
         FROM v2_documents
         WHERE client_id = ?
+          AND id IN ({placeholders})
         """,
-        (client_id,),
+        (client_id, *document_scope.v2_document_ids),
     )
     selected: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -198,6 +243,151 @@ def _build_quality_warnings(
     return warnings
 
 
+def _collect_projection_entity_dependencies(
+    db: Database,
+    client_id: str,
+    document_scope: AuthorizedAssetDocumentScope,
+) -> list[ProjectionDependency]:
+    """Capture every stable object that can influence the persisted narrative."""
+
+    dependencies: list[ProjectionDependency] = []
+
+    def add_rows(dependency_type: str, rows: list[Any], id_key: str = "id") -> None:
+        dependencies.extend(
+            ProjectionDependency(
+                dependency_type,
+                str(row[id_key] or "").strip(),
+                str(row["updated_at"] or ""),
+            )
+            for row in rows
+            if str(row[id_key] or "").strip()
+        )
+
+    add_rows(
+        "client",
+        db.fetchall("SELECT id, updated_at FROM clients WHERE id = ?", (client_id,)),
+    )
+    if document_scope.v2_document_ids:
+        placeholders = ",".join("?" for _ in document_scope.v2_document_ids)
+        add_rows(
+            "v2_document",
+            db.fetchall(
+                f"""SELECT id, updated_at FROM v2_documents
+                    WHERE client_id = ? AND id IN ({placeholders})""",
+                (client_id, *document_scope.v2_document_ids),
+            ),
+        )
+    if document_scope.document_ids:
+        placeholders = ",".join("?" for _ in document_scope.document_ids)
+        knowledge_rows = db.fetchall(
+            f"""SELECT id, updated_at FROM knowledge_documents
+                WHERE client_id = ? AND document_id IN ({placeholders})
+                  AND COALESCE(lifecycle_status, 'active') = 'active'""",
+            (client_id, *document_scope.document_ids),
+        )
+        add_rows("knowledge_document", knowledge_rows)
+        knowledge_ids = tuple(str(row["id"] or "") for row in knowledge_rows)
+        if knowledge_ids:
+            knowledge_placeholders = ",".join("?" for _ in knowledge_ids)
+            add_rows(
+                "document_card",
+                db.fetchall(
+                    f"""SELECT id, updated_at FROM document_cards
+                        WHERE knowledge_document_id IN ({knowledge_placeholders})""",
+                    knowledge_ids,
+                ),
+            )
+    memory_rows = db.fetchall(
+        f"""
+        SELECT id, source_type, source_id, updated_at
+        FROM memory_facts
+        WHERE scope_type = 'client' AND scope_id = ?
+          AND {formal_memory_fact_source_predicate()}
+          AND COALESCE(sandbox_id, '') = ?
+          AND COALESCE(organization_id, '') = ?
+          AND visibility_scope = 'project_public'
+          AND content_domain = 'work'
+          AND lifecycle_status = 'active'
+          AND COALESCE(valid_to, '') = ''
+        """,
+        (client_id, document_scope.sandbox_id, document_scope.organization_id),
+    )
+    eligible_sources = set(document_scope.source_registry_ids)
+    add_rows(
+        "memory_fact",
+        [
+            row
+            for row in memory_rows
+            if str(row["source_type"] or "") != "document"
+            or str(row["source_id"] or "") in eligible_sources
+        ],
+    )
+    add_rows(
+        "event_line",
+        db.fetchall(
+            """SELECT id, updated_at FROM event_lines
+               WHERE primary_client_id = ?
+                 AND COALESCE(sandbox_id, '') = ?
+                 AND COALESCE(organization_id, '') = ?""",
+            (client_id, document_scope.sandbox_id, document_scope.organization_id),
+        ),
+    )
+    add_rows(
+        "meeting",
+        db.fetchall("SELECT id, updated_at FROM meetings WHERE client_id = ?", (client_id,)),
+    )
+    add_rows(
+        "task",
+        db.fetchall(
+            f"""
+            SELECT t.id, t.updated_at
+            FROM tasks t LEFT JOIN event_lines e ON e.id = t.event_line_id
+            WHERE COALESCE(t.sandbox_id, '') = ?
+              AND COALESCE(t.organization_id, '') = ?
+              AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+              AND (e.primary_client_id = ? OR (t.source_type = 'client' AND t.source_id = ?))
+            """,
+            (
+                document_scope.sandbox_id,
+                document_scope.organization_id,
+                client_id,
+                client_id,
+            ),
+        ),
+    )
+    authorized_evidence_ids = _authorized_evidence_card_ids(db, client_id, document_scope)
+    if authorized_evidence_ids:
+        placeholders = ",".join("?" for _ in authorized_evidence_ids)
+        add_rows(
+            "evidence_card",
+            db.fetchall(
+                f"SELECT id, updated_at FROM evidence_cards WHERE client_id = ? AND id IN ({placeholders})",
+                (client_id, *sorted(authorized_evidence_ids)),
+            ),
+        )
+    add_rows("theme_cluster", _authorized_theme_cluster_rows(db, client_id, authorized_evidence_ids, limit=500))
+    add_rows("open_question", _authorized_open_question_rows(db, client_id, authorized_evidence_ids, limit=500))
+    add_rows("judgment_version", _authorized_judgment_version_rows(db, client_id, authorized_evidence_ids, limit=500))
+    add_rows(
+        "analysis_run",
+        [
+            row
+            for row in db.fetchall(
+                "SELECT id, updated_at FROM client_analysis_runs WHERE client_id = ? AND status IN ('succeeded','completed','done')",
+                (client_id,),
+            )
+            if _derived_analysis_readable(db, client_id=client_id, run_id=row["id"])
+        ],
+    )
+    authorized_dna_rows = list_authorized_client_dna_rows(db, client_id)
+    add_rows(
+        "client_dna_document",
+        authorized_dna_rows,
+        id_key="module_key",
+    )
+    return dependencies
+
+
 def build_digital_asset_narrative_context(
     db: Database,
     client_id: str,
@@ -206,44 +396,107 @@ def build_digital_asset_narrative_context(
     client_row = db.fetchone("SELECT id, name, stage, intro FROM clients WHERE id = ?", (client_id,))
     if client_row is None:
         raise ValueError("Client not found")
+    # The notebook is a derived projection, not an authority. Reconcile every
+    # document-backed fact against the current source registry before any
+    # digital-asset consumer can read it. This prevents a revoked/deleted
+    # source from surviving through an otherwise valid historical snapshot.
+    refresh_organization_notebook_snapshot(db, client_id)
     detail = detail or build_client_digital_assets(db, client_id)
+    document_scope = get_authorized_asset_document_scope(db, client_id)
+    authorized_dna_rows = list_authorized_client_dna_rows(db, client_id)
+    entity_dependencies = _collect_projection_entity_dependencies(
+        db,
+        client_id,
+        document_scope,
+    )
+    authorized_evidence_ids = _authorized_evidence_card_ids(db, client_id, document_scope)
+    v2_placeholders = ",".join("?" for _ in document_scope.v2_document_ids)
+    document_placeholders = ",".join("?" for _ in document_scope.document_ids)
+
+    def _authorized_v2_count(status: str) -> int:
+        if not document_scope.v2_document_ids:
+            return 0
+        return _safe_count(
+            db,
+            f"""SELECT COUNT(1) AS count FROM v2_documents
+                WHERE client_id = ? AND id IN ({v2_placeholders}) AND parse_status = ?""",
+            (client_id, *document_scope.v2_document_ids, status),
+        )
+
     counts = {
-        "documents": _safe_count(db, "SELECT COUNT(1) AS count FROM documents WHERE client_id = ?", (client_id,)),
-        "v2Documents": _safe_count(db, "SELECT COUNT(1) AS count FROM v2_documents WHERE client_id = ?", (client_id,)),
-        "v2Ready": _safe_count(db, "SELECT COUNT(1) AS count FROM v2_documents WHERE client_id = ? AND parse_status = 'ready'", (client_id,)),
-        "v2PartialReady": _safe_count(db, "SELECT COUNT(1) AS count FROM v2_documents WHERE client_id = ? AND parse_status = 'partial_ready'", (client_id,)),
-        "v2Failed": _safe_count(db, "SELECT COUNT(1) AS count FROM v2_documents WHERE client_id = ? AND parse_status = 'failed'", (client_id,)),
-        "dnaDocuments": _safe_count(db, "SELECT COUNT(1) AS count FROM client_dna_documents WHERE client_id = ?", (client_id,)),
-        "eventLines": _safe_count(db, "SELECT COUNT(1) AS count FROM event_lines WHERE primary_client_id = ?", (client_id,)),
+        "documents": len(document_scope.document_ids),
+        "v2Documents": len(document_scope.v2_document_ids),
+        "v2Ready": _authorized_v2_count("ready"),
+        "v2PartialReady": _authorized_v2_count("partial_ready"),
+        "v2Failed": _authorized_v2_count("failed"),
+        "dnaDocuments": len(authorized_dna_rows),
+        "eventLines": _safe_count(
+            db,
+            """SELECT COUNT(1) AS count FROM event_lines
+               WHERE primary_client_id = ?
+                 AND COALESCE(sandbox_id, '') = ?
+                 AND COALESCE(organization_id, '') = ?""",
+            (client_id, document_scope.sandbox_id, document_scope.organization_id),
+        ),
         "meetings": _safe_count(db, "SELECT COUNT(1) AS count FROM meetings WHERE client_id = ?", (client_id,)),
-        "tasks": _safe_count(db, "SELECT COUNT(1) AS count " + CLIENT_TASK_WHERE, (client_id, client_id)),
-        "evidenceCards": _safe_count(db, "SELECT COUNT(1) AS count FROM evidence_cards WHERE client_id = ?", (client_id,)),
-        "themeClusters": _safe_count(db, "SELECT COUNT(1) AS count FROM theme_clusters WHERE client_id = ?", (client_id,)),
-        "openQuestions": _safe_count(db, "SELECT COUNT(1) AS count FROM open_questions WHERE client_id = ?", (client_id,)),
-        "judgmentVersions": _safe_count(db, "SELECT COUNT(1) AS count FROM judgment_versions WHERE client_id = ?", (client_id,)),
+        "tasks": _safe_count(
+            db,
+            "SELECT COUNT(1) AS count " + CLIENT_TASK_WHERE,
+            (client_id, client_id, document_scope.sandbox_id, document_scope.organization_id),
+        ),
+        "evidenceCards": len(authorized_evidence_ids),
+        "themeClusters": len(_authorized_theme_cluster_rows(db, client_id, authorized_evidence_ids)),
+        "openQuestions": len(_authorized_open_question_rows(db, client_id, authorized_evidence_ids)),
+        "judgmentVersions": len(_authorized_judgment_version_rows(db, client_id, authorized_evidence_ids)),
         "clientAnalysisRuns": _safe_count(db, "SELECT COUNT(1) AS count FROM client_analysis_runs WHERE client_id = ?", (client_id,)),
     }
-    category_breakdown = _safe_rows(
-        db,
-        """
-        SELECT visible_category, secondary_category, parse_status, COUNT(1) AS count
-        FROM v2_documents
-        WHERE client_id = ?
-        GROUP BY visible_category, secondary_category, parse_status
-        ORDER BY count DESC
-        LIMIT 12
-        """,
-        (client_id,),
+    category_breakdown = (
+        _safe_rows(
+            db,
+            f"""
+            SELECT visible_category, secondary_category, parse_status, COUNT(1) AS count
+            FROM v2_documents
+            WHERE client_id = ? AND id IN ({v2_placeholders})
+            GROUP BY visible_category, secondary_category, parse_status
+            ORDER BY count DESC
+            LIMIT 12
+            """,
+            (client_id, *document_scope.v2_document_ids),
+        )
+        if document_scope.v2_document_ids
+        else []
     )
-    all_v2 = _safe_rows(db, "SELECT file_name, preview_text, doc_index_text, markdown_content FROM v2_documents WHERE client_id = ?", (client_id,))
-    all_documents = _safe_rows(db, "SELECT title, excerpt FROM documents WHERE client_id = ?", (client_id,))
-    all_tasks = _safe_rows(db, "SELECT t.title, t.description " + CLIENT_TASK_WHERE, (client_id, client_id))
+    all_v2 = (
+        _safe_rows(
+            db,
+            f"""SELECT file_name, preview_text, doc_index_text, markdown_content
+                FROM v2_documents WHERE client_id = ? AND id IN ({v2_placeholders})""",
+            (client_id, *document_scope.v2_document_ids),
+        )
+        if document_scope.v2_document_ids
+        else []
+    )
+    all_documents = (
+        _safe_rows(
+            db,
+            f"""SELECT title, excerpt FROM documents
+                WHERE client_id = ? AND id IN ({document_placeholders})""",
+            (client_id, *document_scope.document_ids),
+        )
+        if document_scope.document_ids
+        else []
+    )
+    all_tasks = _safe_rows(
+        db,
+        "SELECT t.title, t.description " + CLIENT_TASK_WHERE,
+        (client_id, client_id, document_scope.sandbox_id, document_scope.organization_id),
+    )
     noise_counts = {
         "v2DocumentsNoise": sum(1 for row in all_v2 if _content_is_noise(row.get("file_name"), row.get("preview_text"), row.get("doc_index_text"), row.get("markdown_content"))),
         "documentsNoise": sum(1 for row in all_documents if _content_is_noise(row.get("title"), row.get("excerpt"))),
         "tasksNoise": sum(1 for row in all_tasks if _content_is_noise(row.get("title"), row.get("description"))),
     }
-    selected_materials, duplicate_count = _build_selected_materials(db, client_id)
+    selected_materials, duplicate_count = _build_selected_materials(db, client_id, document_scope)
     dna_documents = [
         {
             "moduleKey": str(row.get("module_key") or ""),
@@ -252,16 +505,7 @@ def build_digital_asset_narrative_context(
             "text": _trim(row.get("normalized_text"), 3600),
             "updatedAt": str(row.get("updated_at") or ""),
         }
-        for row in _safe_rows(
-            db,
-            """
-            SELECT module_key, title, summary, normalized_text, updated_at
-            FROM client_dna_documents
-            WHERE client_id = ?
-            ORDER BY updated_at DESC
-            """,
-            (client_id,),
-        )
+        for row in authorized_dna_rows
     ]
     generation_dna_documents = [item for item in dna_documents if not _content_is_prompt_like(item.get("summary"), item.get("text"))]
     event_lines = [
@@ -283,10 +527,12 @@ def build_digital_asset_narrative_context(
             SELECT name, status, stage, summary, intent, current_blocker, recent_decision, next_step, evidence_count, updated_at
             FROM event_lines
             WHERE primary_client_id = ?
+              AND COALESCE(sandbox_id, '') = ?
+              AND COALESCE(organization_id, '') = ?
             ORDER BY updated_at DESC
             LIMIT 6
             """,
-            (client_id,),
+            (client_id, document_scope.sandbox_id, document_scope.organization_id),
         )
     ]
     tasks = [
@@ -306,10 +552,12 @@ def build_digital_asset_narrative_context(
             LEFT JOIN event_lines e ON t.event_line_id = e.id
             WHERE (e.primary_client_id = ? OR (t.source_type = 'client' AND t.source_id = ?))
               AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+              AND COALESCE(t.sandbox_id, '') = ?
+              AND COALESCE(t.organization_id, '') = ?
             ORDER BY t.updated_at DESC
             LIMIT 8
             """,
-            (client_id, client_id),
+            (client_id, client_id, document_scope.sandbox_id, document_scope.organization_id),
         )
         if not _content_is_noise(row.get("title"), row.get("description"))
     ]
@@ -344,17 +592,7 @@ def build_digital_asset_narrative_context(
             "qualityTier": str(row.get("quality_tier") or ""),
             "updatedAt": str(row.get("updated_at") or ""),
         }
-        for row in _safe_rows(
-            db,
-            """
-            SELECT topic, status, summary, risk_level, confidence, quality_tier, updated_at
-            FROM judgment_versions
-            WHERE client_id = ?
-            ORDER BY updated_at DESC
-            LIMIT 6
-            """,
-            (client_id,),
-        )
+        for row in (dict(item) for item in _authorized_judgment_version_rows(db, client_id, authorized_evidence_ids, limit=6))
         if not _content_is_noise(row.get("topic"), row.get("summary"))
     ]
     recent_analyses = [
@@ -368,7 +606,7 @@ def build_digital_asset_narrative_context(
         for row in _safe_rows(
             db,
             """
-            SELECT question, status, answer_mode, long_answer, structured_summary_json, updated_at
+            SELECT id, question, status, answer_mode, long_answer, structured_summary_json, updated_at
             FROM client_analysis_runs
             WHERE client_id = ? AND status IN ('succeeded', 'completed', 'done')
             ORDER BY updated_at DESC
@@ -376,7 +614,8 @@ def build_digital_asset_narrative_context(
             """,
             (client_id,),
         )
-        if not _content_is_noise(row.get("question"), row.get("long_answer"), row.get("structured_summary_json"))
+        if _derived_analysis_readable(db, client_id=client_id, run_id=row.get("id"))
+        and not _content_is_noise(row.get("question"), row.get("long_answer"), row.get("structured_summary_json"))
     ]
     notebook = _safe_rows(
         db,
@@ -464,6 +703,19 @@ def build_digital_asset_narrative_context(
             "organizationNotebook": organization_notebook,
             "digitalAssetSummary": digital_asset_summary,
         },
+        # Internal authorization evidence.  It is used for the persisted
+        # dependency snapshot and deliberately removed from the model prompt.
+        "_authorizedSandboxId": document_scope.sandbox_id,
+        "_authorizedOrganizationId": document_scope.organization_id,
+        "_sourceRegistryDependencies": list(document_scope.source_registry_ids),
+        "_entityDependencies": [
+            {
+                "type": item.dependency_type,
+                "id": item.dependency_id,
+                "version": item.dependency_version,
+            }
+            for item in entity_dependencies
+        ],
     }
     fingerprint_payload = {
         "client": context["client"],
@@ -475,6 +727,11 @@ def build_digital_asset_narrative_context(
         ],
         "tasks": [(item.get("title"), item.get("updatedAt"), item.get("description")) for item in tasks],
         "judgments": [(item.get("topic"), item.get("updatedAt"), item.get("summary")) for item in judgment_versions],
+        "sourceRegistryDependencies": list(document_scope.source_registry_ids),
+        "entityDependencies": [
+            (item.dependency_type, item.dependency_id, item.dependency_version)
+            for item in entity_dependencies
+        ],
     }
     context["sourceFingerprint"] = _hash_payload(fingerprint_payload)
     return context
@@ -498,17 +755,28 @@ def _row_to_narrative(row: Any) -> DigitalAssetNarrativeRecord:
 
 
 def get_latest_digital_asset_narrative(db: Database, client_id: str) -> DigitalAssetNarrativeRecord | None:
-    row = db.fetchone(
-        """
-        SELECT *
-        FROM digital_asset_narrative_snapshots
-        WHERE client_id = ? AND failure_reason = '' AND content_markdown != ''
-        ORDER BY generated_at DESC
-        LIMIT 1
-        """,
-        (client_id,),
+    try:
+        row = db.fetchone(
+            """
+            SELECT *
+            FROM digital_asset_narrative_snapshots
+            WHERE client_id = ? AND failure_reason = '' AND content_markdown != ''
+            ORDER BY generated_at DESC
+            LIMIT 1
+            """,
+            (client_id,),
+        )
+    except Exception:
+        return None
+    if row is None:
+        return None
+    authorization = authorize_derived_projection(
+        db,
+        projection_type=DIGITAL_ASSET_NARRATIVE,
+        projection_id=str(row["id"] or ""),
+        client_id=client_id,
     )
-    return _row_to_narrative(row) if row is not None else None
+    return _row_to_narrative(row) if authorization.allowed else None
 
 
 def _content_quality_violations(content: str) -> list[str]:
@@ -553,34 +821,53 @@ def _save_narrative_snapshot(
     raw_output: str,
     provider: str,
     model: str,
+    sandbox_id: str,
+    organization_id: str,
+    source_dependencies: list[str],
+    entity_dependencies: list[ProjectionDependency],
     failure_reason: str = "",
 ) -> DigitalAssetNarrativeRecord:
     now = _now_iso()
     snapshot_id = "dan_" + uuid4().hex[:24]
-    db.execute(
-        """
-        INSERT INTO digital_asset_narrative_snapshots(
-            id, client_id, source_fingerprint, content_markdown, material_audit_json,
-            quality_warnings_json, raw_output, provider, model, generated_at,
-            failure_reason, created_at, updated_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            snapshot_id,
-            client_id,
-            source_fingerprint,
-            content_markdown,
-            to_json(material_audit),
-            to_json(quality_warnings),
-            raw_output,
-            provider,
-            model,
-            now,
-            failure_reason,
-            now,
-            now,
-        ),
-    )
+    def _write(conn: Any) -> None:
+        conn.execute(
+            """
+            INSERT INTO digital_asset_narrative_snapshots(
+                id, client_id, source_fingerprint, content_markdown, material_audit_json,
+                quality_warnings_json, raw_output, provider, model, generated_at,
+                failure_reason, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snapshot_id,
+                client_id,
+                source_fingerprint,
+                content_markdown,
+                to_json(material_audit),
+                to_json(quality_warnings),
+                raw_output,
+                provider,
+                model,
+                now,
+                failure_reason,
+                now,
+                now,
+            ),
+        )
+        replace_projection_dependencies_in_transaction(
+            db,
+            conn,
+            projection_type=DIGITAL_ASSET_NARRATIVE,
+            projection_id=snapshot_id,
+            client_id=client_id,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+            authorized_at=now,
+            source_dependencies=source_dependencies,
+            entity_dependencies=entity_dependencies,
+        )
+
+    db.run_in_transaction(_write)
     row = db.fetchone("SELECT * FROM digital_asset_narrative_snapshots WHERE id = ?", (snapshot_id,))
     if row is None:
         raise RuntimeError("Digital asset narrative snapshot was not saved")
@@ -594,6 +881,27 @@ def refresh_digital_asset_narrative(db: Database, ai_service: object, client_id:
     material_audit = context.get("materialAudit") if isinstance(context.get("materialAudit"), dict) else {}
     material_audit = material_audit if isinstance(material_audit, dict) else {}
     quality_warnings = [str(item) for item in material_audit.get("qualityWarnings", [])] if isinstance(material_audit.get("qualityWarnings"), list) else []
+    sandbox_id = str(context.get("_authorizedSandboxId") or "")
+    organization_id = str(context.get("_authorizedOrganizationId") or "")
+    raw_dependencies = context.get("_sourceRegistryDependencies")
+    source_dependencies = (
+        [str(value) for value in raw_dependencies]
+        if isinstance(raw_dependencies, list)
+        else []
+    )
+    raw_entity_dependencies = context.get("_entityDependencies")
+    entity_dependencies = [
+        ProjectionDependency(
+            str(item.get("type") or ""),
+            str(item.get("id") or ""),
+            str(item.get("version") or ""),
+        )
+        for item in raw_entity_dependencies
+        if isinstance(item, dict)
+    ] if isinstance(raw_entity_dependencies, list) else []
+    generation_context = {
+        key: value for key, value in context.items() if not str(key).startswith("_")
+    }
     provider, model = _ai_health(ai_service)
     system_instruction = (
         "你是益语智库的客户资料分析顾问。请基于真实数据中心资料生成数字资产中心详情页文案。"
@@ -612,7 +920,7 @@ def refresh_digital_asset_narrative(db: Database, ai_service: object, client_id:
         "## 现在还不能确定什么\n"
         "## 接下来建议先整理什么\n\n"
         "要求：内容要直白、可展示、可追责；不要解释生成过程；不要把 documents 和 v2Documents 相加成“有效资料总数”。\n\n"
-        f"真实资料包：\n{json.dumps(context, ensure_ascii=False, default=str)}"
+        f"真实资料包：\n{json.dumps(generation_context, ensure_ascii=False, default=str)}"
     )
     raw_output = _generate_with_ai(ai_service, prompt=generation_prompt, system_instruction=system_instruction, max_tokens=3200, timeout_seconds=160.0)
     calibration_prompt = (
@@ -641,6 +949,10 @@ def refresh_digital_asset_narrative(db: Database, ai_service: object, client_id:
             raw_output=f"{raw_output}\n\n--- calibrated ---\n{final_content}",
             provider=provider,
             model=model,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+            source_dependencies=source_dependencies,
+            entity_dependencies=entity_dependencies,
             failure_reason=failure_reason,
         )
         raise DigitalAssetNarrativeQualityError(failure_reason)
@@ -654,4 +966,8 @@ def refresh_digital_asset_narrative(db: Database, ai_service: object, client_id:
         raw_output=f"{raw_output}\n\n--- calibrated ---\n{final_content}",
         provider=provider,
         model=model,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+        source_dependencies=source_dependencies,
+        entity_dependencies=entity_dependencies,
     )

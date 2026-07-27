@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "kind": "yiyu.cycle004-run004-docqa-fixture-contract.v1",
+  "runId": "cycle004-run004",
+  "chainId": "CHAIN-P0-DOC-QA-001",
+  "fixtureId": "FIXTURE-DOCQA-SAME-NAME-V1-V2-001",
+  "evidenceTier": "T1_SYNTHETIC_DISPOSABLE_ONLY",
+  "containsRealUserData": false,
+  "externalModelUsed": false,
+  "importPath": "同名验证资料.txt",
+  "familySemanticKey": "DOCQA-FAMILY-SAME-NAME-001",
+  "documents": [
+    {
+      "fixtureVersionKey": "DOCQA-FIXTURE-V1",
+      "expectedVersion": 1,
+      "relativeStoragePath": "v1/同名验证资料.txt",
+      "sha256": "adb70d0c1ea7126bd5edd493e74e6662a16978bf44f519db7358f68d1d02883f",
+      "size": 651
+    },
+    {
+      "fixtureVersionKey": "DOCQA-FIXTURE-V2",
+      "expectedVersion": 2,
+      "relativeStoragePath": "v2/同名验证资料.txt",
+      "sha256": "b38365748cc114833057ae885fb38e04bd9a101b9a0b9dd236f5eb61a4a4cda5",
+      "size": 769
+    }
+  ],
+  "runtimeIdentityRules": {
+    "fixtureKeysAreNotAuthorityIds": true,
+    "captureFromServerReceiptOnly": true,
+    "requiredAuthorityFields": [
+      "documentId",
+      "evidenceId",
+      "sourceId",
+      "versionFamilyId",
+      "versionNumber",
+      "predecessorDocumentId"
+    ],
+    "v1PredecessorMustBeNull": true,
+    "v2MustDifferFromV1": [
+      "documentId",
+      "evidenceId",
+      "sourceId"
+    ],
+    "v2MustEqualV1": [
+      "versionFamilyId"
+    ],
+    "v2PredecessorMustEqual": "v1.documentId"
+  },
+  "acceptance": {
+    "question": "星港试验项目的当前计划日期、计划动作和负责角色分别是什么？",
+    "v1ExpectedAnswer": "2042-03-14、蓝色灯塔检查、虚构角色甲",
+    "v2ExpectedAnswer": "2042-04-22、绿色灯塔复核、虚构角色乙",
+    "v1UniqueAnchor": "ANCHOR-DOCQA-V1-BLUE-731",
+    "v2UniqueAnchor": "ANCHOR-DOCQA-V2-GREEN-731",
+    "afterV1Revocation": "V1 引用必须禁用并说明来源已撤销；V1 不得参与 V2 去重胜出。",
+    "afterV2Import": "回答必须只绑定 V2 的 document/evidence/source 身份和 V2 唯一锚点，不得引用 V1。"
+  }
+}

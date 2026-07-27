@@ -31,6 +31,7 @@ export const DEFAULT_WORKSPACE_CHAT_SMOKE_PATH = path.join(DEFAULT_RUNTIME_EVIDE
 
 export type BackendHealthPayload = {
   featureFlags?: string[];
+  dataDir?: string;
   backendBuildHash?: string;
   backendSourceHash?: string;
   backendSchemaVersion?: number;
@@ -39,6 +40,16 @@ export type BackendHealthPayload = {
   frontendRendererHash?: string | null;
   installPathStatus?: string | null;
   runtimeMode?: 'packaged' | 'dev';
+  labExperimentId?: string | null;
+  labRunNamespace?: string | null;
+  labRuntimeRunId?: string | null;
+  labRuntimeBindingSha256?: string | null;
+  labServerPid?: number | null;
+  labSpawnGenerationId?: string | null;
+  labProofChallenge?: string | null;
+  labProcessProof?: string | null;
+  labBackendPort?: number | null;
+  labFeatureSetSha256?: string | null;
 };
 
 export type AppManifestInspection = {

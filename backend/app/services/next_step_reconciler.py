@@ -312,6 +312,7 @@ def reconcile(
     existing_task_titles: Iterable[str],
     client_name: str,
     medium_candidates: list[dict] | None = None,
+    consumed_fingerprints: Iterable[str] = (),
     client_id: str | None = None,  # ★ ER v4 (5/28): 传 client_id 让 classify_direction 走 entities 查询
     db: Any | None = None,         # ★ ER v4: 传 db 让 _side_of 查 entities verified + 集中度
 ) -> dict[str, object]:
@@ -324,6 +325,11 @@ def reconcile(
        不传时退回纯字符串模式(向后兼容)。
     """
     client_tokens = frozenset(t for t in _ZH_TOKEN_RE.findall(client_name or "") if t not in _GENERIC_CLIENT)
+    consumed = frozenset(
+        str(fingerprint).strip()
+        for fingerprint in consumed_fingerprints
+        if str(fingerprint).strip()
+    )
 
     # 1) 质量门 + 主体方向
     valid: list[ReconciledItem] = []
@@ -379,12 +385,23 @@ def reconcile(
                 g.duplicate_of = rep.fingerprint
                 possible_duplicates.append(g)
 
-    # 3) 与现有任务反向比对(已进计划的不当新候选)
+    # 3) 先按完整语义组应用消费记录，再与现有任务反向比对。
+    #
+    # 消费必须发生在语义去重之后：若先按精确 fingerprint 去掉当前代表，
+    # 同组的另一条改写会在下一次刷新时被提升为新代表，造成“删除后又冒出来”。
+    active_representatives: list[ReconciledItem] = []
+    consumed_filtered = 0
+    for rep in representatives:
+        if consumed.intersection((rep.fingerprint, *rep.members)):
+            consumed_filtered += 1
+            continue
+        active_representatives.append(rep)
+
     task_sigs = [action_signature(str(t or ""), client_tokens) for t in existing_task_titles]
     task_titles = list(existing_task_titles)
     candidates: list[ReconciledItem] = []
     matched_existing = 0
-    for rep in representatives:
+    for rep in active_representatives:
         sig = action_signature(rep.text, client_tokens)
         hit = ""
         for k, tsig in enumerate(task_sigs):
@@ -402,13 +419,17 @@ def reconcile(
     # 4) medium → needs_review(仍过质量门挡碎片角色)
     for c in (medium_candidates or []):
         actor, text = str(c.get("actor") or ""), str(c.get("text") or "")
+        fingerprint = str(c.get("fingerprint") or "")
+        if fingerprint in consumed:
+            consumed_filtered += 1
+            continue
         status, reason = quality_gate(actor, text, str(c.get("rawId") or ""))
         if status == "invalid":
             invalid_count += 1
             continue
         owner_side, direction = classify_direction(actor, text, client_tokens)
         needs_review.append(ReconciledItem(
-            fingerprint=str(c.get("fingerprint") or ""), kind="meeting", actor=actor, text=text,
+            fingerprint=fingerprint, kind="meeting", actor=actor, text=text,
             due_date="", severity="low", raw_id="", owner_side=owner_side,
             action_direction=direction, quality_status="needs_review",
             reject_reason="medium 会议待办,待人确认", reconciliation_status="new_candidate",
@@ -424,6 +445,7 @@ def reconcile(
         "possible_duplicates": [d.to_item() for d in possible_duplicates],
         "needs_review": [n.to_item() for n in needs_review],
         "matched_existing_count": matched_existing,
+        "consumed_filtered_count": consumed_filtered,
         "invalid_filtered_count": invalid_count,
         "debug_summary": {
             "raw_candidates": len(raw_candidates),
@@ -431,6 +453,7 @@ def reconcile(
             "invalid_filtered": invalid_count,
             "noise_filtered": noise_count,
             "representatives": len(representatives),
+            "consumed_filtered": consumed_filtered,
             "possible_duplicates": len(possible_duplicates),
             "matched_existing": matched_existing,
             "new_candidates": len(candidates),

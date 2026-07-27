@@ -312,8 +312,12 @@ def _build_weekly_overview(
     # 机制化: 本周出现的所有客户都是"陪伴对象", 不再用客户名白名单硬编码
     client_names = _dedupe_texts([item.taskSnapshot.clientName or "" for item in items if item.taskSnapshot.clientName], limit=6)
     companion_clients = [name for name in client_names if name]
+    organization_focus_lines = _extract_quarter_goal_lines(dna_modules)
+    organization_focus = organization_focus_lines[0] if organization_focus_lines else ""
 
     focus_lines: list[str] = []
+    if organization_focus:
+        focus_lines.append("组织主线对照")
     if infra_items:
         focus_lines.append("软件底层链路修稳")
     if companion_clients:
@@ -341,6 +345,12 @@ def _build_weekly_overview(
         else:
             overview_parts.append("本周有几条情报线索已经开始接到后续咨询议题。")
 
+    if organization_focus:
+        overview_parts.append(
+            f"对照组织当前重点「{_truncate_overview_text(organization_focus, 72)}」，"
+            "本周还需要确认现有动作是否真正推进了这条主线。"
+        )
+
     review_ratio = note_items_count / max(1, len(items))
     if review_ratio < 0.3:
         overview_parts.append("当前系统可读的复盘说明仍然偏少，判断深度主要停留在任务事实和备注层。")
@@ -352,6 +362,10 @@ def _build_weekly_overview(
         next_focus.append("把客户陪伴线推进到更清楚的诊断或项目梳理结果。")
     if review_ratio < 0.3:
         next_focus.append("把本周任务复盘补进系统，让判断不只看到动作。")
+    if organization_focus:
+        next_focus.append(
+            f"围绕组织当前重点「{_truncate_overview_text(organization_focus, 52)}」收束下一步动作。"
+        )
     if not next_focus and focus_lines:
         next_focus.append("围绕本周主线做收束性推进，避免同时开太多新线。")
 
@@ -2581,6 +2595,9 @@ def build_hierarchy_report_from_analysis(
     scope_ref_id: str = "local",
 ) -> HierarchyReportRecord:
     summary_parts = [analysis.caution]
+    weekly_overview = str(getattr(analysis, "weeklyOverview", "") or "").strip()
+    if weekly_overview:
+        summary_parts.append(weekly_overview)
     event_line_summaries = list(getattr(analysis, "eventLineSummaries", []) or [])
     event_line_judgments = list(getattr(analysis, "eventLineJudgments", []) or [])
     risk_cards = list(getattr(analysis, "riskCards", []) or [])

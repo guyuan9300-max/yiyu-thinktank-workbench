@@ -102,6 +102,28 @@ export function SystemStatusPanel({
           aiRuntimeStatus.model ? ` · ${aiRuntimeStatus.model}` : ''
         }${aiRuntimeStatus.usingCachedConfig ? '\n当前使用本机已验证配置' : ''}`,
       };
+    } else if (
+      (aiRuntimeStatus?.state === 'not_ready' || aiRuntimeStatus?.state === 'error')
+      && health?.ai?.provider
+      && health.ai.provider !== 'mock'
+      && health.ai.ready
+    ) {
+      const shortName = shortAiModelLabel(
+        health.ai.provider,
+        health.ai.model,
+        health.ai.providerLabel,
+      );
+      modelRow = {
+        key: 'ai',
+        label: '大模型',
+        value: shortName,
+        tone: 'online',
+        tooltip: `${health.ai.providerLabel || health.ai.provider}${
+          health.ai.model ? ` · ${health.ai.model}` : ''
+        }\n当前本机模型可用；组织配置同步状态：${
+          aiRuntimeStatus.lastError || '待重新同步'
+        }`,
+      };
     } else if (aiRuntimeStatus?.state === 'not_ready' || aiRuntimeStatus?.state === 'error') {
       modelRow = {
         key: 'ai',

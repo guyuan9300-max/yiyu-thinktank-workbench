@@ -3,6 +3,10 @@ from __future__ import annotations
 from typing import Literal
 
 from app.models import DataCenterKernelResultRecord, WorkspaceAnswerFinalizationRecord
+from app.services.workspace_answer_safety import (
+    safe_failure_content,
+    truth_rejection_reason,
+)
 
 
 def _safe_grade(answer_quality: dict[str, object] | None) -> str:
@@ -49,6 +53,25 @@ def finalize_workspace_answer(
     official_boundary_violation = _safe_bool(answer_quality, "officialBoundaryViolation")
     candidate_boundary_violation = _safe_bool(answer_quality, "candidateAsOfficialRisk")
     missing_raw_evidence = _safe_bool(answer_quality, "missingRawEvidenceForIntent")
+    truth_rejection = truth_rejection_reason(
+        failure_reason=failure,
+        answer_quality=answer_quality,
+    )
+
+    if truth_rejection:
+        # P0 truth boundary: a retry banner must never coexist with rejected
+        # prose on the normal answer surface.
+        return WorkspaceAnswerFinalizationRecord(
+            content=safe_failure_content(truth_rejection, answer_quality),
+            answerMode="grounded_fallback",
+            failureReason=truth_rejection,
+            fallbackPresentationMode="compact_user_answer",
+            userVisibleQualityStatus="needs_retry",
+            shouldShowRetryBanner=True,
+            qualityGrade="fail",
+            internalGenerationStatus="truth_rejected",
+            notes=["truth_rejected"],
+        )
 
     notes: list[str] = []
     has_content = bool(text)

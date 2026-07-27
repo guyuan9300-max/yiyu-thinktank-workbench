@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
+from app.services.memory_foundation import create_system_clarification_record
+
 logger = logging.getLogger(__name__)
 
 
@@ -372,18 +374,29 @@ def find_candidates(
     if ref.ref_type == "amount_reference" and ref.hint_amount:
         try:
             rows = db.fetchall(
-                """SELECT id, subject_text, attribute, value_text, source_type
-                   FROM atomic_facts WHERE client_id = ? AND status = 'active'
-                     AND value_text LIKE ?""",
+                """SELECT id, subject_text, attribute, value_text, source_type,
+                          status, created_at
+                   FROM atomic_facts
+                   WHERE client_id = ?
+                     AND status IN ('active', 'superseded')
+                     AND value_text LIKE ?
+                   ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,
+                            created_at DESC""",
                 (client_id, f"%{ref.hint_amount}%"),
             )
             for r in rows[:5]:
                 d = dict(r)
                 cands.append(ResolveCandidate(
                     candidate_id=d["id"], candidate_table="atomic_facts",
-                    candidate_summary=f"{d['subject_text']}·{d['attribute']}={d['value_text']}",
+                    candidate_summary=(
+                        f"{'当前事实' if d['status'] == 'active' else '历史事实（已被替代）'} · "
+                        f"{d['subject_text']}·{d['attribute']}={d['value_text']}"
+                    ),
                     match_score=0.6,
-                    match_reasons=[f"value 含 {ref.hint_amount}"],
+                    match_reasons=[
+                        f"value 含 {ref.hint_amount}",
+                        f"事实状态={d['status']}",
+                    ],
                 ))
         except Exception:
             pass
@@ -392,9 +405,12 @@ def find_candidates(
     if ref.ref_type == "person_reference":
         try:
             rows = db.fetchall(
-                """SELECT id, subject_text, attribute, value_text
-                   FROM atomic_facts WHERE client_id = ? AND status = 'active'
+                """SELECT id, subject_text, attribute, value_text, status, created_at
+                   FROM atomic_facts WHERE client_id = ?
+                     AND status IN ('active', 'superseded')
                      AND subject_text LIKE ?
+                   ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,
+                            created_at DESC
                    LIMIT 5""",
                 (client_id, f"%{ref.ref_text[:8]}%"),
             )
@@ -402,9 +418,15 @@ def find_candidates(
                 d = dict(r)
                 cands.append(ResolveCandidate(
                     candidate_id=d["id"], candidate_table="atomic_facts",
-                    candidate_summary=f"{d['subject_text']}·{d['attribute']}={d['value_text']}",
+                    candidate_summary=(
+                        f"{'当前事实' if d['status'] == 'active' else '历史事实（已被替代）'} · "
+                        f"{d['subject_text']}·{d['attribute']}={d['value_text']}"
+                    ),
                     match_score=0.7,
-                    match_reasons=[f"subject 含 {ref.ref_text[:8]}"],
+                    match_reasons=[
+                        f"subject 含 {ref.ref_text[:8]}",
+                        f"事实状态={d['status']}",
+                    ],
                 ))
         except Exception:
             pass
@@ -479,32 +501,27 @@ def resolve_review_references(
         clar_id = None
         if r.needs_clarification:
             # 写 clarification
-            clar_id = f"clar_hrl_{uuid.uuid4().hex[:20]}"
             try:
-                now = _now_iso()
-                db.execute(
-                    """INSERT INTO clarification_records (
-                        id, scope_type, scope_id, slot_key, question, status,
-                        write_scope_json, resolved_fact_ids_json, reusable,
-                        created_at, updated_at
-                    ) VALUES (?, 'client', ?, ?, ?, 'pending', ?, '[]', 0, ?, ?)""",
-                    (
-                        clar_id, client_id,
-                        f"hist_ref/{r.ref.ref_type}/{ref.ref_text[:30]}",
-                        r.clarification_question,
-                        json.dumps({
-                            "source_doc_type": source_doc_type,
-                            "ref_text": ref.ref_text,
-                            "ref_type": ref.ref_type,
-                            "candidates": [
-                                {"id": c.candidate_id, "table": c.candidate_table,
-                                 "summary": c.candidate_summary, "score": c.match_score}
-                                for c in r.candidates
-                            ],
-                        }, ensure_ascii=False),
-                        now, now,
-                    ),
+                record = create_system_clarification_record(
+                    db,
+                    scope_type="client",
+                    scope_id=client_id,
+                    slot_key=f"hist_ref/{r.ref.ref_type}/{ref.ref_text[:30]}",
+                    question=r.clarification_question,
+                    producer="historical_material_resolver",
+                    producer_context={
+                        "source_doc_type": source_doc_type,
+                        "ref_text": ref.ref_text,
+                        "ref_type": ref.ref_type,
+                        "candidates": [
+                            {"id": c.candidate_id, "table": c.candidate_table,
+                             "summary": c.candidate_summary, "score": c.match_score}
+                            for c in r.candidates
+                        ],
+                    },
+                    reusable=False,
                 )
+                clar_id = record.id
                 written_clarifications += 1
             except Exception as exc:
                 logger.warning("write clarification failed: %s", exc)

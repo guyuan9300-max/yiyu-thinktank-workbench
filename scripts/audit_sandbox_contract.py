@@ -71,6 +71,10 @@ INHERITED_SCOPE_TABLES = {
     "client_folders": "client_id -> clients.sandbox_id",
     "client_glossary": "client_id -> clients.sandbox_id",
     "client_narrative_local_mirror": "client_id -> clients.sandbox_id",
+    "client_narrative_source_dependencies": (
+        "client_id -> clients.sandbox_id; authorized_sandbox_id stores the verified "
+        "authority snapshot and is revalidated on read"
+    ),
     "client_stage_audit": "client_id -> clients.sandbox_id",
     "client_strategic_profiles": "client_id -> clients.sandbox_id",
     "client_template_fill_runs": "client_id -> clients.sandbox_id",
@@ -91,6 +95,7 @@ INHERITED_SCOPE_TABLES = {
     "event_line_weekly_snapshots": "event_line_id -> event_lines.sandbox_id",
     "knowledge_document_versions": "knowledge_document_id -> knowledge_documents -> client/document sandbox",
     "knowledge_documents": "client/document context inherits sandbox",
+    "legacy_document_authority_allowlist": "client_id -> clients.sandbox_id",
     "local_model_tasks": "device-level local model queue, not organization business data",
     "organization_dna_documents": "organization workspace context service-scoped",
     "strategic_thought_reviews": "client/task/event context inherits sandbox",

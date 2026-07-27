@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -27,6 +28,14 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 logger = logging.getLogger(__name__)
+
+
+class ExactDeepReadError(ValueError):
+    """Deterministic, non-retryable source refusal with an audit receipt."""
+
+    def __init__(self, reason: str, receipt: dict[str, Any]):
+        super().__init__(reason)
+        self.receipt = receipt
 
 
 # ── [B] 2026-05-25 真用反馈 · markdown 后处理 + 转 docx ──────────────────────
@@ -880,15 +889,23 @@ def _step_to_subtask(step: dict, idx: int, plan: dict) -> dict:
     else:
         tool = "noop"
 
+    payload = {
+        "client_id": plan.get("client_id"),
+        "module": module,
+        "action": action,
+        "expected_result": expected,
+    }
+    source_scope = step.get("source_scope") or step.get("context_source_scope")
+    if isinstance(source_scope, dict):
+        payload["source_scope"] = source_scope
+    project_id = plan.get("event_line_id")
+    if project_id:
+        payload["project_id"] = project_id
+
     return {
         "index": idx,
         "tool": tool,
-        "payload": {
-            "client_id": plan.get("client_id"),
-            "module": module,
-            "action": action,
-            "expected_result": expected,
-        },
+        "payload": payload,
         "label": f"{tool} ({module or action or 'noop'})",
     }
 
@@ -929,6 +946,379 @@ class ExecutorRegistry:
 # ─── Handlers ───────────────────────────────────────────────────
 
 
+def _prepare_documents_generate_context(
+    db: _DbLike, *, client_id: str, action: str, payload: dict, plan: dict,
+    task_type: str,
+) -> tuple[Any, list[dict], list[dict], dict]:
+    """Resolve one scope once, then use it for retrieval and the model receipt."""
+    from app.services.company_brain_context_builder import build_company_brain_context
+    from app.services.context_source_scope import (
+        ContextSourceScopeError,
+        load_model_documents_for_scope,
+        resolve_context_source_scope,
+    )
+
+    raw_scope = payload.get("source_scope") or payload.get("context_source_scope") or {}
+    if not isinstance(raw_scope, dict):
+        raise ContextSourceScopeError(
+            "取材范围校验失败: scope_format_invalid",
+            {
+                "contract_version": "context-source-scope-v1",
+                "scope_resolved": False,
+                "client_id": client_id,
+                "rejected": [{"object_id": "source_scope", "reason": "scope_format_invalid"}],
+            },
+        )
+    raw_scope = dict(raw_scope)
+    # 公开入口与计划执行器共用同一解析器。公开入口可使用顶层字段，
+    # 但进入解析器前必须先还原成类型化 project + 指定资料合同。
+    top_level_project = payload.get("project")
+    top_level_project_id = payload.get("project_id") or payload.get("projectId")
+    top_level_project_type = payload.get("project_type") or payload.get("projectType")
+    if isinstance(top_level_project, dict) and top_level_project:
+        raw_scope.setdefault("project", dict(top_level_project))
+    elif top_level_project_id:
+        raw_scope.setdefault(
+            "project",
+            {"type": top_level_project_type or "event_line", "id": top_level_project_id},
+        )
+
+    scope_project = raw_scope.get("project")
+    if not isinstance(scope_project, dict) or not scope_project:
+        scope_project_id = raw_scope.get("project_id") or raw_scope.get("projectId")
+        scope_project_type = raw_scope.get("project_type") or raw_scope.get("projectType")
+        if scope_project_id:
+            raw_scope["project"] = {
+                "type": scope_project_type or "event_line",
+                "id": scope_project_id,
+            }
+
+    # “未提供指定资料”才是 automatic；显式提供空数组表示用户要求
+    # 严格选择但没有选择任何资料，必须交给统一解析器 fail closed。
+    selected_ids_were_provided = False
+    selected_document_ids: Any = None
+    for key in ("selected_document_ids", "selectedDocumentIds"):
+        if key in payload:
+            selected_ids_were_provided = True
+            selected_document_ids = payload.get(key)
+            break
+    if not selected_ids_were_provided:
+        for key in ("selected_document_ids", "selectedDocumentIds"):
+            if key in raw_scope:
+                selected_ids_were_provided = True
+                selected_document_ids = raw_scope.get(key)
+                break
+    if selected_ids_were_provided:
+        raw_scope["selected_document_ids"] = selected_document_ids
+        raw_scope["selection_mode"] = "strict"
+    project = raw_scope.get("project") if isinstance(raw_scope.get("project"), dict) else {}
+    plan_project_id = str(top_level_project_id or plan.get("event_line_id") or "").strip()
+    requested_project_id = str(
+        project.get("id")
+        or raw_scope.get("project_id")
+        or raw_scope.get("projectId")
+        or ""
+    ).strip()
+    if plan_project_id and requested_project_id and plan_project_id != requested_project_id:
+        raise ContextSourceScopeError(
+            "取材范围校验失败: plan_project_mismatch",
+            {
+                "contract_version": "context-source-scope-v1",
+                "scope_resolved": False,
+                "client_id": client_id,
+                "project": {"type": project.get("type") or "", "id": requested_project_id},
+                "rejected": [
+                    {"object_id": requested_project_id, "reason": "plan_project_mismatch"},
+                ],
+            },
+        )
+    project_id = str(
+        project.get("id")
+        or plan_project_id
+        or ""
+    ).strip()
+    if not project and project_id:
+        raw_scope["project"] = {"type": "event_line", "id": project_id}
+
+    resolved = resolve_context_source_scope(db, client_id=client_id, raw_scope=raw_scope)
+    documents, source_receipt = load_model_documents_for_scope(db, resolved)
+    pack = build_company_brain_context(
+        db,
+        client_id=client_id,
+        project_id=resolved.project_id,
+        organization_id=resolved.organization_id,
+        sandbox_id=resolved.sandbox_id,
+        source_ids=resolved.source_ids,
+        allowed_event_line_ids=(
+            [resolved.project_id] if resolved.project_type == "event_line" else []
+        ),
+        user_query=action or plan.get("plan_title") or "",
+        task_type=task_type,  # type: ignore[arg-type]
+    )
+
+    intel_kinds = {
+        "internet_source_doc", "wechat_article_excerpt", "project_enrichment_doc",
+    }
+    user_docs = [item for item in documents if item.get("canonical_kind") not in intel_kinds]
+    intel_docs = [item for item in documents if item.get("canonical_kind") in intel_kinds]
+    source_receipt["structured_context_source_ids"] = list(resolved.source_ids)
+    return pack, user_docs, intel_docs, source_receipt
+
+
+def _attach_exact_deep_reading(
+    db: _DbLike,
+    *,
+    documents: list[dict],
+    prompt: str,
+    source_receipt: dict,
+) -> list[dict]:
+    """Load every indexed section of every explicitly selected document.
+
+    This is deliberately *not* relevance retrieval.  Exact document selection
+    means the complete, stable section sequence is the source of truth.  Any
+    missing section/chunk, partial index, scope drift, or over-budget source set
+    fails closed instead of allowing a top-k excerpt to masquerade as a full
+    document read.
+    """
+    del prompt
+
+    failure_messages = {
+        "deep_read_scope_mismatch": "所选资料与本次取材回执不一致，已停止生成以避免读错资料。",
+        "deep_read_returned_unselected_document": "读取结果包含未选择的资料，已停止生成以避免越权取材。",
+        "deep_read_index_required": "所选资料尚未建立可完整读取的索引，请先完成索引。",
+        "deep_read_index_incomplete": "所选资料的索引不完整，无法保证逐章逐段完整深读，请先重新索引。",
+        "deep_read_character_budget_exceeded": "所选资料完整正文超过本次可见字符上限，请减少资料后重试。",
+    }
+
+    def fail(reason: str, *, base: dict[str, Any]) -> None:
+        base["failure_reason"] = reason
+        base["failure_message"] = failure_messages[reason]
+        source_receipt["deep_read"] = base
+        raise ExactDeepReadError(f"{failure_messages[reason]}（{reason}）", source_receipt)
+
+    allowed_document_ids = [
+        str(item.get("id") or "").strip()
+        for item in documents
+        if str(item.get("id") or "").strip()
+    ]
+    expected_document_ids = [
+        str(item or "").strip()
+        for item in source_receipt.get("model_visible_document_ids") or []
+        if str(item or "").strip()
+    ]
+    if allowed_document_ids != expected_document_ids:
+        fail("deep_read_scope_mismatch", base={
+            "contract_version": "exact-document-deep-read-v3",
+            "allowed_document_ids": allowed_document_ids,
+            "completeness_verified": False,
+        })
+
+    client_id = str(source_receipt.get("client_id") or "").strip()
+    placeholders = ",".join("?" for _ in allowed_document_ids)
+    metadata_rows = db.fetchall(
+        f"""
+        SELECT d.id AS document_id,
+               vd.id AS v2_document_id,
+               vd.parse_status,
+               vd.section_count,
+               vd.chunk_count,
+               vd.content_hash,
+               vd.updated_at AS index_updated_at,
+               COALESCE(vd.is_searchable, d.is_searchable, 1) AS is_searchable,
+               COALESCE(vd.lifecycle_status, d.lifecycle_status, 'active') AS lifecycle_status
+        FROM documents d
+        JOIN v2_documents vd
+          ON vd.document_id = d.id
+         AND vd.client_id = d.client_id
+        WHERE d.client_id = ?
+          AND vd.client_id = ?
+          AND d.id IN ({placeholders})
+        """,
+        (client_id, client_id, *allowed_document_ids),
+    ) if allowed_document_ids else []
+    metadata_by_document = {
+        str(dict(row).get("document_id") or "").strip(): dict(row)
+        for row in metadata_rows
+    }
+    returned_document_ids = set(metadata_by_document)
+    if not returned_document_ids.issubset(set(allowed_document_ids)):
+        fail("deep_read_returned_unselected_document", base={
+            "contract_version": "exact-document-deep-read-v3",
+            "allowed_document_ids": allowed_document_ids,
+            "completeness_verified": False,
+        })
+
+    v2_document_ids = [
+        str(metadata_by_document[document_id].get("v2_document_id") or "").strip()
+        for document_id in allowed_document_ids
+        if document_id in metadata_by_document
+    ]
+    v2_placeholders = ",".join("?" for _ in v2_document_ids)
+    section_rows = db.fetchall(
+        f"""
+        SELECT id, v2_document_id, section_index, title, content, char_count
+        FROM v2_sections
+        WHERE v2_document_id IN ({v2_placeholders})
+        ORDER BY v2_document_id ASC, section_index ASC, id ASC
+        """,
+        tuple(v2_document_ids),
+    ) if v2_document_ids else []
+    chunk_count_rows = db.fetchall(
+        f"""
+        SELECT v2_document_id, v2_section_id, COUNT(1) AS actual_chunk_count
+        FROM v2_chunks
+        WHERE v2_document_id IN ({v2_placeholders})
+        GROUP BY v2_document_id, v2_section_id
+        """,
+        tuple(v2_document_ids),
+    ) if v2_document_ids else []
+    sections_by_v2_document: dict[str, list[dict[str, Any]]] = {}
+    for row in section_rows:
+        raw = dict(row)
+        sections_by_v2_document.setdefault(str(raw.get("v2_document_id") or ""), []).append(raw)
+    actual_chunk_counts: dict[str, int] = {}
+    chunk_counts_by_section: dict[str, int] = {}
+    for row in chunk_count_rows:
+        raw = dict(row)
+        v2_document_id = str(raw.get("v2_document_id") or "")
+        count = int(raw.get("actual_chunk_count") or 0)
+        actual_chunk_counts[v2_document_id] = actual_chunk_counts.get(v2_document_id, 0) + count
+        chunk_counts_by_section[str(raw.get("v2_section_id") or "")] = count
+
+    enriched: list[dict] = []
+    receipt_documents: list[dict[str, Any]] = []
+    unindexed_document_ids: list[str] = []
+    incomplete_document_ids: list[str] = []
+    total_visible_chars = 0
+    content_hash_parts: list[str] = []
+    for document in documents:
+        item = dict(document)
+        document_id = str(item.get("id") or "").strip()
+        metadata = metadata_by_document.get(document_id)
+        segments: list[dict[str, Any]] = []
+        expected_section_count = 0
+        actual_section_count = 0
+        expected_chunk_count = 0
+        actual_chunk_count = 0
+        index_complete = False
+        if metadata is None:
+            read_mode = "index_required"
+            unindexed_document_ids.append(document_id)
+        else:
+            v2_document_id = str(metadata.get("v2_document_id") or "")
+            indexed_sections = sections_by_v2_document.get(v2_document_id, [])
+            expected_section_count = int(metadata.get("section_count") or 0)
+            expected_chunk_count = int(metadata.get("chunk_count") or 0)
+            actual_chunk_count = actual_chunk_counts.get(v2_document_id, 0)
+            readable_sections = [
+                section for section in indexed_sections
+                if str(section.get("content") or "").strip()
+            ]
+            actual_section_count = len(readable_sections)
+            actual_section_indexes = [int(section.get("section_index") or 0) for section in readable_sections]
+            every_section_has_chunk = all(
+                chunk_counts_by_section.get(str(section.get("id") or ""), 0) > 0
+                for section in readable_sections
+            )
+            index_complete = bool(
+                str(metadata.get("parse_status") or "") == "ready"
+                and int(metadata.get("is_searchable") or 0) == 1
+                and str(metadata.get("lifecycle_status") or "") == "active"
+                and expected_section_count > 0
+                and expected_section_count == actual_section_count
+                and actual_section_indexes == list(range(expected_section_count))
+                and expected_chunk_count > 0
+                and expected_chunk_count == actual_chunk_count
+                and every_section_has_chunk
+            )
+            for section in readable_sections:
+                content = str(section.get("content") or "").strip()
+                segments.append({
+                    "section_id": str(section.get("id") or ""),
+                    "section_index": int(section.get("section_index") or 0),
+                    "section_label": str(section.get("title") or "正文"),
+                    "excerpt": content,
+                    "score": None,
+                    "matched_terms": [],
+                })
+            if index_complete:
+                read_mode = "indexed_original_segments_complete"
+            else:
+                read_mode = "index_incomplete"
+                incomplete_document_ids.append(document_id)
+        for segment in segments:
+            excerpt = str(segment.get("excerpt") or "")
+            total_visible_chars += len(excerpt)
+            content_hash_parts.append(
+                "\n".join([
+                    document_id,
+                    str(segment.get("section_label") or "正文"),
+                    excerpt,
+                ])
+            )
+        item["_deep_segments"] = segments
+        item["_deep_read_mode"] = read_mode
+        enriched.append(item)
+        receipt_documents.append(
+            {
+                "document_id": document_id,
+                "v2_document_id": str((metadata or {}).get("v2_document_id") or ""),
+                "read_mode": read_mode,
+                "segment_count": len(segments),
+                "expected_section_count": expected_section_count,
+                "actual_section_count": actual_section_count,
+                "expected_chunk_count": expected_chunk_count,
+                "actual_chunk_count": actual_chunk_count,
+                "index_complete": index_complete,
+                "index_content_hash": str((metadata or {}).get("content_hash") or ""),
+                "index_updated_at": str((metadata or {}).get("index_updated_at") or ""),
+                "segments": [
+                    {
+                        "section_id": str(segment.get("section_id") or ""),
+                        "section_index": int(segment.get("section_index") or 0),
+                        "section_label": str(segment.get("section_label") or "正文"),
+                        "visible_character_count": len(str(segment.get("excerpt") or "")),
+                        "content_sha256": hashlib.sha256(
+                            str(segment.get("excerpt") or "").encode("utf-8")
+                        ).hexdigest(),
+                    }
+                    for segment in segments
+                ],
+                "section_labels": list(dict.fromkeys(
+                    str(segment.get("section_label") or "正文") for segment in segments
+                )),
+            }
+        )
+
+    source_receipt["deep_read"] = {
+        "contract_version": "exact-document-deep-read-v3",
+        "allowed_document_ids": allowed_document_ids,
+        "citation_count": sum(len(item.get("_deep_segments") or []) for item in enriched),
+        "documents": receipt_documents,
+        "unindexed_document_ids": unindexed_document_ids,
+        "incomplete_document_ids": incomplete_document_ids,
+        "fallback_document_ids": [],
+        "visible_character_count": total_visible_chars,
+        "visible_character_limit": 32000,
+        "content_sha256": hashlib.sha256("\n\n".join(content_hash_parts).encode("utf-8")).hexdigest(),
+        "selection_mode": "exact_all_indexed_sections",
+        "relevance_top_k_used": False,
+        "atomic_fact_mode": "not_loaded_by_exact_document_reader",
+        "completeness_verified": not unindexed_document_ids and not incomplete_document_ids,
+        "retrieval_failure_reason": None,
+        "failure_reason": None,
+        "failure_message": None,
+    }
+    if unindexed_document_ids:
+        fail("deep_read_index_required", base=source_receipt["deep_read"])
+    if incomplete_document_ids:
+        fail("deep_read_index_incomplete", base=source_receipt["deep_read"])
+    if total_visible_chars > 32000:
+        source_receipt["deep_read"]["completeness_verified"] = False
+        fail("deep_read_character_budget_exceeded", base=source_receipt["deep_read"])
+    return enriched
+
+
 def _handler_documents_generate(
     db: _DbLike, *, payload: dict, bot: dict, plan: dict,
 ) -> dict:
@@ -941,7 +1331,8 @@ def _handler_documents_generate(
       payload = { client_id, module, action(中文), expected_result }
     """
     from app.services.company_brain_context_builder import (
-        build_company_brain_context, summarize_for_api_response,
+        render_context_for_prompt,
+        summarize_for_api_response,
     )
 
     client_id = (payload.get("client_id") or plan.get("client_id") or "").strip()
@@ -955,55 +1346,43 @@ def _handler_documents_generate(
     doc_type = infer_doc_type_from_action(action)
     target_chars = extract_target_size_chars(action) or 2000  # 默认 ~2000 字
 
-    # 2. 拉 evidence (真查数据中心已有材料)
-    pack = build_company_brain_context(
-        db, client_id=client_id,
-        user_query=action or plan.get("plan_title") or "",
+    # 2. 解析一次范围包；相同结果同时驱动结构化 evidence、模型正文与回执。
+    pack, user_docs, intel_docs, source_receipt = _prepare_documents_generate_context(
+        db,
+        client_id=client_id,
+        action=action,
+        payload=payload,
+        plan=plan,
         task_type="strategy_narrative" if doc_type in (
             "strategic_partnership_contract", "strategic_partnership_proposal", "board_brief",
-        ) else "workbench_qa",  # type: ignore
+        ) else "workbench_qa",
     )
+    document_by_id = {
+        str(item.get("id") or "").strip(): item
+        for item in [*user_docs, *intel_docs]
+        if str(item.get("id") or "").strip()
+    }
+    ordered_documents = [
+        document_by_id[document_id]
+        for document_id in source_receipt.get("model_visible_document_ids") or []
+        if document_id in document_by_id
+    ]
+    deep_documents = _attach_exact_deep_reading(
+        db,
+        documents=ordered_documents,
+        prompt="\n".join(filter(None, [action, expected_result, str(plan.get("plan_title") or "")])),
+        source_receipt=source_receipt,
+    )
+    intel_kinds = {
+        "internet_source_doc", "wechat_article_excerpt", "project_enrichment_doc",
+    }
+    user_docs = [item for item in deep_documents if item.get("canonical_kind") not in intel_kinds]
+    intel_docs = [item for item in deep_documents if item.get("canonical_kind") in intel_kinds]
     evidence_summary = summarize_for_api_response(pack).get("evidence_summary") or {}
 
     # 客户名 (写 prompt 用 + 写 documents.title 用)
     client_row = db.fetchone("SELECT name FROM clients WHERE id = ?", (client_id,))
     client_name = (dict(client_row).get("name") if client_row else client_id) or client_id
-
-    # 2b. [B] 5/25 PM 真用反馈 — 必须真拉 documents 表内容, 不只统计.
-    # 顾源源原话: "写任何资料, 一定是优先基于数据中心和工作台的内容,
-    #             其次才是基于资讯情报站补充. 而且资讯情报站补充的内容在数据中心也有."
-    # ↑ 真相: V2.1 documents 表已经把 raw_file (用户上传) + internet_source_doc
-    # (资讯情报站抓的) + wechat_article_excerpt (公众号文章) + task_doc/meeting_doc
-    # 都存进来了. 但当前 handler 只查 evidence_summary 统计, 没读真 excerpt.
-    # → LLM 写报告时拿不到客户真材料 → 凭空写.
-    # 修法: 拉 top N 份真客户文档的 excerpt, 按数据源优先级排序, inject prompt.
-    user_docs: list[dict] = []
-    intel_docs: list[dict] = []
-    try:
-        # 优先级 1: 用户上传文件 (raw_file) — 客户官方资料
-        for row in db.fetchall(
-            """SELECT title, kind, canonical_kind, excerpt, created_at FROM documents
-               WHERE client_id = ?
-                 AND content_domain = 'work'
-                 AND canonical_kind = 'raw_file'
-                 AND length(excerpt) > 80
-               ORDER BY created_at DESC LIMIT 15""",
-            (client_id,),
-        ):
-            user_docs.append(dict(row))
-        # 优先级 2: 资讯情报站 + 公众号 + 外部摘录 (其次)
-        for row in db.fetchall(
-            """SELECT title, kind, canonical_kind, excerpt, created_at FROM documents
-               WHERE client_id = ?
-                 AND content_domain = 'work'
-                 AND canonical_kind IN ('internet_source_doc', 'wechat_article_excerpt', 'project_enrichment_doc')
-                 AND length(excerpt) > 80
-               ORDER BY created_at DESC LIMIT 10""",
-            (client_id,),
-        ):
-            intel_docs.append(dict(row))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("documents.generate fetch real content failed: %s", exc)
 
     # 3. 真调 LLM
     ai = get_ai_service()
@@ -1039,14 +1418,22 @@ def _handler_documents_generate(
         # 优先级 4: 凭 plan_text 推理 (兜底)
         priority_sections: list[str] = []
 
-        # P1: 用户官方文档真 excerpt
+        # P1: 用户官方文档按原文分段深读；未进索引的旧内容显式标注降级。
         if user_docs:
             section_lines = ["## 数据源 1 · 客户工作台已有官方文档 (优先级最高)"]
-            section_lines.append(f"(共 {len(user_docs)} 份, 按时间倒序; 每份截 800 字)")
+            section_lines.append(f"(共 {len(user_docs)} 份；只读取本次取材回执允许的文档)")
             for i, d in enumerate(user_docs, 1):
-                ex = (d.get("excerpt") or "")[:800]
-                section_lines.append(f"\n### [文档 {i}] {d.get('title', '(无标题)')[:60]} ({d.get('kind') or 'unknown'})")
-                section_lines.append(ex)
+                source_ids = ",".join(d.get("_source_ids") or []) or "unresolved"
+                section_lines.append(
+                    f"\n### [文档 {i}] id={d.get('id')} source={source_ids} · "
+                    f"{d.get('title', '(无标题)')[:60]} ({d.get('kind') or 'unknown'}; "
+                    f"read={d.get('_deep_read_mode') or 'unknown'})"
+                )
+                for segment_index, segment in enumerate(d.get("_deep_segments") or [], 1):
+                    section_lines.append(
+                        f"\n#### 原文段 {segment_index} · {segment.get('section_label') or '正文'}\n"
+                        f"{segment.get('excerpt') or ''}"
+                    )
             priority_sections.append("\n".join(section_lines))
         else:
             priority_sections.append("## 数据源 1 · 客户工作台官方文档\n\n- 数据中心暂无该客户已上传文件, 跳过\n")
@@ -1056,12 +1443,20 @@ def _handler_documents_generate(
             section_lines = ["## 数据源 2 · 资讯情报站 + 公众号 + 外部摘录 (其次)"]
             section_lines.append(f"(共 {len(intel_docs)} 份, 这些内容也已存进数据中心, 但权威性低于官方资料)")
             for i, d in enumerate(intel_docs, 1):
-                ex = (d.get("excerpt") or "")[:500]
-                section_lines.append(f"\n### [情报 {i}] {d.get('title', '(无标题)')[:60]} ({d.get('canonical_kind') or 'intel'})")
-                section_lines.append(ex)
+                source_ids = ",".join(d.get("_source_ids") or []) or "unresolved"
+                section_lines.append(
+                    f"\n### [情报 {i}] id={d.get('id')} source={source_ids} · "
+                    f"{d.get('title', '(无标题)')[:60]} ({d.get('canonical_kind') or 'intel'}; "
+                    f"read={d.get('_deep_read_mode') or 'unknown'})"
+                )
+                for segment_index, segment in enumerate(d.get("_deep_segments") or [], 1):
+                    section_lines.append(
+                        f"\n#### 情报原文段 {segment_index} · {segment.get('section_label') or '正文'}\n"
+                        f"{segment.get('excerpt') or ''}"
+                    )
             priority_sections.append("\n".join(section_lines))
 
-        # P3: 结构化 evidence
+        # P3: 同一来源白名单下的结构化事实正文，不再只告诉模型表数量。
         ref_lines: list[str] = []
         try:
             if pack.contracts:
@@ -1078,8 +1473,13 @@ def _handler_documents_generate(
                 ref_lines.append(f"- 方法论卡片 {len(pack.method_cards)} 张")
         except Exception:
             pass
-        if ref_lines:
-            priority_sections.append("## 数据源 3 · 结构化 evidence\n\n" + "\n".join(ref_lines))
+        structured_context = render_context_for_prompt(pack, max_chars=8000)
+        if ref_lines or structured_context:
+            priority_sections.append(
+                "## 数据源 3 · 结构化 evidence\n\n"
+                + ("\n".join(ref_lines) + "\n\n" if ref_lines else "")
+                + (structured_context or "- 暂无可直接引用的结构化事实正文")
+            )
 
         evidence_section = "\n\n---\n\n".join(priority_sections) if priority_sections else "- (数据中心 0 资料, 请基于下方 plan_text 设定写, 并明确标注'数据源: 用户指令上下文')"
 
@@ -1238,6 +1638,13 @@ def _handler_documents_generate(
     file_path = docx_real_path or f"docs/ai_drafts/{doc_id}.md"
     excerpt = markdown[:200].replace("\n", " ").strip() or "(空)"
     tags = ["ai_draft", "bot:" + (bot.get("handle") or "unknown"), f"plan:{plan.get('id', '')[:24]}"]
+    receipt_project = source_receipt.get("project") or {}
+    if receipt_project.get("id"):
+        tags.append(f"scope-project:{receipt_project.get('type')}:{receipt_project.get('id')}")
+    tags.extend(
+        f"scope-source:{source_id}"
+        for source_id in (source_receipt.get("model_visible_source_ids") or [])
+    )
     if docx_real_path:
         tags.append("format:docx")
     source = f"ai_command:{bot.get('handle') or 'bot'}"
@@ -1252,12 +1659,13 @@ def _handler_documents_generate(
     ) VALUES (?, ?, NULL, ?, ?, NULL,
               ?, ?, ?, ?,
               ?, '', 'ai_draft', 'bot_member', ?,
-              1, '', ?, 'ai_task_plan', ?,
+              1, ?, ?, 'ai_task_plan', ?,
               'project_public', 'work', 'active', 'draft')"""
     _doc_insert_params = (
         doc_id, client_id, title, file_path,
         doc_type, source, excerpt, json.dumps(tags, ensure_ascii=False),
         now, bot.get("id") or "",
+        source_receipt.get("organization_id") or "",
         plan.get("human_initiator_id") or "",
         plan.get("id") or "",
     )
@@ -1356,6 +1764,7 @@ def _handler_documents_generate(
             "client_id": client_id,
             "bot_actor_id": bot_actor_id,
             "bot_display_name": bot_display_name,
+            "source_receipt": source_receipt,
         }
         # 1. 庆华自己本周复盘
         bot_review_id = _ensure_weekly_review(db, user_id=bot_actor_id, week_label=week_label)
@@ -1389,6 +1798,7 @@ def _handler_documents_generate(
         "target_words": target_words,
         "word_completion_pct": int(len(markdown) * 100 / target_words) if target_words else 0,
         "evidence_summary": evidence_summary,
+        "source_receipt": source_receipt,
         "summary_text": (
             f"已为 {client_name} 生成《{title}》({len(markdown)}/{target_words} 字, "
             f"{'.docx 已存盘' if docx_real_path else 'markdown only'}, LLM={llm_used}, "
@@ -1785,6 +2195,21 @@ def execute_plan(plan_id: str, db: _DbLike) -> dict:
                 ok = True
                 break
             except Exception as exc:
+                from app.services.context_source_scope import ContextSourceScopeError
+
+                if isinstance(exc, ContextSourceScopeError):
+                    # 范围拒绝是确定性安全结果：不重试、不丢回执、绝不扩大范围。
+                    result = {"source_receipt": exc.receipt}
+                    last_err = str(exc)
+                    logger.warning("subtask %s scope rejected: %s", tool, exc)
+                    break
+                if isinstance(exc, ExactDeepReadError):
+                    # 索引缺失、白名单漂移和预算超限都是确定性安全拒绝；
+                    # 保留同一份取材回执，不做三次无意义重试。
+                    result = {"source_receipt": exc.receipt}
+                    last_err = str(exc)
+                    logger.warning("subtask %s deep read rejected: %s", tool, exc)
+                    break
                 last_err = f"attempt {attempt}: {exc}"
                 logger.warning("subtask %s attempt %d failed: %s", tool, attempt, exc)
                 time.sleep(min(0.5 * attempt, 2.0))  # 指数退避, 上限 2s
@@ -1805,10 +2230,13 @@ def execute_plan(plan_id: str, db: _DbLike) -> dict:
                 "duration_ms": duration_ms,
             })
         else:
-            errors.append({"index": idx, "tool": tool, "error": last_err or "unknown"})
+            error_item = {"index": idx, "tool": tool, "error": last_err or "unknown"}
+            if result.get("source_receipt"):
+                error_item["source_receipt"] = result["source_receipt"]
+            errors.append(error_item)
             log_agent_run_complete(
                 db, sub_run_id,
-                output_payload={}, status="failed",
+                output_payload=result, status="failed",
                 error_message=last_err or "unknown",
                 duration_ms=duration_ms,
             )
@@ -1816,6 +2244,7 @@ def execute_plan(plan_id: str, db: _DbLike) -> dict:
                 "index": idx, "tool": tool, "status": "failed",
                 "error": last_err or "unknown",
                 "duration_ms": duration_ms,
+                **({"source_receipt": result["source_receipt"]} if result.get("source_receipt") else {}),
             })
 
     # 5. 终态计算

@@ -304,7 +304,11 @@ def decide_run(
     return Decision("go")
 
 
-def health_summary(health: MachineHealth) -> str:
+def health_summary(
+    health: MachineHealth,
+    *,
+    include_ollama: bool = True,
+) -> str:
     """单行人话总结，给日志/UI 用。"""
     parts: list[str] = []
     if health.thermal_state >= 0:
@@ -318,7 +322,8 @@ def health_summary(health: MachineHealth) -> str:
         parts.append(f"电量 {health.battery_percent}%/{ac_tag}")
     if health.memory_pressure != "unknown":
         parts.append(f"内存 {health.memory_pressure}")
-    parts.append("Ollama " + ("✓" if health.ollama_reachable else "✗"))
+    if include_ollama:
+        parts.append("Ollama " + ("✓" if health.ollama_reachable else "✗"))
     return " · ".join(parts)
 
 

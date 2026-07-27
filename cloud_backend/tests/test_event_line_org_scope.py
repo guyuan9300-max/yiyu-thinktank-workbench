@@ -200,6 +200,109 @@ def event_line_counts(client: TestClient) -> tuple[int, int]:
     )
 
 
+def create_unlinked_task(client: TestClient, *, task_id: str = "task_event_command") -> str:
+    db = client.app.state.app_state.db
+    timestamp = now_iso()
+    admin = db.fetchone("SELECT id FROM employee_accounts WHERE email = 'admin@yiyu-system.com'")
+    task_list = db.fetchone(
+        "SELECT id FROM task_lists WHERE organization_id = ? AND archived_at IS NULL ORDER BY is_default DESC LIMIT 1",
+        (DEFAULT_ORG_ID,),
+    )
+    assert admin is not None and task_list is not None
+    db.execute(
+        """
+        INSERT INTO tasks(
+            id, organization_id, title, description, creator_id, owner_id, priority, list_id,
+            progress_status, source_type, scope_mode, client_id, event_line_id,
+            tags_json, tag_ids_json, created_at, updated_at
+        ) VALUES(?, ?, '候选任务', '用于权威关联命令测试', ?, ?, 'normal', ?, 'todo', 'manual',
+                 'COLLAB_SHARED', ?, NULL, '[]', '[]', ?, ?)
+        """,
+        (
+            task_id,
+            DEFAULT_ORG_ID,
+            str(admin["id"]),
+            USERS["owner"][0],
+            str(task_list["id"]),
+            SAME_CLIENT_ID,
+            timestamp,
+            timestamp,
+        ),
+    )
+    return task_id
+
+
+def test_event_line_task_link_and_milestone_are_authoritative_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    seed_scope_relations(client)
+    event_line_id = create_event_line(client)
+    task_id = create_unlinked_task(client)
+    headers = auth_headers(client, "admin")
+
+    line = client.get(f"/api/v1/event-lines/{event_line_id}", headers=headers)
+    assert line.status_code == 200, line.text
+    expected_updated_at = str(line.json()["eventLine"]["updatedAt"])
+
+    candidates = client.get(
+        f"/api/v1/event-lines/{event_line_id}/task-candidates",
+        headers=headers,
+    )
+    assert candidates.status_code == 200, candidates.text
+    assert task_id in {item["id"] for item in candidates.json()}
+
+    linked = client.post(
+        f"/api/v1/event-lines/{event_line_id}/tasks/{task_id}/link",
+        headers=headers,
+        json={"expectedUpdatedAt": expected_updated_at, "allowReassign": False},
+    )
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["task"]["eventLineId"] == event_line_id
+    linked_updated_at = str(linked.json()["eventLine"]["updatedAt"])
+
+    stale = client.patch(
+        f"/api/v1/event-lines/{event_line_id}/tasks/{task_id}/milestone",
+        headers=headers,
+        json={"isMilestone": True, "expectedUpdatedAt": expected_updated_at},
+    )
+    assert stale.status_code == 409, stale.text
+
+    milestone = client.patch(
+        f"/api/v1/event-lines/{event_line_id}/tasks/{task_id}/milestone",
+        headers=headers,
+        json={"isMilestone": True, "expectedUpdatedAt": linked_updated_at},
+    )
+    assert milestone.status_code == 200, milestone.text
+    assert milestone.json()["activity"]["isKey"] is True
+    assert milestone.json()["activity"]["metadata"]["keySource"] == "human"
+
+
+def test_archived_and_cross_org_event_lines_reject_task_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    seed_scope_relations(client)
+    event_line_id = create_event_line(client)
+    headers = auth_headers(client, "admin")
+
+    closed = client.post(f"/api/v1/event-lines/{event_line_id}/close", headers=headers)
+    assert closed.status_code == 200, closed.text
+    blocked = client.get(f"/api/v1/event-lines/{event_line_id}/task-candidates", headers=headers)
+    assert blocked.status_code == 409, blocked.text
+
+    reopened = client.post(f"/api/v1/event-lines/{event_line_id}/reopen", headers=headers)
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["status"] == "active"
+    foreign = client.get(
+        f"/api/v1/event-lines/{FOREIGN_EVENT_LINE_ID}/task-candidates",
+        headers=headers,
+    )
+    assert foreign.status_code == 404, foreign.text
+
+
 @pytest.mark.parametrize(
     ("field", "value", "expected_detail"),
     [

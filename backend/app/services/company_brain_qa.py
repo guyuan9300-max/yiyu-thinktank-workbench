@@ -82,8 +82,19 @@ def build_evidence_pack(
     pack = EvidencePack()
 
     # 1. atomic_facts (核心事实)
+    from app.services.company_brain_context_builder import atomic_fact_authority_clause
+
+    authority_sql, authority_params = atomic_fact_authority_clause(
+        db,
+        source_scope_requested=False,
+        normalized_source_ids=[],
+        project_id=None,
+        organization_id=None,
+        sandbox_id=None,
+    )
     where = "client_id = ? AND status = 'active'"
-    params: list[Any] = [client_id]
+    where += authority_sql
+    params: list[Any] = [client_id, *authority_params]
     if query_keywords:
         kw_clauses = " OR ".join([
             "(subject_text LIKE ? OR attribute LIKE ? OR value_text LIKE ?)"
@@ -130,7 +141,9 @@ def build_evidence_pack(
     try:
         com_rows = db.fetchall(
             """SELECT id, committer, recipient, content, deadline, status
-               FROM commitments WHERE client_id = ? AND status != 'cancelled'
+               FROM commitments
+               WHERE client_id = ? AND status NOT IN ('cancelled', 'candidate')
+                 AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
                ORDER BY created_at DESC LIMIT 20""",
             (client_id,),
         )
@@ -142,7 +155,9 @@ def build_evidence_pack(
     try:
         r_rows = db.fetchall(
             """SELECT id, title, description, severity, status
-               FROM risk_signals WHERE client_id = ? AND status = 'active'
+               FROM risk_signals
+               WHERE client_id = ? AND status = 'active'
+                 AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
                ORDER BY severity DESC LIMIT 20""",
             (client_id,),
         )

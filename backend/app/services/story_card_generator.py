@@ -30,6 +30,19 @@ class _DbLike(Protocol):
     def fetchall(self, sql: str, params: tuple = ...) -> Any: ...
 
 
+def _current_fact_authority(db: _DbLike) -> tuple[str, list[Any]]:
+    from app.services.company_brain_context_builder import atomic_fact_authority_clause
+
+    return atomic_fact_authority_clause(
+        db,
+        source_scope_requested=False,
+        normalized_source_ids=[],
+        project_id=None,
+        organization_id=None,
+        sandbox_id=None,
+    )
+
+
 # ─── 10 段 各自 builder ────────────────────────────
 
 
@@ -73,15 +86,18 @@ def _section_2_current_phase(db: _DbLike, client_id: str) -> str:
 
 def _section_3_key_people(db: _DbLike, client_id: str) -> str:
     """段 3 · 关键人物 — V2.4 P0-4 加 source + 用户口述/客户官方标."""
+    authority_sql, authority_params = _current_fact_authority(db)
     rows = db.fetchall(
-        """SELECT DISTINCT subject_text, attribute, value_text, source_type, confidence
+        f"""SELECT DISTINCT subject_text, attribute, value_text, source_type, confidence
            FROM atomic_facts
            WHERE client_id = ?
              AND (attribute LIKE '%职务%' OR attribute LIKE '%角色%'
                   OR attribute LIKE '%新任%' OR attribute LIKE '%接任%'
                   OR attribute LIKE '%用户判断%')
-             AND status = 'active' LIMIT 15""",
-        (client_id,),
+             AND status = 'active'
+             {authority_sql}
+           LIMIT 15""",
+        (client_id, *authority_params),
     )
     if not rows:
         return "_(无关键人物职务变更记录)_"
@@ -121,12 +137,14 @@ def _section_4_timeline(db: _DbLike, client_id: str) -> str:
 
 def _section_5_core_facts(db: _DbLike, client_id: str) -> str:
     """段 5 · 核心事实 — atomic_facts 高置信. V2.4 P0-4 加 source/标记."""
+    authority_sql, authority_params = _current_fact_authority(db)
     rows = db.fetchall(
-        """SELECT subject_text, attribute, value_text, confidence, source_type
+        f"""SELECT subject_text, attribute, value_text, confidence, source_type
            FROM atomic_facts
            WHERE client_id = ? AND confidence >= 0.85 AND status = 'active'
+             {authority_sql}
            ORDER BY confidence DESC, created_at DESC LIMIT 20""",
-        (client_id,),
+        (client_id, *authority_params),
     )
     if not rows:
         return "_(无高置信事实)_"
@@ -208,6 +226,7 @@ def _section_8_risks(db: _DbLike, client_id: str) -> str:
         """SELECT title, signal_kind, severity, description
            FROM risk_signals
            WHERE client_id = ? AND status = 'active'
+             AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
            ORDER BY severity DESC LIMIT 8""",
         (client_id,),
     )
@@ -232,7 +251,8 @@ def _section_9_next_steps(db: _DbLike, client_id: str) -> str:
     )
     commit_rows = db.fetchall(
         """SELECT committer, recipient, content, deadline FROM commitments
-           WHERE client_id = ? AND status NOT IN ('done','cancelled')
+           WHERE client_id = ? AND status NOT IN ('done','cancelled','candidate')
+             AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
            LIMIT 5""",
         (client_id,),
     )
@@ -255,9 +275,11 @@ def _section_10_evidence_sources(db: _DbLike, client_id: str) -> str:
         "SELECT COUNT(*) c FROM v2_documents WHERE client_id = ?",
         (client_id,),
     )
+    authority_sql, authority_params = _current_fact_authority(db)
     fact_count = db.fetchone(
-        "SELECT COUNT(*) c FROM atomic_facts WHERE client_id = ?",
-        (client_id,),
+        f"""SELECT COUNT(*) c FROM atomic_facts
+             WHERE client_id = ? AND status = 'active' {authority_sql}""",
+        (client_id, *authority_params),
     )
     # source_registry 可能没数据/没建表 (V2.3 阶段 1 P2 接通后才有)
     try:
@@ -285,14 +307,16 @@ def _section_overall_confidence(db: _DbLike, client_id: str) -> dict:
 
     V2.4 P0-4: 每段头部展示 把握度 / 来源占比 / 待确认 / 冲突.
     """
+    authority_sql, authority_params = _current_fact_authority(db)
     af_row = db.fetchone(
-        """SELECT COUNT(*) AS total,
+        f"""SELECT COUNT(*) AS total,
                   AVG(confidence) AS avg_conf,
                   SUM(CASE WHEN source_type LIKE 'client_%' THEN 1 ELSE 0 END) AS client_n,
                   SUM(CASE WHEN source_type LIKE 'user_%' THEN 1 ELSE 0 END) AS oral_n,
                   SUM(CASE WHEN source_type LIKE 'internet_%' THEN 1 ELSE 0 END) AS web_n
-           FROM atomic_facts WHERE client_id = ? AND status = 'active'""",
-        (client_id,),
+           FROM atomic_facts WHERE client_id = ? AND status = 'active'
+           {authority_sql}""",
+        (client_id, *authority_params),
     )
     af = dict(af_row) if af_row else {}
     clar_row = db.fetchone(

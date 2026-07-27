@@ -202,8 +202,7 @@ function SearchGroupCard({
 }) {
   const hit = group.primaryHit;
   const relatedCount = Math.max(0, group.hits.length - 1);
-  const machineReadableFallback = Boolean(hit.machineReadableAvailable || hit.markdownPath || hit.openableKind === 'machine_markdown');
-  const openDisabled = Boolean(hit.openOriginalDisabledReason && !machineReadableFallback);
+  const openDisabled = !String(hit.documentId || '').trim() || Boolean(hit.openOriginalDisabledReason);
   const openLabel = openLabelForHit(hit, group.layer);
   const freshnessDisplay = buildFreshnessDisplay(hit);
   return (

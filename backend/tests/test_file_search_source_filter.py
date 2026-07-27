@@ -21,18 +21,12 @@ def hit(**overrides) -> DataCenterSearchHitRecord:
     return DataCenterSearchHitRecord(**payload)
 
 
-def test_file_search_source_filter_keeps_existing_original_files(tmp_path: Path) -> None:
-    pdf = tmp_path / "方案.pdf"
-    ppt = tmp_path / "路演.pptx"
-    docx = tmp_path / "纪要.docx"
-    for path in (pdf, ppt, docx):
-        path.write_bytes(b"source")
-
+def test_file_search_source_filter_keeps_path_free_stable_id_originals() -> None:
     records = _filter_file_search_source_hits(
         [
-            hit(title="方案.pdf", originalPath=str(pdf), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
-            hit(title="路演.pptx", managedPath=str(ppt), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True, selectedForAnswer=True),
-            hit(title="纪要.docx", path=str(docx), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
+            hit(title="方案.pdf", documentId="doc_pdf", openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
+            hit(title="路演.pptx", documentId="doc_ppt", openableKind="original_file", sourceAvailability="original_available", originalAvailable=True, selectedForAnswer=True),
+            hit(title="纪要.docx", documentId="doc_docx", openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
         ]
     )
 
@@ -48,13 +42,12 @@ def test_file_search_source_filter_drops_system_machine_only_invalid_missing_and
 
     records = _filter_file_search_source_hits(
         [
-            hit(title="合同.docx", originalPath=str(original), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
-            hit(title="系统卡片", markdownPath=str(machine), openableKind="system_card", sourceAvailability="machine_readable_only", machineReadableAvailable=True),
-            hit(title="仅机读稿", managedPath=str(machine), openableKind="machine_markdown", sourceAvailability="machine_readable_only", originalAvailable=False, machineReadableAvailable=True),
-            hit(title="无效资料", originalPath=str(original), openableKind="original_file", sourceAvailability="invalid_source", originalAvailable=True),
-            hit(title="原文标记缺失", originalPath=str(original), openableKind="original_file", sourceAvailability="original_available", originalAvailable=False),
-            hit(title="路径缺失", originalPath=str(tmp_path / "missing.pdf"), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
-            hit(title="Markdown 不是源文件", originalPath=str(machine), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
+            hit(title="合同.docx", documentId="doc_contract", openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
+            hit(title="系统卡片", documentId="doc_system", markdownPath=str(machine), openableKind="system_card", sourceAvailability="machine_readable_only", machineReadableAvailable=True),
+            hit(title="仅机读稿", documentId="doc_machine", managedPath=str(machine), openableKind="machine_markdown", sourceAvailability="machine_readable_only", originalAvailable=False, machineReadableAvailable=True),
+            hit(title="无效资料", documentId="doc_invalid", originalPath=str(original), openableKind="original_file", sourceAvailability="invalid_source", originalAvailable=True),
+            hit(title="原文标记缺失", documentId="doc_unavailable", originalPath=str(original), openableKind="original_file", sourceAvailability="original_available", originalAvailable=False),
+            hit(title="只有路径没有稳定编号", originalPath=str(original), openableKind="original_file", sourceAvailability="original_available", originalAvailable=True),
         ]
     )
 

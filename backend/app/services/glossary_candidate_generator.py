@@ -601,10 +601,11 @@ def generate_glossary_candidates(
                 persist_skipped += 1
         # 显式 commit — create_glossary_entry 直接用 conn.execute 不自动 commit,
         # 之前 bug: Stage 1 跑完 48 个 term, 进程退出时全部丢失.
-        try:
-            db.conn.commit()
-        except Exception:  # noqa: BLE001
-            pass
+        if not getattr(db, "_in_transaction", False):
+            try:
+                db.conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
 
     return {
         "status": "ok",

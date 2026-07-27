@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import defaultdict
@@ -7,6 +8,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from app.db import Database
+from app.services.business_scope import (
+    WorkspaceScope,
+    WorkspaceScopePolicy,
+    build_workspace_scope_sql,
+)
 from app.services.knowledge_base import tokenize
 from app.models import (
     TaskTagRecord,
@@ -57,6 +63,40 @@ AGENT_TASK_TAGS = {
 }
 
 AGENT_AUTO_SOURCE_TYPE = "agent_auto"
+
+
+def _scope_predicate(
+    alias: str,
+    *,
+    sandbox_id: str | None,
+    organization_id: str | None,
+) -> tuple[str, list[str]]:
+    """Build the local-workspace boundary used by robot-derived projections.
+
+    An omitted sandbox keeps the historical service-only behaviour for legacy
+    callers/tests.  Once a sandbox is supplied it is always authoritative.
+    Organization-bound workspaces may also see blank-organization local drafts,
+    but an unbound local workspace must never absorb rows from a bound org.
+    """
+    if sandbox_id is None:
+        return "", []
+    sql_scope = build_workspace_scope_sql(
+        alias=alias,
+        active=WorkspaceScope.from_values(
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        ),
+        policy=WorkspaceScopePolicy.LOCAL_DRAFT_COMPATIBILITY,
+    )
+    return sql_scope.predicate, list(sql_scope.params)
+
+
+def _scope_token(sandbox_id: str | None, organization_id: str | None) -> str:
+    if sandbox_id is None:
+        return ""
+    return hashlib.sha256(
+        f"{sandbox_id}|{organization_id or ''}".encode("utf-8")
+    ).hexdigest()[:10]
 
 
 def _month_bounds(month_label: str) -> tuple[date, date]:
@@ -229,27 +269,48 @@ def _agent_due_label(week_end: date, schedule_hint: str) -> str:
     return hint or week_end.isoformat()
 
 
-def _default_task_list_id(db: Database) -> str:
+def _default_task_list_id(
+    db: Database,
+    *,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
+) -> str:
+    scope_sql, scope_params = _scope_predicate(
+        "task_lists", sandbox_id=sandbox_id, organization_id=organization_id
+    )
+    where = f"WHERE {scope_sql}" if scope_sql else ""
+    default_where = f"{where} {'AND' if where else 'WHERE'} is_default = 1"
     row = db.fetchone(
-        "SELECT id FROM task_lists WHERE is_default = 1 ORDER BY sort_order ASC, name COLLATE NOCASE ASC LIMIT 1"
+        f"SELECT id FROM task_lists {default_where} "
+        "ORDER BY sort_order ASC, name COLLATE NOCASE ASC LIMIT 1",
+        tuple(scope_params),
     )
     if row:
         return str(row["id"])
-    fallback = db.fetchone("SELECT id FROM task_lists ORDER BY sort_order ASC, name COLLATE NOCASE ASC LIMIT 1")
+    fallback = db.fetchone(
+        f"SELECT id FROM task_lists {where} ORDER BY sort_order ASC, name COLLATE NOCASE ASC LIMIT 1",
+        tuple(scope_params),
+    )
     if fallback:
         return str(fallback["id"])
     raise ValueError("No task list configured for agent tasks")
 
 
 def _parse_agent_task_identity(task_id: str) -> tuple[str, str, int] | None:
-    match = re.match(r"^agent_task_([a-z_]+)_(\d{4}-W\d{2})_(\d+)$", task_id)
+    match = re.match(r"^agent_task_([a-z_]+)_(\d{4}-W\d{2})_(\d+)(?:_[a-f0-9]{10})?$", task_id)
     if not match:
         return None
     return match.group(1), match.group(2), int(match.group(3))
 
 
-def _agent_auto_source_id(week_label: str, agent_key: str, item_index: int) -> str:
-    return f"{week_label}::{agent_key}::{item_index}"
+def _agent_auto_source_id(
+    week_label: str,
+    agent_key: str,
+    item_index: int,
+    scope_token: str = "",
+) -> str:
+    suffix = f"::{scope_token}" if scope_token else ""
+    return f"{week_label}::{agent_key}::{item_index}{suffix}"
 
 
 def _matched_entries_for_plan_item(plan_item: AgentWeeklyPlanItemRecord, entries: list[AgentWorklogRecord]) -> list[AgentWorklogRecord]:
@@ -260,15 +321,55 @@ def _matched_entries_for_plan_item(plan_item: AgentWeeklyPlanItemRecord, entries
     ]
 
 
-def _build_qinghua_logs(db: Database, month_start: date, month_end: date) -> list[AgentWorklogRecord]:
-    rows = db.fetchall(
+def _build_qinghua_logs(
+    db: Database,
+    month_start: date,
+    month_end: date,
+    *,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
+) -> list[AgentWorklogRecord]:
+    task_scope, task_scope_params = _scope_predicate(
+        "t", sandbox_id=sandbox_id, organization_id=organization_id
+    )
+    review_scope, review_scope_params = _scope_predicate(
+        "wr", sandbox_id=sandbox_id, organization_id=organization_id
+    )
+    workspace_clause = ""
+    workspace_params: list[str] = []
+    if sandbox_id is not None:
+        workspace_clause = f"""
+          AND (
+            (al.entity_type = 'task' AND EXISTS (
+              SELECT 1 FROM tasks t
+              WHERE t.id = al.entity_id
+                AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+                AND {task_scope}
+            ))
+            OR (al.entity_type = 'weekly_review' AND EXISTS (
+              SELECT 1 FROM weekly_reviews wr
+              WHERE wr.id = al.entity_id AND {review_scope}
+            ))
+          )
         """
-        SELECT created_at, action, entity_type, detail_json
-        FROM activity_logs
-        WHERE actor_name = ?
-        ORDER BY created_at DESC
+        workspace_params = [*task_scope_params, *review_scope_params]
+    rows = db.fetchall(
+        f"""
+        SELECT al.created_at, al.action, al.entity_type, al.detail_json
+        FROM activity_logs al
+        WHERE al.actor_name = ?
+          AND (
+            al.entity_type != 'task'
+            OR EXISTS (
+              SELECT 1 FROM tasks t
+              WHERE t.id = al.entity_id
+                AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+            )
+          )
+          {workspace_clause}
+        ORDER BY al.created_at DESC
         """,
-        ("庆华",),
+        ("庆华", *workspace_params),
     )
     grouped: dict[str, list[object]] = defaultdict(list)
     for row in rows:
@@ -307,16 +408,30 @@ def _build_qinghua_logs(db: Database, month_start: date, month_end: date) -> lis
     return entries
 
 
-def _build_dazhou_logs(db: Database, month_start: date, month_end: date) -> list[AgentWorklogRecord]:
+def _build_dazhou_logs(
+    db: Database,
+    month_start: date,
+    month_end: date,
+    *,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
+) -> list[AgentWorklogRecord]:
+    del organization_id  # topic_radars has sandbox ownership but no org column yet.
+    radar_scope = ""
+    radar_params: tuple[str, ...] = ()
+    if sandbox_id is not None:
+        radar_scope = "AND COALESCE(r.sandbox_id, '') = ?"
+        radar_params = (sandbox_id,)
     rows = db.fetchall(
-        """
+        f"""
         SELECT c.id, c.title, c.source, c.created_at, r.title AS radar_title
         FROM topic_candidates c
-        LEFT JOIN topic_radars r ON r.id = c.radar_id
+        JOIN topic_radars r ON r.id = c.radar_id
         WHERE c.captured_by = ?
+          {radar_scope}
         ORDER BY c.created_at DESC
         """,
-        ("大周",),
+        ("大周", *radar_params),
     )
     grouped: dict[str, list[object]] = defaultdict(list)
     for row in rows:
@@ -434,28 +549,44 @@ def _build_focus_items(
     agent_key: str,
     week_label: str,
     week_entries: list[AgentWorklogRecord],
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[str]:
     if agent_key == "strategy_design":
+        task_scope, task_scope_params = _scope_predicate(
+            "tasks", sandbox_id=sandbox_id, organization_id=organization_id
+        )
+        task_scope_clause = f"AND {task_scope}" if task_scope else ""
         rows = db.fetchall(
-            """
+            f"""
             SELECT title
             FROM tasks
-            WHERE owner_name = ? AND status != 'done'
+            WHERE owner_name = ?
+              AND status != 'done'
+              AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+              {task_scope_clause}
             ORDER BY updated_at DESC
             LIMIT 3
             """,
-            ("庆华",),
+            ("庆华", *task_scope_params),
         )
         items = [f"继续推进「{str(row['title'])}」" for row in rows]
         return items or ["继续处理战略问答与关键判断类任务。"]
     if agent_key == "info_data":
+        radar_scope = ""
+        radar_params: tuple[str, ...] = ()
+        if sandbox_id is not None:
+            radar_scope = "WHERE COALESCE(sandbox_id, '') = ?"
+            radar_params = (sandbox_id,)
         rows = db.fetchall(
-            """
+            f"""
             SELECT title
             FROM topic_radars
+            {radar_scope}
             ORDER BY created_at ASC
             LIMIT 3
-            """
+            """,
+            radar_params,
         )
         items = [f"继续跟进「{str(row['title'])}」雷达" for row in rows]
         return items or ["继续补抓高相关情报，并把可执行线索转成任务。"]
@@ -463,7 +594,13 @@ def _build_focus_items(
     return [f"继续推进「{title}」" for title in section_titles] or ["继续推进软件系统主线改动，并同步风险和验收结果。"]
 
 
-def _build_weekly_digests(db: Database, worklogs: list[AgentWorklogRecord]) -> list[AgentWeeklyDigestRecord]:
+def _build_weekly_digests(
+    db: Database,
+    worklogs: list[AgentWorklogRecord],
+    *,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
+) -> list[AgentWeeklyDigestRecord]:
     grouped: dict[tuple[str, str], list[AgentWorklogRecord]] = defaultdict(list)
     for entry in worklogs:
         grouped[(entry.agentKey, entry.weekLabel)].append(entry)
@@ -481,7 +618,14 @@ def _build_weekly_digests(db: Database, worklogs: list[AgentWorklogRecord]) -> l
                 color=str(config["color"]),
                 weekLabel=week_label,
                 summary=summary,
-                focusItems=_build_focus_items(db=db, agent_key=agent_key, week_label=week_label, week_entries=entries),
+                focusItems=_build_focus_items(
+                    db=db,
+                    agent_key=agent_key,
+                    week_label=week_label,
+                    week_entries=entries,
+                    sandbox_id=sandbox_id,
+                    organization_id=organization_id,
+                ),
                 evidenceCount=len(entries),
                 sourcePolicy={
                     "sourceType": config["sourceType"],
@@ -605,12 +749,20 @@ def _build_weekly_plans(
     db: Database,
     worklogs: list[AgentWorklogRecord],
     weekly_digests: list[AgentWeeklyDigestRecord] | None = None,
+    *,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[AgentWeeklyPlanRecord]:
     grouped: dict[tuple[str, str], list[AgentWorklogRecord]] = defaultdict(list)
     for entry in worklogs:
         grouped[(entry.agentKey, entry.weekLabel)].append(entry)
 
-    digests = weekly_digests if weekly_digests is not None else _build_weekly_digests(db, worklogs)
+    digests = weekly_digests if weekly_digests is not None else _build_weekly_digests(
+        db,
+        worklogs,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
     plans: list[AgentWeeklyPlanRecord] = []
     for digest in digests:
         entries = grouped.get((digest.agentKey, digest.weekLabel), [])
@@ -665,10 +817,27 @@ def _build_agent_worklogs_for_range(
     range_start: date,
     range_end: date,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[AgentWorklogRecord]:
     worklogs = [
-        *_build_qinghua_logs(db, range_start, range_end),
-        *_build_dazhou_logs(db, range_start, range_end),
+        *_build_qinghua_logs(
+            db,
+            range_start,
+            range_end,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        ),
+        *_build_dazhou_logs(
+            db,
+            range_start,
+            range_end,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        ),
+        # The thread-sync feed is app-global engineering evidence. It must not
+        # contain customer or organization material; the opposition report
+        # keeps its missing tenant provenance as an unresolved contract item.
         *_build_jiale_logs(thread_sync_path, range_start, range_end),
     ]
     worklogs.sort(key=lambda item: (item.date, item.createdAt, item.agentName), reverse=True)
@@ -680,6 +849,8 @@ def build_agent_weekly_digests(
     db: Database,
     week_label: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[AgentWeeklyDigestRecord]:
     week_start, week_end = _week_bounds(week_label)
     worklogs = _build_agent_worklogs_for_range(
@@ -687,8 +858,15 @@ def build_agent_weekly_digests(
         range_start=week_start,
         range_end=week_end,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
-    return _build_weekly_digests(db, worklogs)
+    return _build_weekly_digests(
+        db,
+        worklogs,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
 
 
 def build_agent_weekly_plans(
@@ -696,6 +874,8 @@ def build_agent_weekly_plans(
     db: Database,
     week_label: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[AgentWeeklyPlanRecord]:
     week_start, week_end = _week_bounds(week_label)
     worklogs = _build_agent_worklogs_for_range(
@@ -703,9 +883,26 @@ def build_agent_weekly_plans(
         range_start=week_start,
         range_end=week_end,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
-    weekly_digests = _build_weekly_digests(db, worklogs)
-    derived_plans = _build_weekly_plans(db, worklogs, weekly_digests)
+    weekly_digests = _build_weekly_digests(
+        db,
+        worklogs,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    derived_plans = _build_weekly_plans(
+        db,
+        worklogs,
+        weekly_digests,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    # The legacy override table has no sandbox/organization ownership. Scoped
+    # reads therefore fail closed instead of importing another tenant's plan.
+    if sandbox_id is not None:
+        return derived_plans
     return _apply_plan_overrides(db=db, week_label=week_label, derived_plans=derived_plans)
 
 
@@ -714,6 +911,8 @@ def build_agent_weekly_review_items(
     db: Database,
     week_label: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[WeeklyReviewTaskEntryRecord]:
     week_start, week_end = _week_bounds(week_label)
     worklogs = _build_agent_worklogs_for_range(
@@ -721,19 +920,35 @@ def build_agent_weekly_review_items(
         range_start=week_start,
         range_end=week_end,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
-    weekly_digests = _build_weekly_digests(db, worklogs)
-    weekly_plans = _apply_plan_overrides(
-        db=db,
-        week_label=week_label,
-        derived_plans=_build_weekly_plans(db, worklogs, weekly_digests),
+    weekly_digests = _build_weekly_digests(
+        db,
+        worklogs,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
+    weekly_plans = _build_weekly_plans(
+        db,
+        worklogs,
+        weekly_digests,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    if sandbox_id is None:
+        weekly_plans = _apply_plan_overrides(
+            db=db,
+            week_label=week_label,
+            derived_plans=weekly_plans,
+        )
     digest_by_agent = {item.agentKey: item for item in weekly_digests}
     worklogs_by_agent = defaultdict(list)
     for log in worklogs:
         worklogs_by_agent[log.agentKey].append(log)
 
     review_items: list[WeeklyReviewTaskEntryRecord] = []
+    scope_token = _scope_token(sandbox_id, organization_id)
     for plan in weekly_plans:
         digest = digest_by_agent.get(plan.agentKey)
         if digest is None:
@@ -753,11 +968,12 @@ def build_agent_weekly_review_items(
             blocker_reason = failure_insight if status == "blocked" else ""
             next_action = plan_item.scheduleHint or (digest.focusItems[index + 1] if index + 1 < len(digest.focusItems) else "")
             created_at = matched_entries[0].createdAt if matched_entries else (week_entries[0].createdAt if week_entries else week_start.isoformat())
+            scoped_suffix = f"_{scope_token}" if scope_token else ""
             review_items.append(
                 WeeklyReviewTaskEntryRecord(
-                    id=f"agent_review_{plan.agentKey}_{plan.weekLabel}_{index}",
-                    reviewId=f"agent_review_{plan.agentKey}_{plan.weekLabel}",
-                    taskId=f"agent_task_{plan.agentKey}_{plan.weekLabel}_{index}",
+                    id=f"agent_review_{plan.agentKey}_{plan.weekLabel}_{index}{scoped_suffix}",
+                    reviewId=f"agent_review_{plan.agentKey}_{plan.weekLabel}{scoped_suffix}",
+                    taskId=f"agent_task_{plan.agentKey}_{plan.weekLabel}_{index}{scoped_suffix}",
                     weekLabel=plan.weekLabel,
                     contentDomain="work",
                     note="",
@@ -801,36 +1017,57 @@ def sync_agent_execution_tasks(
     db: Database,
     week_label: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[str]:
     week_start, week_end = _week_bounds(week_label)
     weekly_plans = build_agent_weekly_plans(
         db=db,
         week_label=week_label,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
     worklogs = _build_agent_worklogs_for_range(
         db=db,
         range_start=week_start,
         range_end=week_end,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
     worklogs_by_agent: dict[str, list[AgentWorklogRecord]] = defaultdict(list)
     for entry in worklogs:
         worklogs_by_agent[entry.agentKey].append(entry)
 
-    task_list_id = _default_task_list_id(db)
+    task_list_id = _default_task_list_id(
+        db,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
     timestamp = datetime.now().replace(microsecond=0).isoformat()
     expected_ids: list[str] = []
+    scope_token = _scope_token(sandbox_id, organization_id)
+    scoped_suffix = f"_{scope_token}" if scope_token else ""
 
     for plan in weekly_plans:
         tag_names = [plan.departmentName, "机器人任务"]
         for index, plan_item in enumerate(plan.planItems):
-            task_id = f"agent_task_{plan.agentKey}_{plan.weekLabel}_{index}"
+            task_id = f"agent_task_{plan.agentKey}_{plan.weekLabel}_{index}{scoped_suffix}"
             expected_ids.append(task_id)
             matched_entries = _matched_entries_for_plan_item(plan_item, worklogs_by_agent.get(plan.agentKey, []))
             status = _plan_status_to_task_status(_plan_status(plan_item.status))
             description = _compose_agent_progress(plan_item, matched_entries or worklogs_by_agent.get(plan.agentKey, [])[:2], next(
-                (item for item in _build_weekly_digests(db, worklogs) if item.agentKey == plan.agentKey and item.weekLabel == plan.weekLabel),
+                (
+                    item
+                    for item in _build_weekly_digests(
+                        db,
+                        worklogs,
+                        sandbox_id=sandbox_id,
+                        organization_id=organization_id,
+                    )
+                    if item.agentKey == plan.agentKey and item.weekLabel == plan.weekLabel
+                ),
                 AgentWeeklyDigestRecord(
                     agentKey=plan.agentKey,
                     agentName=plan.agentName,
@@ -847,9 +1084,11 @@ def sync_agent_execution_tasks(
             db.execute(
                 """
                 INSERT INTO tasks(
-                    id, title, description, status, priority, list_id, owner_name, ddl, source_type, source_id, tags_json, tag_ids_json, created_at, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    id, sandbox_id, organization_id, title, description, status, priority, list_id, owner_name, ddl, source_type, source_id, tags_json, tag_ids_json, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    sandbox_id = excluded.sandbox_id,
+                    organization_id = excluded.organization_id,
                     title = excluded.title,
                     description = excluded.description,
                     status = excluded.status,
@@ -864,6 +1103,8 @@ def sync_agent_execution_tasks(
                 """,
                 (
                     task_id,
+                    sandbox_id or "",
+                    organization_id or "",
                     plan_item.title,
                     description,
                     status,
@@ -872,7 +1113,12 @@ def sync_agent_execution_tasks(
                     plan.agentName,
                     _agent_due_label(week_end, plan_item.scheduleHint),
                     AGENT_AUTO_SOURCE_TYPE,
-                    _agent_auto_source_id(plan.weekLabel, plan.agentKey, index),
+                    _agent_auto_source_id(
+                        plan.weekLabel,
+                        plan.agentKey,
+                        index,
+                        scope_token,
+                    ),
                     json.dumps(tag_names, ensure_ascii=False),
                     "[]",
                     created_at,
@@ -900,16 +1146,24 @@ def sync_agent_execution_tasks(
                     (f"agent_note_{task_id}", task_id, note_content, timestamp, timestamp),
                 )
 
+    task_scope, task_scope_params = _scope_predicate(
+        "tasks", sandbox_id=sandbox_id, organization_id=organization_id
+    )
+    task_scope_clause = f" AND {task_scope}" if task_scope else ""
+    source_pattern = (
+        f"{week_label}::%::{scope_token}" if scope_token else f"{week_label}::%"
+    )
     if expected_ids:
         placeholders = ",".join("?" for _ in expected_ids)
         db.execute(
-            f"DELETE FROM tasks WHERE source_type = ? AND source_id LIKE ? AND id NOT IN ({placeholders})",
-            (AGENT_AUTO_SOURCE_TYPE, f"{week_label}::%", *expected_ids),
+            f"DELETE FROM tasks WHERE source_type = ? AND source_id LIKE ?{task_scope_clause} "
+            f"AND id NOT IN ({placeholders})",
+            (AGENT_AUTO_SOURCE_TYPE, source_pattern, *task_scope_params, *expected_ids),
         )
     else:
         db.execute(
-            "DELETE FROM tasks WHERE source_type = ? AND source_id LIKE ?",
-            (AGENT_AUTO_SOURCE_TYPE, f"{week_label}::%"),
+            f"DELETE FROM tasks WHERE source_type = ? AND source_id LIKE ?{task_scope_clause}",
+            (AGENT_AUTO_SOURCE_TYPE, source_pattern, *task_scope_params),
         )
     return expected_ids
 
@@ -919,17 +1173,34 @@ def build_agent_execution_tasks(
     db: Database,
     week_label: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[TaskRecord]:
-    sync_agent_execution_tasks(db=db, week_label=week_label, thread_sync_path=thread_sync_path)
+    sync_agent_execution_tasks(
+        db=db,
+        week_label=week_label,
+        thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    task_scope, task_scope_params = _scope_predicate(
+        "t", sandbox_id=sandbox_id, organization_id=organization_id
+    )
+    task_scope_clause = f" AND {task_scope}" if task_scope else ""
+    scope_token = _scope_token(sandbox_id, organization_id)
+    source_pattern = (
+        f"{week_label}::%::{scope_token}" if scope_token else f"{week_label}::%"
+    )
     rows = db.fetchall(
-        """
+        f"""
         SELECT t.*, l.name AS list_name, l.color AS list_color
         FROM tasks t
         JOIN task_lists l ON l.id = t.list_id
         WHERE t.source_type = ? AND t.source_id LIKE ?
+          {task_scope_clause}
         ORDER BY t.owner_name COLLATE NOCASE ASC, t.updated_at DESC
         """,
-        (AGENT_AUTO_SOURCE_TYPE, f"{week_label}::%"),
+        (AGENT_AUTO_SOURCE_TYPE, source_pattern, *task_scope_params),
     )
     tasks: list[TaskRecord] = []
     for row in rows:
@@ -979,9 +1250,19 @@ def build_agent_execution_task_activity(
     db: Database,
     task_id: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> list[TaskActivityRecord]:
     identity = _parse_agent_task_identity(task_id)
     if identity is None:
+        return []
+    task_scope, task_scope_params = _scope_predicate(
+        "tasks", sandbox_id=sandbox_id, organization_id=organization_id
+    )
+    if task_scope and db.fetchone(
+        f"SELECT id FROM tasks WHERE id = ? AND {task_scope}",
+        (task_id, *task_scope_params),
+    ) is None:
         return []
     agent_key, week_label, item_index = identity
     week_start, week_end = _week_bounds(week_label)
@@ -990,11 +1271,15 @@ def build_agent_execution_task_activity(
         range_start=week_start,
         range_end=week_end,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
     weekly_plans = build_agent_weekly_plans(
         db=db,
         week_label=week_label,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
     plan = next((item for item in weekly_plans if item.agentKey == agent_key), None)
     if plan is None or item_index >= len(plan.planItems):
@@ -1123,6 +1408,8 @@ def build_agent_worklog_response(
     db: Database,
     month_label: str,
     thread_sync_path: Path,
+    sandbox_id: str | None = None,
+    organization_id: str | None = None,
 ) -> AgentWorklogResponse:
     month_start, month_end = _month_bounds(month_label)
     worklogs = _build_agent_worklogs_for_range(
@@ -1130,6 +1417,8 @@ def build_agent_worklog_response(
         range_start=month_start,
         range_end=month_end,
         thread_sync_path=thread_sync_path,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
     )
     represented_weeks = sorted({item.weekLabel for item in worklogs}, reverse=True)
     weekly_digests: list[AgentWeeklyDigestRecord] = []
@@ -1139,6 +1428,8 @@ def build_agent_worklog_response(
             db=db,
             week_label=week_label,
             thread_sync_path=thread_sync_path,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
         )
         weekly_digests.extend(week_digests)
         weekly_plans.extend(
@@ -1146,6 +1437,8 @@ def build_agent_worklog_response(
                 db=db,
                 week_label=week_label,
                 thread_sync_path=thread_sync_path,
+                sandbox_id=sandbox_id,
+                organization_id=organization_id,
             )
         )
     weekly_digests.sort(key=lambda item: (item.weekLabel, item.departmentName), reverse=True)

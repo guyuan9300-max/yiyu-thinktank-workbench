@@ -1,29 +1,28 @@
-"""已知 pre-existing 失败测试清单（迭代 2-7 验证时盘点）。
+"""仍在执行的已知失败，以及被删除测试留下的旧功能验收债务。
 
-生成自 commit 6378ac1 后的全量测试结果：90 failed / 466 passed / 24min。
+最初生成自 commit 6378ac1 后的全量测试结果：90 failed / 466 passed / 24min。
+修复项会从这里逐项移除；当前清单只保留仍可复现的完整 nodeid，不能再把
+最初的 90 个失败数当作当前状态。
 
 修复策略：
 - 已批量修：document_path_optimizations 表、document_cards 9 列、
   local_model_tasks 表、UnderstandingSnapshotV1Record.humanBrief
-- 剩余 90 个失败按类型分布：
-    65 test_api_smoke.py     业务行为/AI 输出/ID 漂移混合
-     3 test_organization_dna_v2.py  AI/业务行为漂移
-     3 test_local_model_optimizer.py 1 已修，2 待业务确认
-     2 test_mobile_recording_text_ingest.py 缺 /api/v1/mobile/* endpoint
-     2 test_knowledge_v2.py  分类期望漂移
-     2 test_review_visibility.py
-     2 test_org_membership_apply_verify.py
-     其它单测试
+- 本轮已从清单移除并转为真实回归门禁：移动端文字导入、跨组织申请、
+  组织 DNA v2，以及已被新的墓碑测试替代的事件线旧失效条目。
 
-这些**不是** iter 2-7 引入的回归，而是项目历史遗留的测试 vs 实现漂移。
-用 conftest.py 的 pytest_collection_modifyitems 把它们打 xfail，让 CI
-保持绿，待团队后续按模块认领修复。
+2026-07-20 复核发现，下方 74 个 nodeid 全部指向已经删除的测试文件，pytest
+根本不会收集它们。因此它们不能继续伪装成 ``KNOWN_FAILING_TESTS``；它们属于
+必须逐条恢复或通过产品决议退出的 ``LEGACY_ACCEPTANCE_DEBT``。
+
+真正仍会被 pytest 收集的历史失败已经全部修复并转成普通回归门禁。CI 当前
+不再允许任何自动 xfail 豁免。债务清单的完整性由
+``test_legacy_acceptance_denominator.py`` 校验，业务状态仍以审计报告为准。
 """
 
 from __future__ import annotations
 
 # 注：完整 nodeid 路径，pytest 会按这个串匹配 item.nodeid
-KNOWN_FAILING_TESTS: frozenset[str] = frozenset({
+LEGACY_ACCEPTANCE_DEBT: frozenset[str] = frozenset({
     "tests/test_api_smoke.py::test_analysis_run_keeps_evidence_summary_when_long_answer_fails",
     "tests/test_api_smoke.py::test_auth_me_keeps_cached_session_when_cloud_is_temporarily_unavailable",
     "tests/test_api_smoke.py::test_chat_falls_back_to_local_retrieval_summary_when_llm_generation_times_out",
@@ -90,9 +89,6 @@ KNOWN_FAILING_TESTS: frozenset[str] = frozenset({
     "tests/test_api_smoke.py::test_vectorize_answer_creates_memory_doc_and_export_answer_writes_docx",
     "tests/test_api_smoke.py::test_weekly_review_analysis_ignores_polluted_event_line_background",
     "tests/test_api_smoke.py::test_workspace_import_builds_document_cards_and_knowledge_status",
-    "tests/test_auth_register_flow.py::test_register_restores_cloud_session_immediately",
-    "tests/test_badge_engine.py::test_closed_loop_meeting_badge_unlocks_and_awards_xp",
-    "tests/test_feishu_org_integration.py::test_local_mode_feishu_collaboration_requires_cloud_and_org",
     "tests/test_knowledge_v2.py::test_ingest_document_knowledge_moves_derived_intro_into_background_layer",
     "tests/test_knowledge_v2.py::test_retrieve_knowledge_bundle_semantic_recall_can_append_new_doc",
     "tests/test_local_model_optimizer.py::test_processes_card_and_virtual_path_without_moving_original_file",
@@ -106,15 +102,8 @@ KNOWN_FAILING_TESTS: frozenset[str] = frozenset({
     "tests/test_ai_template_fill.py::test_generate_chat_response_extreme_context_uses_relaxed_profile",
     "tests/test_ai_template_fill.py::test_generate_chat_response_retry_downgrades_to_fast_non_thinking",
     "tests/test_ai_template_fill.py::test_build_chat_generation_profile_prefers_shorter_first_answer_budget",
-    "tests/test_mobile_recording_text_ingest.py::test_mobile_recording_text_ingest_creates_text_only_records",
-    "tests/test_mobile_recording_text_ingest.py::test_mobile_recording_text_ingest_rejects_empty_text",
-    "tests/test_org_membership_apply_verify.py::test_apply_org_membership_raises_when_verify_stays_none",
-    "tests/test_org_membership_apply_verify.py::test_apply_org_membership_verifies_cloud_persistence",
-    "tests/test_organization_dna_v2.py::test_organization_dna_v2_collects_task_and_review_evolving_signals",
-    "tests/test_organization_dna_v2.py::test_organization_dna_v2_gap_stays_candidate_when_evidence_is_weak",
-    "tests/test_organization_dna_v2.py::test_organization_dna_v2_refresh_generates_snapshot",
-    "tests/test_review_visibility.py::test_department_lead_can_view_own_agent_execution_tasks_only",
-    "tests/test_review_visibility.py::test_department_lead_only_receives_own_department_summary",
-    "tests/test_task_cloud_shadow_sync.py::test_delete_event_line_uses_cloud_id_and_blocks_cloud_resurrection",
-    "tests/test_understanding_basic.py::TestBasicModeMinimalInput::test_human_brief_for_ppt_matches_user_value_shape",
 })
+
+# 只有“文件存在且 pytest 会收集”的失败才允许进入这里。当前为零；后续若要新增，
+# 必须同时提供负责人、退出条件和到期日期，不能再用不存在的 nodeid 粉饰门禁。
+KNOWN_FAILING_TESTS: frozenset[str] = frozenset()

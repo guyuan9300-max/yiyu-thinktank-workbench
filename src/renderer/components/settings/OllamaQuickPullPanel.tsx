@@ -31,9 +31,13 @@ function formatBytes(bytes: number): string {
 
 export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, currentModelName }: OllamaQuickPullPanelProps) {
   const [health, setHealth] = useState<OllamaHealthResponse | null>(null);
+  const [healthError, setHealthError] = useState('');
   const [recommended, setRecommended] = useState<OllamaRecommendedModel[]>([]);
+  const [recommendedError, setRecommendedError] = useState('');
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [pullStatus, setPullStatus] = useState<OllamaPullStatusResponse | null>(null);
+  const [pullStatusError, setPullStatusError] = useState('');
+  const [actionPending, setActionPending] = useState(false);
   const [actionError, setActionError] = useState<string>('');
   const [actionMessage, setActionMessage] = useState<string>('');
   const completedRef = useRef<string>('');
@@ -46,8 +50,9 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
     try {
       const h = await getOllamaHealth();
       setHealth(h);
+      setHealthError('');
     } catch (error) {
-      console.warn('[ollama] health failed', error);
+      setHealthError(error instanceof Error ? error.message : 'Ollama 状态读取失败');
     }
   }, []);
 
@@ -55,11 +60,12 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
     try {
       const r = await getOllamaRecommendedModels(capability);
       setRecommended(r.models);
+      setRecommendedError('');
       // dropdown 默认选中：优先用 profile 当前已配置的，否则用 recommended default
       const fallback = currentModelName || r.models.find((m) => m.default)?.name || '';
       if (fallback) setSelectedModel((prev) => prev || fallback);
     } catch (error) {
-      console.warn('[ollama] recommended failed', error);
+      setRecommendedError(error instanceof Error ? error.message : '推荐模型读取失败');
     }
   }, [capability, currentModelName]);
 
@@ -67,6 +73,7 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
     try {
       const s = await getOllamaPullStatus();
       setPullStatus(s);
+      setPullStatusError('');
       // 只在"这个 panel 自己触发的"下载完成时回调上层填配置
       // 否则会出现 panel A 下载完，panel B/C 也跟着把 baseUrl/model 填错的情况
       if (
@@ -82,7 +89,7 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
         await refreshHealth();
       }
     } catch (error) {
-      console.warn('[ollama] pull status failed', error);
+      setPullStatusError(error instanceof Error ? error.message : '模型下载状态读取失败');
     }
   }, [onModelReady, refreshHealth, thisPanelDownloadingModel]);
 
@@ -115,7 +122,8 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
   const installedNames = new Set((health?.installedModels || []).map((m) => m.name));
 
   const handlePull = async () => {
-    if (!selectedModel) return;
+    if (!selectedModel || actionPending) return;
+    setActionPending(true);
     setActionError('');
     setActionMessage('');
     completedRef.current = '';
@@ -131,16 +139,28 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
       }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '请求失败');
+    } finally {
+      setActionPending(false);
     }
   };
 
   const handleCancel = async () => {
+    if (actionPending) return;
+    setActionPending(true);
+    setActionError('');
+    setActionMessage('');
     try {
-      await cancelOllamaPull();
-      setActionMessage('已请求取消，下载即将停止');
+      const result = await cancelOllamaPull();
+      if (result.cancelled) {
+        setActionMessage('已请求取消，下载即将停止');
+      } else {
+        setActionError('当前下载已经结束，没有可取消的任务。');
+      }
       await refreshPullStatus();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '取消失败');
+    } finally {
+      setActionPending(false);
     }
   };
 
@@ -151,8 +171,15 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
 
   if (!health) {
     return (
-      <div className="rounded-2xl border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-500">
-        正在读取 Ollama 状态…
+      <div className={`rounded-2xl border px-3 py-2 text-[11px] ${
+        healthError ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-gray-200 bg-gray-50 text-gray-500'
+      }`}>
+        <p>{healthError || '正在读取 Ollama 状态…'}</p>
+        {healthError && (
+          <button type="button" onClick={() => void refreshHealth()} className="mt-2 font-bold underline underline-offset-2">
+            重新检测
+          </button>
+        )}
       </div>
     );
   }
@@ -199,6 +226,8 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
           当前在用：<span className="font-mono font-bold text-gray-900">{currentModelName}</span>
         </p>
       )}
+      {recommendedError && <p className="text-[11px] text-rose-600 break-words">{recommendedError}</p>}
+      {pullStatusError && <p className="text-[11px] text-rose-600 break-words">{pullStatusError}</p>}
       {/* 区分"这个 panel 自己在下载" vs "别的 panel 在下载" */}
       {(() => {
         const someoneDownloading = pullStatus?.inProgress;
@@ -219,7 +248,7 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
               <select
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
-                disabled={!canEdit || Boolean(someoneDownloading)}
+                disabled={!canEdit || actionPending || Boolean(someoneDownloading)}
                 className="block w-full rounded-xl border border-gray-200 bg-white px-2.5 py-2 text-[12px] font-bold text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-50"
               >
                 <option value="">— 选择推荐模型 —</option>
@@ -237,7 +266,7 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
                   <button
                     type="button"
                     onClick={() => handleUseInstalled(selectedModel)}
-                    disabled={!canEdit}
+                    disabled={!canEdit || actionPending}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 text-white px-3 py-2 text-[12px] font-bold hover:bg-emerald-700 disabled:opacity-50"
                   >
                     <CheckCircle2 size={13} /> 使用此已安装模型
@@ -246,7 +275,7 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
                   <button
                     type="button"
                     onClick={() => void handlePull()}
-                    disabled={!canEdit || !selectedModel}
+                    disabled={!canEdit || actionPending || !selectedModel}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#5B7BFE] text-white px-3 py-2 text-[12px] font-bold shadow-[0_4px_12px_rgba(91,123,254,0.18)] disabled:opacity-50"
                   >
                     <Download size={11} /> 下载模型
@@ -257,6 +286,7 @@ export function OllamaQuickPullPanel({ capability, canEdit, onModelReady, curren
                 <button
                   type="button"
                   onClick={() => void handleCancel()}
+                  disabled={actionPending}
                   className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-2 text-[12px] font-bold text-rose-600 hover:border-rose-300"
                 >
                   <X size={13} /> 取消下载

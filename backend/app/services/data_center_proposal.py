@@ -16,6 +16,8 @@ from app.models import (
 )
 from app.services.knowledge_v2 import new_id
 from app.services.meeting_followup import build_meeting_followup_proposal_drafts
+from app.services.business_command_gate import build_revision_token
+from app.services.data_center_schema import require_data_center_foundation_schema
 
 
 def _now_iso() -> str:
@@ -92,6 +94,23 @@ def build_proposal_dedupe_key(
     return f"{scope_type}:{scope_id}:{kind}:{normalized_title}:{refs_hash}"
 
 
+def proposal_draft_revision_from_row(row) -> str:
+    """Build a restart-stable optimistic concurrency token from authoritative fields."""
+
+    keys = (
+        "id", "scope_type", "scope_id", "client_id", "page", "mode", "kind",
+        "title", "summary", "rationale", "risk_level", "target_refs_json",
+        "source_refs_json", "boundary_notes_json", "payload_json", "source_prompt",
+        "route_decision_json", "answer_plan_json", "status", "dedupe_key",
+        "reviewed_at", "rejected_at", "rejected_reason", "promoted_proposal_id",
+        "created_at", "updated_at",
+    )
+    return build_revision_token(
+        namespace="data-center-proposal-draft-v1",
+        values=(row[key] for key in keys),
+    )
+
+
 def _row_to_draft(row) -> DataCenterProposalDraftRecord:
     return DataCenterProposalDraftRecord(
         id=str(row["id"]),
@@ -123,6 +142,7 @@ def _row_to_draft(row) -> DataCenterProposalDraftRecord:
         promotedProposalId=str(row["promoted_proposal_id"]) if row["promoted_proposal_id"] else None,
         createdAt=str(row["created_at"]),
         updatedAt=str(row["updated_at"]),
+        revision=proposal_draft_revision_from_row(row),
     )
 
 
@@ -251,7 +271,7 @@ def persist_data_center_proposal_drafts(
     answer_plan: AnswerPlanRecord | None,
     drafts: list[DataCenterProposalDraftRecord],
 ) -> tuple[list[DataCenterProposalDraftRecord], list[str], list[str]]:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     persisted_ids: list[str] = []
     deduped_ids: list[str] = []
     returned: list[DataCenterProposalDraftRecord] = []
@@ -346,7 +366,7 @@ def list_data_center_proposal_drafts(
     kind: str | None = None,
     limit: int = 60,
 ) -> list[DataCenterProposalDraftRecord]:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     where: list[str] = []
     params: list[object] = []
     if scope_type:
@@ -378,7 +398,7 @@ def get_data_center_proposal_draft(
     *,
     draft_id: str,
 ) -> DataCenterProposalDraftRecord | None:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     row = db.fetchone("SELECT * FROM data_center_proposal_drafts WHERE id = ?", (draft_id,))
     if not row:
         return None
@@ -395,7 +415,7 @@ def create_data_center_proposal_draft(
     source_prompt: str,
     draft: DataCenterProposalDraftRecord,
 ) -> DataCenterProposalDraftRecord:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     now = _now_iso()
     dedupe_key = build_proposal_dedupe_key(
         scope_type=scope_type,
@@ -462,7 +482,7 @@ def mark_data_center_proposal_draft_promoted(
     draft_id: str,
     promoted_ref_id: str,
 ) -> DataCenterProposalDraftRecord:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     now = _now_iso()
     db.execute(
         """
@@ -486,7 +506,7 @@ def mark_data_center_proposal_draft_reviewed(
     draft_id: str,
     note: str = "",
 ) -> DataCenterProposalDraftRecord:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     existing = db.fetchone("SELECT * FROM data_center_proposal_drafts WHERE id = ?", (draft_id,))
     if not existing:
         raise KeyError("proposal_draft_not_found")
@@ -518,7 +538,7 @@ def reject_data_center_proposal_draft(
     draft_id: str,
     reason: str = "",
 ) -> DataCenterProposalDraftRecord:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     existing = db.fetchone("SELECT * FROM data_center_proposal_drafts WHERE id = ?", (draft_id,))
     if not existing:
         raise KeyError("proposal_draft_not_found")
@@ -559,7 +579,7 @@ def promote_data_center_proposal_draft(
     created_by: str = "system",
     note: str = "",
 ) -> tuple[DataCenterProposalDraftRecord, str]:
-    ensure_data_center_proposal_draft_schema(db)
+    require_data_center_foundation_schema(db)
     existing = db.fetchone("SELECT * FROM data_center_proposal_drafts WHERE id = ?", (draft_id,))
     if not existing:
         raise KeyError("proposal_draft_not_found")

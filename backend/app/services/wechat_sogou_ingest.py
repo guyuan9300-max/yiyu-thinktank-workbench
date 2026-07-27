@@ -18,6 +18,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from app.db import Database, to_json
 from app.services.internet_crawler import now_iso
@@ -150,6 +151,8 @@ def run_wechat_sogou_ingest(
     max_pages: int = 5,
     per_page: int = 10,
     extra_query_aliases: list[str] | None = None,
+    organization_id: str = "",
+    authorize_before_persist: Callable[[], None] | None = None,
 ) -> WechatSogouIngestResult:
     """同步跑一次搜狗微信翻页抓取 → 入库 brand_official_corpus.
 
@@ -203,26 +206,35 @@ def run_wechat_sogou_ingest(
     now = now_iso()
     inserted: list[str] = []
     skipped_existing = 0
-    for title, sogou_url, snippet, author in all_raw:
-        origin_id = _stable_origin_id(title=title, author=author)
-        doc_id = f"doc_internet_{origin_id}"
-        # 幂等: 跨 ingest 重复跑也只插入一次.
-        existing = db.fetchone("SELECT id FROM documents WHERE id = ?", (doc_id,))
-        if existing:
-            skipped_existing += 1
-            continue
-        markdown = _build_markdown(
-            title=title,
-            sogou_url=sogou_url,
-            snippet=snippet,
-            author=author,
-            crawled_at=now,
-        )
-        excerpt = (snippet or title)[:480]
-        content_hash = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    def _persist(conn) -> None:
+        nonlocal skipped_existing
+        if authorize_before_persist is not None:
+            authorize_before_persist()
+        for title, sogou_url, snippet, author in all_raw:
+            origin_id = _stable_origin_id(title=title, author=author)
+            doc_id = f"doc_internet_{origin_id}"
+            # 幂等 + 归属复核: 同一个全局 id 不得被另一个客户静默占用.
+            existing = conn.execute(
+                "SELECT client_id FROM documents WHERE id = ?",
+                (doc_id,),
+            ).fetchone()
+            if existing:
+                if str(existing["client_id"] or "") != client_id:
+                    raise RuntimeError("wechat_document_identity_scope_conflict")
+                skipped_existing += 1
+                continue
+            markdown = _build_markdown(
+                title=title,
+                sogou_url=sogou_url,
+                snippet=snippet,
+                author=author,
+                crawled_at=now,
+            )
+            excerpt = (snippet or title)[:480]
+            content_hash = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
 
-        db.execute(
-            """INSERT INTO documents(
+            conn.execute(
+                """INSERT INTO documents(
                 id, client_id, folder_id, title, path, original_source_path, kind, source, excerpt, tags_json, created_at,
                 document_family_id, canonical_kind, origin_type, origin_id, is_searchable,
                 organization_id, department_id, department_ids_json, owner_user_id, source_entity_type, source_entity_id,
@@ -230,29 +242,35 @@ def run_wechat_sogou_ingest(
                 published_at, source_fetched_at, source_revision_no
             ) VALUES(?, ?, NULL, ?, ?, ?, 'wechat_excerpt', 'wechat_sogou_search', ?, ?, ?,
                      ?, 'wechat_article_excerpt', 'wechat_sogou_search', ?, 1,
-                     '', '', '[]', '', 'internet_source', ?,
+                     ?, '', '[]', '', 'internet_source', ?,
                      'project_public', 'brand_official_corpus', 'active',
                      NULL, ?, 1)""",
-            (
-                doc_id,
-                client_id,
-                title[:200],
-                sogou_url,
-                sogou_url,
-                excerpt,
-                to_json(["wechat_sogou_search", "brand_official_corpus", "title_snippet_only"]),
-                now,
-                f"family_wechat:{origin_id}",
-                origin_id,
-                origin_id,
-                now,
-            ),
-        )
-        v2_id = f"v2doc_{doc_id}"
-        existing_v2 = db.fetchone("SELECT id FROM v2_documents WHERE id = ?", (v2_id,))
-        if not existing_v2:
-            db.execute(
-                """INSERT INTO v2_documents(
+                (
+                    doc_id,
+                    client_id,
+                    title[:200],
+                    sogou_url,
+                    sogou_url,
+                    excerpt,
+                    to_json(["wechat_sogou_search", "brand_official_corpus", "title_snippet_only"]),
+                    now,
+                    f"family_wechat:{origin_id}",
+                    origin_id,
+                    organization_id,
+                    origin_id,
+                    now,
+                ),
+            )
+            v2_id = f"v2doc_{doc_id}"
+            existing_v2 = conn.execute(
+                "SELECT client_id FROM v2_documents WHERE id = ?",
+                (v2_id,),
+            ).fetchone()
+            if existing_v2 and str(existing_v2["client_id"] or "") != client_id:
+                raise RuntimeError("wechat_v2_document_identity_scope_conflict")
+            if not existing_v2:
+                conn.execute(
+                    """INSERT INTO v2_documents(
                     id, client_id, document_id, original_path, managed_path, markdown_path, file_name, kind,
                     material_layer, visible_category, secondary_category, parse_status, parse_error,
                     preview_text, doc_index_text, content_hash, markdown_content, classification_confidence,
@@ -263,30 +281,31 @@ def run_wechat_sogou_ingest(
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'wechat_excerpt', 'evidence', '互联网补充资料', '微信公众号摘要',
                           'completed', NULL, ?, '', ?, ?, 0.85,
                           ?, 'wechat_article_excerpt', 'wechat_sogou_search', ?, 1,
-                          '', '', '[]', '',
+                          ?, '', '[]', '',
                           'internet_source', ?, 'project_public', 'brand_official_corpus', 'active',
                           ?, ?)""",
-                (
-                    v2_id,
-                    client_id,
-                    doc_id,
-                    sogou_url,
-                    sogou_url,
-                    sogou_url,
-                    title[:200],
-                    excerpt[:500],
-                    content_hash,
-                    markdown,
-                    f"family_wechat:{origin_id}",
-                    origin_id,
-                    origin_id,
-                    now,
-                    now,
-                ),
-            )
-        inserted.append(doc_id)
+                    (
+                        v2_id,
+                        client_id,
+                        doc_id,
+                        sogou_url,
+                        sogou_url,
+                        sogou_url,
+                        title[:200],
+                        excerpt[:500],
+                        content_hash,
+                        markdown,
+                        f"family_wechat:{origin_id}",
+                        origin_id,
+                        organization_id,
+                        origin_id,
+                        now,
+                        now,
+                    ),
+                )
+            inserted.append(doc_id)
 
-    db.conn.commit()
+    db.run_in_transaction(_persist)
 
     return WechatSogouIngestResult(
         client_id=client_id,

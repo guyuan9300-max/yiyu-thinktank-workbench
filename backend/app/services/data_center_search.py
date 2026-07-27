@@ -10,15 +10,22 @@ from app.models import (
     RetrievalModelSettingsRecord,
     RetrievalTraceRecord,
     RouteDecisionRecord,
+    normalize_retrieval_stage,
 )
 from app.services.data_center_access import DataCenterAccessContext
+from app.services.evidence_identity_resolver import (
+    EvidenceIdentityResolutionError,
+    resolve_active_evidence_identity,
+)
 from app.services.evidence_quality import classify_evidence_quality
+from app.services.grounded_answer_truth import StrictSourceScope, resolve_strict_source_scope
 from app.services.knowledge_v2 import (
     CitationMatch,
     backfill_client_document_family_metadata,
     materialize_workspace_native_documents,
     retrieve_knowledge_bundle,
 )
+from app.services.resolved_retrieval_scope import ResolvedRetrievalScope
 
 
 def _uses_data_source(route_decision: RouteDecisionRecord, *candidates: str) -> bool:
@@ -78,17 +85,71 @@ def _list_value(item: dict[str, object], *keys: str) -> list[str]:
     return result
 
 
+_AUTHORITATIVE_ENTITY_TYPE_BY_SOURCE_TYPE = {
+    "meeting_note": "meeting",
+    "task_attachment": "task",
+}
+
+
+def _server_authoritative_entity_identity(
+    item: dict[str, object], *, source_type: str
+) -> tuple[str | None, str | None]:
+    """Adapt a server-built state row to a typed entity identity.
+
+    This deliberately ignores caller-supplied ``sourceEntityType`` and accepts
+    only source kinds whose page-context collectors already read stable database
+    rows.  Candidate judgments and topic clusters therefore remain unverified
+    evidence and cannot acquire publication authority by copying an id-shaped
+    string into a document slot.
+    """
+
+    entity_type = _AUTHORITATIVE_ENTITY_TYPE_BY_SOURCE_TYPE.get(source_type)
+    if entity_type is None:
+        return None, None
+    if entity_type == "meeting":
+        entity_id = _string_value(item, "id", "meetingId", "meeting_id")
+    elif entity_type == "task":
+        entity_id = _string_value(item, "id", "taskId", "task_id")
+    return (entity_type, entity_id) if entity_id else (None, None)
+
+
 def _to_evidence_item(index: int, item: dict[str, object], *, prefix: str, source_type: str, stage: str) -> EvidenceItem:
+    document_id = _string_value(item, "documentId", "document_id")
+    knowledge_document_id = _string_value(
+        item, "knowledgeDocumentId", "knowledge_document_id"
+    )
+    v2_document_id = _string_value(item, "v2DocumentId", "v2_document_id")
+    chunk_id = _string_value(item, "chunkId", "chunk_id", "v2ChunkId", "v2_chunk_id")
+    slots = (document_id, knowledge_document_id, v2_document_id, chunk_id)
+    has_complete_document_identity = source_type == "knowledge_chunk" and all(slots)
+    if not has_complete_document_identity:
+        document_id = knowledge_document_id = v2_document_id = chunk_id = None
+    source_entity_type, source_entity_id = _server_authoritative_entity_identity(
+        item, source_type=source_type
+    )
     return EvidenceItem(
         id=f"{prefix}_{index}",
         title=str(item.get("title") or "资料"),
         excerpt=str(item.get("excerpt") or item.get("summary") or item.get("normalized_claim") or ""),
         sourceType=source_type,
-        documentId=str(item.get("documentId") or item.get("document_id") or item.get("id") or "") or None,
-        path=str(item.get("path") or item.get("sourceUrl") or "") or None,
-        originalPath=str(item.get("originalPath") or item.get("original_path") or "") or None,
-        managedPath=str(item.get("managedPath") or item.get("managed_path") or "") or None,
-        markdownPath=str(item.get("markdownPath") or item.get("markdown_path") or "") or None,
+        documentId=document_id,
+        knowledgeDocumentId=knowledge_document_id,
+        v2DocumentId=v2_document_id,
+        chunkId=chunk_id,
+        sourceEntityType=source_entity_type,
+        sourceEntityId=source_entity_id,
+        path=(str(item.get("path") or item.get("sourceUrl") or "") or None)
+        if has_complete_document_identity
+        else None,
+        originalPath=(str(item.get("originalPath") or item.get("original_path") or "") or None)
+        if has_complete_document_identity
+        else None,
+        managedPath=(str(item.get("managedPath") or item.get("managed_path") or "") or None)
+        if has_complete_document_identity
+        else None,
+        markdownPath=(str(item.get("markdownPath") or item.get("markdown_path") or "") or None)
+        if has_complete_document_identity
+        else None,
         openableKind=str(item.get("openableKind") or item.get("openable_kind") or "") or None,
         sourceAvailability=str(item.get("sourceAvailability") or item.get("source_availability") or "") or None,
         originalAvailable=bool(item.get("originalAvailable") if item.get("originalAvailable") is not None else item.get("original_available")) if (
@@ -97,7 +158,10 @@ def _to_evidence_item(index: int, item: dict[str, object], *, prefix: str, sourc
         machineReadableAvailable=bool(item.get("machineReadableAvailable") if item.get("machineReadableAvailable") is not None else item.get("machine_readable_available")) if (
             item.get("machineReadableAvailable") is not None or item.get("machine_readable_available") is not None
         ) else None,
-        openOriginalDisabledReason=str(item.get("openOriginalDisabledReason") or item.get("open_original_disabled_reason") or "") or None,
+        openOriginalDisabledReason=(
+            str(item.get("openOriginalDisabledReason") or item.get("open_original_disabled_reason") or "")
+            or None
+        ) if has_complete_document_identity else "资料关系尚未完成",
         displayPath=_string_value(item, "displayPath", "display_path"),
         virtualOptimizedPath=_string_value(item, "virtualOptimizedPath", "virtual_optimized_path"),
         pathOptimizationStatus=_string_value(item, "pathOptimizationStatus", "path_optimization_status"),
@@ -110,7 +174,7 @@ def _to_evidence_item(index: int, item: dict[str, object], *, prefix: str, sourc
         riskNotes=_string_value(item, "riskNotes", "risk_notes"),
         score=float(item.get("score") or 0.0) if item.get("score") is not None else None,
         sectionLabel=str(item.get("sectionLabel") or "") or None,
-        retrievalStage=str(item.get("sourceStage") or stage),
+        retrievalStage=normalize_retrieval_stage(item.get("sourceStage") or stage),
         # 迭代 1：把上游字典里的创建时间/类型透传给 EvidenceItem，
         # 让 evidence_quality 做真实时间衰减。
         createdAt=_string_value(item, "createdAt", "created_at"),
@@ -118,22 +182,40 @@ def _to_evidence_item(index: int, item: dict[str, object], *, prefix: str, sourc
     )
 
 
-def _citation_to_evidence_item(index: int, item: CitationMatch) -> EvidenceItem:
+def _citation_to_evidence_item(
+    db: Database,
+    *,
+    client_id: str,
+    access_context: DataCenterAccessContext,
+    index: int,
+    item: CitationMatch,
+) -> EvidenceItem:
+    identity = resolve_active_evidence_identity(
+        db,
+        client_id=client_id,
+        actor_scope=access_context,
+        chunk_id=item.chunk_id,
+    )
     return EvidenceItem(
         id=f"bundle_{index}",
         title=str(item.title or "资料"),
         excerpt=str(item.excerpt or ""),
         sourceType="knowledge_chunk",
-        documentId=str(item.knowledge_document_id or "") or None,
+        documentId=identity.document_id,
+        knowledgeDocumentId=identity.knowledge_document_id,
+        v2DocumentId=identity.v2_document_id,
+        chunkId=identity.chunk_id,
         documentFamilyId=str(item.document_family_id or "") or None,
         canonicalKind=str(item.canonical_kind or "") or None,
         originType=str(item.origin_type or "") or None,
         originId=str(item.origin_id or "") or None,
         isSearchable=item.is_searchable,
-        path=str(item.path or "") or None,
-        originalPath=str(item.original_path or "") or None,
-        managedPath=str(item.managed_path or "") or None,
-        markdownPath=str(item.markdown_path or "") or None,
+        # Renderer access is always mediated by DQA authorized-content; no
+        # filesystem path crosses this publication boundary.
+        path=None,
+        originalPath=None,
+        managedPath=None,
+        markdownPath=None,
         openableKind=str(item.openable_kind or "") or None,
         sourceAvailability=str(item.source_availability or "") or None,
         originalAvailable=item.original_available,
@@ -151,8 +233,55 @@ def _citation_to_evidence_item(index: int, item: CitationMatch) -> EvidenceItem:
         riskNotes=str(item.risk_notes or "") or None,
         score=float(item.score or 0.0),
         sectionLabel=str(item.section_label or "") or None,
-        retrievalStage=str(item.source_stage or "raw_chunk"),
+        retrievalStage=normalize_retrieval_stage(item.source_stage),
     )
+
+
+def _authorized_citation_items(
+    db: Database,
+    *,
+    client_id: str,
+    access_context: DataCenterAccessContext,
+    citations: list[CitationMatch],
+    strict_boundary: bool,
+    required_document_ids: frozenset[str] | None = None,
+) -> tuple[list[EvidenceItem], list[str]]:
+    """Resolve document citations independently so one bad sibling cannot widen scope."""
+
+    items: list[EvidenceItem] = []
+    exclusion_reasons: list[str] = []
+    for index, citation in enumerate(citations, start=1):
+        try:
+            items.append(
+                _citation_to_evidence_item(
+                    db,
+                    client_id=client_id,
+                    access_context=access_context,
+                    index=index,
+                    item=citation,
+                )
+            )
+        except EvidenceIdentityResolutionError as exc:
+            exclusion_reasons.append(str(exc.code or "identity_resolution_failed"))
+    if strict_boundary:
+        required_ids = frozenset(required_document_ids or ())
+        resolved_ids = {
+            str(item.documentId or "").strip()
+            for item in items
+            if str(item.documentId or "").strip()
+        }
+        # A strict retrieval may contain an unanchored duplicate summary beside
+        # a real v2 chunk from the same exact document.  The duplicate cannot
+        # become a citation, but it must not poison the authorized sibling.
+        # Fail closed unless every exact document in the strict receipt still
+        # has at least one fully resolved citation identity.
+        if not required_ids or not required_ids.issubset(resolved_ids):
+            raise EvidenceIdentityResolutionError(
+                exclusion_reasons[0]
+                if exclusion_reasons
+                else "strict_evidence_identity_incomplete"
+            )
+    return items, exclusion_reasons
 
 
 def _dedupe_items(items: list[EvidenceItem], *, limit: int = 120) -> list[EvidenceItem]:
@@ -179,8 +308,24 @@ def build_data_center_retrieval_items(
     route_decision: RouteDecisionRecord,
     settings: RetrievalModelSettingsRecord,
     access_context: DataCenterAccessContext | dict[str, object] | None = None,
+    source_scope_mode: str = "auto",
     working_document_ids: list[str] | None = None,
-) -> tuple[list[EvidenceItem], RetrievalTraceRecord | None]:
+    resolved_scope: ResolvedRetrievalScope | None = None,
+) -> tuple[list[EvidenceItem], RetrievalTraceRecord | None, StrictSourceScope]:
+    strict_source_scope = resolve_strict_source_scope(
+        db,
+        client_id=client_id,
+        prompt=prompt,
+        working_document_ids=working_document_ids,
+        source_scope_mode=source_scope_mode,
+        access_context=access_context,
+    )
+    if strict_source_scope.applies_boundary and strict_source_scope.status != "resolved":
+        return [], page_context.retrievalTrace, strict_source_scope
+    if resolved_scope is not None and resolved_scope.decision != "PASS":
+        raise ValueError("resolved retrieval scope must be PASS before retrieval")
+    if resolved_scope is None and not strict_source_scope.applies_boundary:
+        raise ValueError("resolved document allowlist is required for ordinary retrieval")
     is_client_scope = page_context.scopeType == "client"
     base_items: list[EvidenceItem] = []
     is_official_registry = route_decision.intent == "official_judgment_registry"
@@ -195,7 +340,7 @@ def build_data_center_retrieval_items(
         page_context=page_context,
         route_decision=route_decision,
     )
-    use_reading_pack_v2 = (
+    use_reading_pack_v2 = bool(client_id) and strict_source_scope.applies_boundary or (
         workspace_chat_requires_v2
         or is_client_scope
         and not is_official_registry
@@ -293,8 +438,32 @@ def build_data_center_retrieval_items(
     bundle_items: list[EvidenceItem] = []
     bundle_summary: dict[str, object] = {}
     if use_reading_pack_v2 and client_id:
-        backfill_client_document_family_metadata(db, client_id)
-        materialize_workspace_native_documents(db, data_dir=data_dir, client_id=client_id)
+        # Index maintenance is an auto-scope concern.  A strict request must be
+        # observational until its exact allowlist is proven; otherwise even a
+        # missing-file failure can mutate folders/documents before the gate.
+        if not strict_source_scope.applies_boundary:
+            backfill_client_document_family_metadata(db, client_id)
+            materialize_workspace_native_documents(db, data_dir=data_dir, client_id=client_id)
+        strict_source_scope = resolve_strict_source_scope(
+            db,
+            client_id=client_id,
+            prompt=prompt,
+            working_document_ids=working_document_ids,
+            source_scope_mode=source_scope_mode,
+            access_context=access_context,
+        )
+        if strict_source_scope.applies_boundary and strict_source_scope.status != "resolved":
+            return [], page_context.retrievalTrace, strict_source_scope
+        if resolved_scope is not None:
+            allowed_document_ids = resolved_scope.document_ids
+            if not allowed_document_ids:
+                raise ValueError("resolved document allowlist must not be empty")
+            if strict_source_scope.applies_boundary and frozenset(allowed_document_ids) != strict_source_scope.document_ids:
+                raise ValueError("strict source scope no longer matches the resolved receipt")
+        else:
+            # Compatibility for the pre-existing direct strict-source entry:
+            # the strict resolver already produced an exact hard allowlist.
+            allowed_document_ids = tuple(sorted(strict_source_scope.document_ids))
         bundle = retrieve_knowledge_bundle(
             db,
             data_dir,
@@ -302,14 +471,40 @@ def build_data_center_retrieval_items(
             prompt,
             access_context=access_context,
             priority_document_ids=working_document_ids,
+            allowed_document_ids=allowed_document_ids,
         )
         bundle_summary = bundle.retrieval_summary if isinstance(bundle.retrieval_summary, dict) else {}
-        for index, citation in enumerate(bundle.citations, start=1):
-            bundle_items.append(_citation_to_evidence_item(index, citation))
+        bundle_summary["strictSourceScope"] = strict_source_scope.as_dict()
+        # Ordinary cross-library retrieval may return state/event annotations
+        # beside raw document chunks.  Those annotations do not have a
+        # v2_chunks anchor and therefore cannot be published as document
+        # citations.  Exclude only the invalid item and keep valid siblings;
+        # strict attached-file mode remains fail-closed because every item must
+        # belong to the exact allowlist.
+        bundle_items, identity_exclusion_reasons = _authorized_citation_items(
+            db,
+            client_id=client_id,
+            access_context=access_context,
+            citations=list(bundle.citations),
+            strict_boundary=strict_source_scope.applies_boundary,
+            required_document_ids=(
+                strict_source_scope.document_ids
+                if strict_source_scope.applies_boundary
+                else None
+            ),
+        )
+        if identity_exclusion_reasons:
+            bundle_summary["identityExcludedCount"] = len(identity_exclusion_reasons)
+            bundle_summary["identityExclusionReasons"] = list(
+                dict.fromkeys(identity_exclusion_reasons)
+            )[:8]
 
     # P2.14 FREEZE(answer-shaping-merged-evidence-limit): 合并后的 evidence pool 当前仍只保留前 120 条。
     merged_limit = 160 if use_reading_pack_v2 else 120
-    merged_items = _dedupe_items([*bundle_items, *base_items], limit=merged_limit)
+    merged_items = _dedupe_items(
+        bundle_items if strict_source_scope.applies_boundary else [*bundle_items, *base_items],
+        limit=merged_limit,
+    )
     lexical_hits = len(base_items)
     vector_hits = len(bundle_items)
     raw_chunk_hits = sum(1 for item in merged_items if item.retrievalStage == "raw_chunk")
@@ -342,9 +537,15 @@ def build_data_center_retrieval_items(
                     if str(item).strip()
                 ],
                 "workingDocumentHitCount": int(bundle_summary.get("workingDocumentHitCount") or trace.workingDocumentHitCount or 0),
+                "identityExcludedCount": int(bundle_summary.get("identityExcludedCount") or 0),
+                "identityExclusionReasons": [
+                    str(item)
+                    for item in bundle_summary.get("identityExclusionReasons", [])
+                    if str(item).strip()
+                ][:8],
             }
         )
-    return merged_items, trace
+    return merged_items, trace, strict_source_scope
 
 
 def run_data_center_search(

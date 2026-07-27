@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
+from app.services.memory_foundation import create_system_clarification_record
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,6 +48,10 @@ class _DbLike(Protocol):
     def execute(self, sql: str, params: tuple = ...) -> Any: ...
     def fetchone(self, sql: str, params: tuple = ...) -> Any: ...
     def fetchall(self, sql: str, params: tuple = ...) -> Any: ...
+
+
+class MeetingMinuteScopeError(ValueError):
+    """The processor could not prove the client belongs to its trusted workspace."""
 
 
 def _now_iso() -> str:
@@ -148,6 +154,8 @@ def process_meeting_minute(
     db: _DbLike, *,
     client_id: str,
     minute_text: str,
+    trusted_sandbox_id: str,
+    trusted_organization_id: str,
     actor_type: str = "internal_ai",
     actor_id: str = "meeting_minute_processor",
     session_id: str | None = None,
@@ -171,9 +179,31 @@ def process_meeting_minute(
     t0 = time.time()
     errors: list[str] = []
 
-    # 客户名 (Agent Log 用)
-    client_row = db.fetchone("SELECT name FROM clients WHERE id = ?", (client_id,))
-    client_name = dict(client_row)["name"] if client_row else client_id
+    # Scope is frozen by the HTTP/workspace boundary and re-proved here before
+    # *any* fact, log, approval or event-line write.  A request payload cannot
+    # supply or override these values, and an orphan client never gets a
+    # guessed/default main line.
+    sandbox_id = str(trusted_sandbox_id or "").strip()
+    organization_id = str(trusted_organization_id or "").strip()
+    if not sandbox_id:
+        raise MeetingMinuteScopeError("trusted sandbox is required")
+    client_row = db.fetchone(
+        """
+        SELECT c.id, c.name, c.sandbox_id,
+               COALESCE(s.organization_id, '') AS organization_id
+        FROM clients c
+        JOIN sandboxes s ON s.id = c.sandbox_id
+        WHERE c.id = ?
+          AND COALESCE(c.sandbox_id, '') = ?
+          AND COALESCE(s.organization_id, '') = ?
+        LIMIT 1
+        """,
+        (client_id, sandbox_id, organization_id),
+    )
+    if client_row is None:
+        raise MeetingMinuteScopeError("client does not belong to the trusted workspace")
+    client_id = str(client_row["id"])
+    client_name = str(client_row["name"] or client_id)
 
     # 1. Agent Run Log start (R2 fix-2 缺口 1: idempotency_key 真记录)
     run_id = log_agent_run_start(
@@ -354,28 +384,23 @@ def process_meeting_minute(
     for clar in (extracted.get("clarifications") or [])[:10]:
         if not isinstance(clar, dict):
             continue
-        clar_id = f"clar_mm_{uuid.uuid4().hex[:20]}"
         try:
-            db.execute(
-                """INSERT INTO clarification_records (
-                    id, scope_type, scope_id, slot_key, question, status,
-                    write_scope_json, resolved_fact_ids_json, reusable,
-                    created_at, updated_at
-                ) VALUES (?, 'client', ?, ?, ?, 'pending', ?, '[]', 0, ?, ?)""",
-                (
-                    clar_id, client_id,
-                    f"meeting/{run_id}/{clar_id[-8:]}",
-                    str(clar.get("question", ""))[:500],
-                    json.dumps({
-                        "source": "meeting_minute_processor",
-                        "run_id": run_id,
-                        "why": clar.get("why", ""),
-                        "options": clar.get("options", []),
-                    }, ensure_ascii=False),
-                    now, now,
-                ),
+            record = create_system_clarification_record(
+                db,
+                scope_type="client",
+                scope_id=client_id,
+                slot_key=f"meeting/{run_id}/{uuid.uuid4().hex[:8]}",
+                question=str(clar.get("question", ""))[:500],
+                producer="meeting_minute_processor",
+                producer_context={
+                    "source": "meeting_minute_processor",
+                    "run_id": run_id,
+                    "why": clar.get("why", ""),
+                    "options": clar.get("options", []),
+                },
+                reusable=False,
             )
-            new_clarifications.append({"clarification_id": clar_id, **clar})
+            new_clarifications.append({"clarification_id": record.id, **clar})
         except Exception as exc:
             errors.append(f"写 clarification 失败: {exc}")
 
@@ -393,8 +418,17 @@ def process_meeting_minute(
     try:
         # 找客户的 event_line; 没有就 fallback 建一条"客户主线"
         el_row = db.fetchone(
-            "SELECT id FROM event_lines WHERE primary_client_id = ? LIMIT 1",
-            (client_id,),
+            """
+            SELECT id
+            FROM event_lines
+            WHERE primary_client_id = ?
+              AND COALESCE(sandbox_id, '') = ?
+              AND COALESCE(organization_id, '') = ?
+              AND visibility_scope = 'project_public'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (client_id, sandbox_id, organization_id),
         )
         if el_row:
             event_line_id = dict(el_row)["id"]
@@ -402,10 +436,11 @@ def process_meeting_minute(
             event_line_id = f"el_meeting_{uuid.uuid4().hex[:20]}"
             db.execute(
                 """INSERT INTO event_lines (
-                    id, primary_client_id, name, stage, status,
+                    id, sandbox_id, organization_id, visibility_scope,
+                    primary_client_id, name, stage, status,
                     current_blocker, next_step, created_at, updated_at
-                ) VALUES (?, ?, ?, '进行中', 'active', '', '', ?, ?)""",
-                (event_line_id, client_id, f"{client_name} 主线", now, now),
+                ) VALUES (?, ?, ?, 'project_public', ?, ?, '进行中', 'active', '', '', ?, ?)""",
+                (event_line_id, sandbox_id, organization_id, client_id, f"{client_name} 主线", now, now),
             )
         # 抽 meeting 时间 (从第 1 条 fact 的 time 或当前时间)
         meeting_time = now

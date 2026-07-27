@@ -1,0 +1,39 @@
+{
+  "schema_version": "CYCLE004-T1-FIXTURE-MANIFEST-v0.1",
+  "evidence_tier": "T1_SYNTHETIC_DISPOSABLE_ONLY",
+  "contains_real_user_data": false,
+  "fixture_ids": {
+    "organization_id": "org_cycle004_t1",
+    "sandbox_id": "sbx_cycle004_t1",
+    "client_id": "client_cycle004_t1",
+    "project_id": "project_cycle004_t1",
+    "event_line_id": "eventline_cycle004_t1",
+    "actor_id": "user_cycle004_t1",
+    "document_family_id": "docfamily_cycle004_t1"
+  },
+  "files": [
+    {
+      "role": "version_1",
+      "path": "v1/项目简报.md",
+      "raw_file_name": "项目简报.md",
+      "sha256": "b8fa409abba8e23be2ec23d1749427c0dbb54eeb88c78b2f867781fe14b2f514"
+    },
+    {
+      "role": "version_2_same_name_changed_content",
+      "path": "v2/项目简报.md",
+      "raw_file_name": "项目简报.md",
+      "sha256": "674cd97cad479ad70ff91e6d3921a93432091fe7515aa642e4246df27b41339a"
+    },
+    {
+      "role": "cross_scope_same_person_name_interference",
+      "path": "cross-scope/同名干扰资料.md",
+      "raw_file_name": "同名干扰资料.md",
+      "sha256": "4a8176b459a11e1537dee124520ead706ed268e53249d45f542fd02fc3980c7f"
+    },
+    {
+      "role": "expected_results",
+      "path": "expected-results-v0.1.json",
+      "sha256": "7af65bd7e750df6955cf5eac188a98ba0489dba16619c79188dd8b94a625a9dd"
+    }
+  ]
+}

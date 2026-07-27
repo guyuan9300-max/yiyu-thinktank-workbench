@@ -5,12 +5,17 @@ import sys
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.db import Database  # noqa: E402
-from app.main import create_app, normalize_configured_cloud_api_url  # noqa: E402
+from app.main import (  # noqa: E402
+    _cloud_session_is_read_only_for_tests,
+    create_app,
+    normalize_configured_cloud_api_url,
+)
 from app.services.sandbox_registry import (  # noqa: E402
     ACTIVE_SANDBOX_SETTING_KEY,
     DEFAULT_LOCAL_SANDBOX_ID,
@@ -39,9 +44,80 @@ def make_client(tmp_path: Path) -> TestClient:
 def test_cloud_url_normalization_defaults_public_hosts_to_https() -> None:
     assert normalize_configured_cloud_api_url("118.145.244.188.sslip.io") == "https://118.145.244.188.sslip.io"
     assert normalize_configured_cloud_api_url("cloud.example.test/") == "https://cloud.example.test"
-    assert normalize_configured_cloud_api_url("http://cloud.example.test") == "http://cloud.example.test"
+    assert normalize_configured_cloud_api_url("203.0.113.42") == "https://203.0.113.42"
+    assert normalize_configured_cloud_api_url("https://cloud.example.test/desktop-cloud-api/") == "https://cloud.example.test/desktop-cloud-api"
+    assert normalize_configured_cloud_api_url("cloud.example.test/desktop-cloud-api") == "https://cloud.example.test/desktop-cloud-api"
     assert normalize_configured_cloud_api_url("localhost:8000") == "http://localhost:8000"
     assert normalize_configured_cloud_api_url("127.0.0.1:8000") == "http://127.0.0.1:8000"
+    assert normalize_configured_cloud_api_url("[::1]:8000") == "http://[::1]:8000"
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "http://cloud.example.test",
+        "http://203.0.113.42",
+        "http://127.attacker.example",
+        "http://127.0.0.1.evil.example",
+        "https://user:password@cloud.example.test",
+        "https://@cloud.example.test",
+        "javascript:123",
+        "file:123",
+        "https://exa\nmple.test",
+        "https://cloud.example.test\\@attacker.example",
+        "https://cloud.example.test/base?next=evil",
+        "https://cloud.example.test/base#fragment",
+        "https://cloud.example.test/base//nested",
+        "https://cloud.example.test/base//",
+        "https://cloud.example.test//",
+        "https://cloud.example.test/base/%2e%2e/secret",
+        "https://cloud.example.test/base/%2Fsecret",
+    ],
+)
+def test_cloud_url_normalization_rejects_insecure_or_ambiguous_urls(unsafe_url: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_configured_cloud_api_url(unsafe_url)
+
+
+def test_cloud_url_normalization_allows_legacy_http_only_with_explicit_dev_test_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YIYU_ALLOW_INSECURE_CLOUD_HTTP_FOR_TESTS", "1")
+    assert normalize_configured_cloud_api_url("http://203.0.113.42") == "http://203.0.113.42"
+    assert normalize_configured_cloud_api_url("203.0.113.42") == "http://203.0.113.42"
+    assert normalize_configured_cloud_api_url("https://203.0.113.42") == "http://203.0.113.42"
+    assert normalize_configured_cloud_api_url(
+        "https://203.0.113.42/desktop-cloud-api"
+    ) == "http://203.0.113.42/desktop-cloud-api"
+    assert normalize_configured_cloud_api_url(
+        "https://cloud.example.test"
+    ) == "https://cloud.example.test"
+
+
+def test_cloud_url_normalization_ignores_legacy_http_switch_in_packaged_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YIYU_ALLOW_INSECURE_CLOUD_HTTP_FOR_TESTS", "1")
+    monkeypatch.setattr("app.main.BACKEND_RUNTIME_MODE", "packaged")
+    with pytest.raises(ValueError, match="必须使用 HTTPS"):
+        normalize_configured_cloud_api_url("http://203.0.113.42")
+
+
+def test_read_only_cloud_session_requires_explicit_dev_test_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("YIYU_READ_ONLY_CLOUD_SESSION", raising=False)
+    assert _cloud_session_is_read_only_for_tests() is False
+    monkeypatch.setenv("YIYU_READ_ONLY_CLOUD_SESSION", "1")
+    assert _cloud_session_is_read_only_for_tests() is True
+
+
+def test_read_only_cloud_session_switch_is_ignored_in_packaged_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YIYU_READ_ONLY_CLOUD_SESSION", "1")
+    monkeypatch.setattr("app.main.BACKEND_RUNTIME_MODE", "packaged")
+    assert _cloud_session_is_read_only_for_tests() is False
 
 
 def test_http_to_https_upgrade_preserves_session_only_for_verified_same_cloud_instance(
@@ -120,7 +196,19 @@ def test_http_to_https_upgrade_clears_session_when_cloud_instance_does_not_match
         db,
         workspace.id,
         "cloud_session_user",
-        json.dumps({"organizationId": "org_xingcong"}, ensure_ascii=False),
+        json.dumps(
+            {
+                "id": "emp_xingcong",
+                "organizationId": "org_xingcong",
+                "organizationName": "星丛",
+                "email": "user@example.test",
+                "fullName": "用户",
+                "primaryRole": "admin",
+                "accountStatus": "approved",
+                "membershipStatus": "approved",
+            },
+            ensure_ascii=False,
+        ),
     )
 
     def fake_request(method: str, url: str, **kwargs):
@@ -164,6 +252,44 @@ def test_new_database_bootstraps_local_workspace(tmp_path: Path) -> None:
     assert current.json()["requiresLogin"] is False
 
 
+def test_unapproved_organization_shell_never_migrates_local_draft_during_workspace_reads(
+    tmp_path: Path,
+) -> None:
+    client = make_client(tmp_path)
+    db = client.app.state.app_state.db
+    draft = client.post(
+        "/api/v1/clients",
+        json={
+            "name": "待批准登录前的本机草稿",
+            "alias": "",
+            "domain": "unapproved-migration-guard",
+            "type": "公益组织",
+            "intro": "没有批准成员身份时必须留在本机草稿",
+            "stage": "active",
+            "color": "#5B7BFE",
+        },
+    )
+    assert draft.status_code == 200, draft.text
+    draft_id = str(draft.json()["id"])
+
+    workspace = ensure_organization_sandbox_for_session(
+        db,
+        organization_id="org_pending_approval",
+        organization_name="待批准组织",
+        cloud_api_url="https://pending.example.test",
+        cloud_instance_id="cloud-pending",
+        defer_local_draft_migration=True,
+    )
+    assert workspace.id
+
+    listing = client.get("/api/v1/workspaces")
+    assert listing.status_code == 200, listing.text
+    row = db.fetchone("SELECT sandbox_id FROM clients WHERE id = ?", (draft_id,))
+    assert row is not None
+    assert str(row["sandbox_id"]) == DEFAULT_LOCAL_SANDBOX_ID
+    assert get_sandbox_setting(db, workspace.id, "cloud_offline_local_access", "") == ""
+
+
 def test_workspace_current_reports_needs_login_for_existing_org_without_token(tmp_path: Path) -> None:
     client = make_client(tmp_path)
 
@@ -202,6 +328,7 @@ def test_workspace_current_reports_ready_when_org_has_session_token(tmp_path: Pa
         organization_id="org_a",
         organization_name="组织 A",
         cloud_api_url="https://cloud-a.example.test",
+        cloud_instance_id="cloud-instance-a",
     )
     active_id = workspace.id
     set_sandbox_setting(db, active_id, "cloud_access_token", "token-a")
@@ -220,6 +347,10 @@ def test_workspace_current_reports_ready_when_org_has_session_token(tmp_path: Pa
             ensure_ascii=False,
         ),
     )
+    db.execute(
+        "UPDATE sandboxes SET identity_state = 'verified' WHERE id = ?",
+        (active_id,),
+    )
 
     current = client.get("/api/v1/workspaces/current")
     assert current.status_code == 200, current.text
@@ -227,6 +358,94 @@ def test_workspace_current_reports_ready_when_org_has_session_token(tmp_path: Pa
     assert payload["runtimeStatus"] == "ready"
     assert payload["requiresLogin"] is False
     assert payload["sessionSnapshot"]["fullName"] == "用户 A"
+
+
+def test_workspace_with_token_but_unverified_identity_never_reports_ready(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    db = client.app.state.app_state.db
+    workspace = ensure_organization_sandbox_for_session(
+        db,
+        organization_id="org_unverified",
+        organization_name="待验证组织",
+        cloud_api_url="https://unverified.example.test",
+    )
+    set_sandbox_setting(db, workspace.id, "cloud_access_token", "stale-token")
+    set_sandbox_setting(
+        db,
+        workspace.id,
+        "cloud_session_user",
+        json.dumps(
+            {
+                "id": "user_unverified",
+                "organizationId": "org_unverified",
+                "organizationName": "待验证组织",
+                "accountStatus": "approved",
+                "membershipStatus": "approved",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    current = client.get("/api/v1/workspaces/current")
+    diagnostics = client.get("/api/v1/workspaces/diagnostics")
+
+    assert current.status_code == 200, current.text
+    assert current.json()["identityState"] == "unverified"
+    assert current.json()["runtimeStatus"] == "needs_login"
+    assert current.json()["requiresLogin"] is True
+    assert diagnostics.status_code == 200, diagnostics.text
+    record = next(
+        item for item in diagnostics.json()["workspaces"]
+        if item["sandboxId"] == workspace.id
+    )
+    assert record["runtimeStatus"] == "needs_login"
+    assert record["requiresLogin"] is True
+
+
+def test_workspace_verified_token_without_cloud_instance_never_reports_ready(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    db = client.app.state.app_state.db
+    workspace = ensure_organization_sandbox_for_session(
+        db,
+        organization_id="org_missing_instance",
+        organization_name="实例身份缺失组织",
+        cloud_api_url="https://missing-instance.example.test",
+    )
+    set_sandbox_setting(db, workspace.id, "cloud_access_token", "token-without-instance")
+    set_sandbox_setting(
+        db,
+        workspace.id,
+        "cloud_session_user",
+        json.dumps(
+            {
+                "id": "user_missing_instance",
+                "organizationId": "org_missing_instance",
+                "organizationName": "实例身份缺失组织",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    db.execute(
+        "UPDATE sandboxes SET identity_state = 'verified' WHERE id = ?",
+        (workspace.id,),
+    )
+
+    auth = client.get("/api/v1/auth/me")
+    current = client.get("/api/v1/workspaces/current")
+    diagnostics = client.get("/api/v1/workspaces/diagnostics")
+
+    assert auth.status_code == 200, auth.text
+    assert auth.json()["authenticated"] is False
+    assert current.status_code == 200, current.text
+    assert current.json()["runtimeStatus"] == "needs_login"
+    assert current.json()["requiresLogin"] is True
+    assert diagnostics.status_code == 200, diagnostics.text
+    record = next(
+        item for item in diagnostics.json()["workspaces"]
+        if item["sandboxId"] == workspace.id
+    )
+    assert record["runtimeStatus"] == "needs_login"
+    assert record["requiresLogin"] is True
 
 
 def test_workspace_current_reports_identity_error_for_mismatched_identity(tmp_path: Path) -> None:
@@ -321,6 +540,36 @@ def test_workspace_api_can_create_activate_and_scope_cloud_url(tmp_path: Path) -
     active_workspace = next(item for item in payload["workspaces"] if item["id"] == active_id)
     assert active_workspace["name"] == "组织 A"
     assert active_workspace["cloudApiUrl"] == "https://cloud-a.example.test"
+
+    db = client.app.state.app_state.db
+    db.execute(
+        """
+        UPDATE sandboxes
+           SET organization_id = 'org_a', cloud_instance_id = 'cli_a',
+               identity_state = 'verified'
+         WHERE id = ?
+        """,
+        (active_id,),
+    )
+    set_sandbox_setting(db, active_id, "cloud_access_token", "access-a")
+    set_sandbox_setting(
+        db,
+        active_id,
+        "cloud_session_user",
+        json.dumps(
+            {
+                "id": "admin_a",
+                "organizationId": "org_a",
+                "organizationName": "组织 A",
+                "email": "admin-a@example.test",
+                "fullName": "管理员 A",
+                "primaryRole": "admin",
+                "accountStatus": "approved",
+                "membershipStatus": "approved",
+            },
+            ensure_ascii=False,
+        ),
+    )
 
     settings = client.get("/api/v1/settings")
     assert settings.status_code == 200, settings.text
@@ -696,7 +945,7 @@ def test_auth_me_in_org_workspace_without_token_does_not_fall_back_to_local_draf
     client = make_client(tmp_path)
     created = client.post(
         "/api/v1/workspaces",
-        json={"kind": "organization", "name": "星丛", "cloudApiUrl": "http://118.145.244.188"},
+        json={"kind": "organization", "name": "星丛", "cloudApiUrl": "https://118.145.244.188"},
     )
     assert created.status_code == 200, created.text
 

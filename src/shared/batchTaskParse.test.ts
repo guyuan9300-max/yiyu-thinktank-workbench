@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBatchTasks } from './batchTaskParse';
+import { parseBatchTasks } from './batchTaskParse.js';
 
 const Y = 2026;
 
@@ -106,6 +106,41 @@ test('标签块: 全字段解析', () => {
   assert.ok(t.desc.includes('内部福利内测') && t.desc.includes('跑通链路'), '背景应跨多行合并');
 });
 
+test('十二字段合同: 客户与项目严格分槽，截止日期采用 deadline 语义', () => {
+  const raw = `## 任务 1
+标题：锁定技术P0
+任务背景：形成技术边界
+负责人：晓龙
+协作者：硕硕、袁丽
+开始日期：2026-07-03
+截止日期：2026-07-06
+优先级：高
+客户：汇丰
+项目：715活动
+事件线：715上线
+部门计划：产品交付
+来源材料：715前完成P0清单`;
+  const [task] = parseBatchTasks(raw, Y);
+  assert.equal(task.clientName, '汇丰');
+  assert.equal(task.projectName, '715活动');
+  assert.equal(task.startDate, '2026-07-03');
+  assert.equal(task.dueDate, '2026-07-06');
+  assert.equal(task.endDate, '2026-07-06');
+  assert.equal(task.departmentPlanName, '产品交付');
+  assert.equal(task.sourceMaterial, '715前完成P0清单');
+  assert.deepEqual(task.presentFields, [
+    'title', 'background', 'owner', 'collaborators', 'startDate', 'dueDate',
+    'priority', 'client', 'project', 'eventLine', 'departmentPlan', 'sourceMaterial',
+  ]);
+});
+
+test('旧含糊“客户/项目”只保留诊断原值，不写入客户或项目', () => {
+  const [task] = parseBatchTasks('标题：待确认\n日期：7/3\n客户/项目：汇丰\n背景：待核对', Y);
+  assert.equal(task.ambiguousScopeName, '汇丰');
+  assert.equal(task.clientName, undefined);
+  assert.equal(task.projectName, undefined);
+});
+
 test('标签块: 多条按空行切块', () => {
   const raw = `标题：A\n日期：7/3\n负责人：顾源源\n背景：一\n\n标题：B\n日期：7/4—7/5\n优先级：低\n背景：二`;
   const tasks = parseBatchTasks(raw, 2026);
@@ -133,4 +168,67 @@ test('位置式旧格式仍向后兼容(有collaboratorNames空数组)', () => {
   const [t] = parseBatchTasks('7/3\n老格式任务\n描述', 2026);
   assert.equal(t.title, '老格式任务');
   assert.deepEqual(t.collaboratorNames, []);
+});
+
+test('真实智能编辑文档: 连续标题块无需空行也能逐条拆分', () => {
+  const raw = `标题：锁定技术P0与运营后台
+日期：7/3
+负责人：晓龙
+协作者：硕硕、袁丽
+事件线：715上线
+客户：汇丰
+优先级：高
+背景：715前技术目标不是做完整电商后台。交付标准：形成一版技术P0清单。
+标题：盘查合同账期与资金压力
+日期：7/3
+负责人：珍妮
+协作者：顾源源、袁丽
+事件线：715上线
+客户：汇丰
+优先级：高
+背景：当前最大财务风险是返利和账期压力。交付标准：形成风险表。`;
+  const tasks = parseBatchTasks(raw, Y);
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks[0].title, '锁定技术P0与运营后台');
+  assert.equal(tasks[1].ownerName, '珍妮');
+  assert.deepEqual(tasks[1].collaboratorNames, ['顾源源', '袁丽']);
+});
+
+test('真实智能编辑文档: 背景内部空行不会截断任务', () => {
+  const raw = `标题：推进第三方权益资源池
+日期：7/3—7/6
+负责人：顾源源
+协作者：晓宇
+事件线：第三方权益
+客户：汇丰
+优先级：高
+背景：会选不能被理解成“小京东”。
+
+交付标准：形成“715可上线权益清单”和“即将上线权益清单”。`;
+  const [task] = parseBatchTasks(raw, Y);
+  assert.equal(task.startDate, '2026-07-03');
+  assert.equal(task.endDate, '2026-07-06');
+  assert.match(task.desc, /小京东/);
+  assert.match(task.desc, /交付标准/);
+});
+
+test('AI Markdown 粗体标签可直接转成智能编辑文档', () => {
+  const [task] = parseBatchTasks(
+    '**标题：** 完成京东选品与价格复核\n**日期：** 7/3\n**负责人：** 袁丽\n**客户：** 汇丰\n**背景：** 完成四类清单。',
+    Y,
+  );
+  assert.equal(task.title, '完成京东选品与价格复核');
+  assert.equal(task.startDate, '2026-07-03');
+  assert.equal(task.ownerName, '袁丽');
+});
+
+test('不存在的自然日不能被当成有效截止日期', () => {
+  const [task] = parseBatchTasks('标题：错误日期\n日期：2/30\n背景：不应导入', Y);
+  assert.equal(task.startDate, null);
+});
+
+test('跨年日期范围自动把结束日期推进到下一年', () => {
+  const [task] = parseBatchTasks('标题：跨年任务\n日期：12/30—1/2\n背景：跨年执行', Y);
+  assert.equal(task.startDate, '2026-12-30');
+  assert.equal(task.endDate, '2027-01-02');
 });

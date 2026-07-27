@@ -10,6 +10,11 @@ from uuid import uuid4
 
 from app.db import Database
 from app.models import SandboxLocalDraftSummary, SandboxWorkspaceRecord, SandboxWorkspacesResponse
+from app.services.lab_runtime_authority import (
+    LabAuthorityError,
+    lab_fixed_authority_id,
+    load_lab_runtime_authority,
+)
 
 
 ACTIVE_SANDBOX_SETTING_KEY = "active_sandbox_id"
@@ -22,6 +27,7 @@ CLOUD_SANDBOX_SETTING_KEYS = (
     "cloud_session_user",
 )
 CLOUD_SESSION_SNAPSHOT_KEY = "cloud_session_user_snapshot"
+CLOUD_OFFLINE_LOCAL_ACCESS_KEY = "cloud_offline_local_access"
 
 
 def _now_iso() -> str:
@@ -53,6 +59,52 @@ def _load_json_object(raw: str | None) -> dict[str, Any]:
     except (json.JSONDecodeError, TypeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def build_cloud_offline_local_access_marker(
+    *,
+    sandbox_id: str,
+    organization_id: str,
+    cloud_instance_id: str,
+    cloud_api_url: str,
+    user_id: str,
+) -> str:
+    """Bind local-only fallback permission to one verified cloud workspace."""
+    marker = {
+        "version": 1,
+        "sandboxId": str(sandbox_id or "").strip(),
+        "organizationId": str(organization_id or "").strip(),
+        "cloudInstanceId": str(cloud_instance_id or "").strip(),
+        "cloudApiUrl": _normalize_cloud_api_url(cloud_api_url),
+        "userId": str(user_id or "").strip(),
+    }
+    if not all(marker.values()):
+        return ""
+    return json.dumps(marker, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def cloud_offline_local_access_matches(
+    raw_marker: str | None,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+    cloud_instance_id: str,
+    cloud_api_url: str,
+    user_id: str,
+) -> bool:
+    marker = _load_json_object(raw_marker)
+    expected = {
+        "sandboxId": str(sandbox_id or "").strip(),
+        "organizationId": str(organization_id or "").strip(),
+        "cloudInstanceId": str(cloud_instance_id or "").strip(),
+        "cloudApiUrl": _normalize_cloud_api_url(cloud_api_url),
+        "userId": str(user_id or "").strip(),
+    }
+    return bool(
+        marker.get("version") == 1
+        and all(expected.values())
+        and all(str(marker.get(key) or "").strip() == value for key, value in expected.items())
+    )
 
 
 def _session_organization_id(raw: str | None) -> str:
@@ -260,7 +312,12 @@ def _copy_legacy_cloud_settings_if_needed(conn: Any, sandbox_id: str) -> None:
                     _write_session_snapshot_if_present(conn, sandbox_id, legacy_value)
         else:
             _write_session_snapshot_if_present(conn, sandbox_id, existing_session_raw)
-            for key in ("cloud_access_token", "cloud_refresh_token", "cloud_session_user"):
+            for key in (
+                "cloud_access_token",
+                "cloud_refresh_token",
+                "cloud_session_user",
+                CLOUD_OFFLINE_LOCAL_ACCESS_KEY,
+            ):
                 _write_sandbox_setting_to_conn(conn, sandbox_id, key, "")
         return
     if not is_legacy_default and not legacy_matches_sandbox:
@@ -439,7 +496,12 @@ def _archive_identity_mismatched_workspaces(conn: Any, now: str, *, active_id: s
                     sandbox_id,
                 ),
             )
-            for key in ("cloud_access_token", "cloud_refresh_token", "cloud_session_user"):
+            for key in (
+                "cloud_access_token",
+                "cloud_refresh_token",
+                "cloud_session_user",
+                CLOUD_OFFLINE_LOCAL_ACCESS_KEY,
+            ):
                 _write_sandbox_setting_to_conn(conn, sandbox_id, key, "")
             continue
         cloud_instance_id = str(row["cloud_instance_id"] or "").strip()
@@ -587,7 +649,60 @@ def _archive_superseded_unverified_org_shells(
         )
 
 
-def migrate_local_draft_to_organization_if_possible(db: Database, target_sandbox_id: str | None = None) -> dict[str, Any]:
+def _organization_target_allows_local_draft_migration(conn: Any, target_sandbox_id: str) -> bool:
+    """Require a verified, approved, identity-bound offline grant before moving local data."""
+    target = conn.execute(
+        """
+        SELECT id, status, organization_id, cloud_instance_id, cloud_api_url, identity_state
+          FROM sandboxes
+         WHERE id = ? AND kind = 'organization'
+        """,
+        (target_sandbox_id,),
+    ).fetchone()
+    if not target or str(target["status"] or "") != "active" or str(target["identity_state"] or "") != "verified":
+        return False
+    organization_id = str(target["organization_id"] or "").strip()
+    cloud_instance_id = str(target["cloud_instance_id"] or "").strip()
+    cloud_api_url = _sandbox_cloud_url_from_conn(
+        conn,
+        target_sandbox_id,
+        str(target["cloud_api_url"] or ""),
+    )
+
+    def _setting(key: str) -> str:
+        row = conn.execute(
+            "SELECT value FROM sandbox_settings WHERE sandbox_id = ? AND key = ?",
+            (target_sandbox_id, key),
+        ).fetchone()
+        return str(row["value"] if isinstance(row, Row) else row[0] or "") if row else ""
+
+    session_snapshot = _load_json_object(_setting(CLOUD_SESSION_SNAPSHOT_KEY))
+    user_id = str(session_snapshot.get("id") or "").strip()
+    return bool(
+        organization_id
+        and cloud_instance_id
+        and cloud_api_url
+        and user_id
+        and str(session_snapshot.get("organizationId") or "").strip() == organization_id
+        and str(session_snapshot.get("accountStatus") or "").strip().lower() == "approved"
+        and str(session_snapshot.get("membershipStatus") or "").strip().lower() == "approved"
+        and cloud_offline_local_access_matches(
+            _setting(CLOUD_OFFLINE_LOCAL_ACCESS_KEY),
+            sandbox_id=target_sandbox_id,
+            organization_id=organization_id,
+            cloud_instance_id=cloud_instance_id,
+            cloud_api_url=cloud_api_url,
+            user_id=user_id,
+        )
+    )
+
+
+def migrate_local_draft_to_organization_if_possible(
+    db: Database,
+    target_sandbox_id: str | None = None,
+    *,
+    require_authorized_target: bool = False,
+) -> dict[str, Any]:
     """Move visible draft data out of the old local workspace when an org exists.
 
     The local row is kept as an internal historical container for rollback and
@@ -621,6 +736,8 @@ def migrate_local_draft_to_organization_if_possible(db: Database, target_sandbox
         ).fetchone()
         if not target:
             return {"migrated": False, "reason": "invalid_organization_target", "counts": counts}
+        if require_authorized_target and not _organization_target_allows_local_draft_migration(conn, target_id):
+            return {"migrated": False, "reason": "organization_target_not_authorized", "counts": counts}
 
         if has_data:
             local_task_list_ids: set[str] = set()
@@ -763,6 +880,74 @@ def ensure_sandbox_registry(db: Database) -> str:
     """Ensure the workspace shell exists without migrating business data."""
 
     now = _now_iso()
+    lab_authority = load_lab_runtime_authority()
+    if lab_authority is not None:
+        sandbox_id = lab_fixed_authority_id("sbx", "workbench")
+        organization_id = lab_fixed_authority_id("org", "authority")
+        operator_identity_id = lab_fixed_authority_id("person", "operator")
+        metadata = json.dumps(
+            {
+                "createdBy": "verified_lab_binding",
+                "experimentId": lab_authority.experiment_id,
+                "bindingSha256": lab_authority.binding_sha256,
+                "authorityState": "experiment_binding_verified_not_cloud_identity",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+        def _lab_txn(conn: Any) -> str:
+            rows = conn.execute("SELECT * FROM sandboxes ORDER BY id").fetchall()
+            if not rows:
+                _insert_sandbox(
+                    conn,
+                    {
+                        "id": sandbox_id,
+                        "kind": "organization",
+                        "name": "合成隔离工作空间",
+                        "status": "active",
+                        "cloud_api_url": "",
+                        "cloud_instance_id": "",
+                        "organization_id": organization_id,
+                        "organization_name": "合成隔离组织",
+                        "identity_state": "unverified",
+                        "identity_verified_at": None,
+                        "identity_error": "",
+                        "local_identity_id": operator_identity_id,
+                        "is_legacy_default": 0,
+                        "metadata_json": metadata,
+                        "created_at": now,
+                        "updated_at": now,
+                        "last_active_at": now,
+                    },
+                )
+                rows = conn.execute("SELECT * FROM sandboxes ORDER BY id").fetchall()
+            if len(rows) != 1:
+                raise RuntimeError("隔离实验室只能存在一个由运行绑定创建的合成沙箱")
+            row = rows[0]
+            expected = {
+                "id": sandbox_id,
+                "kind": "organization",
+                "status": "active",
+                "organization_id": organization_id,
+                "local_identity_id": operator_identity_id,
+                "cloud_api_url": "",
+                "metadata_json": metadata,
+            }
+            for field, expected_value in expected.items():
+                if str(row[field] or "") != str(expected_value or ""):
+                    raise RuntimeError(f"隔离实验沙箱 {field} 与权威绑定不一致")
+            conn.execute(
+                """
+                INSERT INTO settings(key, value) VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (ACTIVE_SANDBOX_SETTING_KEY, sandbox_id),
+            )
+            return sandbox_id
+
+        return str(db.run_in_transaction(_lab_txn))
+
     default_values = _default_sandbox_values(db, now)
 
     def _txn(conn: Any) -> str:
@@ -828,7 +1013,10 @@ def ensure_sandbox_registry(db: Database) -> str:
         return fallback_id
 
     active_id = str(db.run_in_transaction(_txn))
-    migration_result = migrate_local_draft_to_organization_if_possible(db)
+    migration_result = migrate_local_draft_to_organization_if_possible(
+        db,
+        require_authorized_target=True,
+    )
     if migration_result.get("targetSandboxId") and active_id == DEFAULT_LOCAL_SANDBOX_ID:
         active_id = str(migration_result["targetSandboxId"])
     if active_id == DEFAULT_LOCAL_SANDBOX_ID:
@@ -848,6 +1036,8 @@ def _workspace_runtime_status(
     kind: str,
     has_cloud_url: bool,
     has_token: bool,
+    has_complete_cloud_identity: bool,
+    has_verified_offline_snapshot: bool,
     identity_state: str,
     identity_error: str,
     organization_name: str,
@@ -864,23 +1054,43 @@ def _workspace_runtime_status(
         )
     if not has_cloud_url:
         return "needs_login", f"{display_name} 尚未配置组织云端地址。", True
-    if not has_token or identity_state == "needs_login":
-        return "needs_login", f"{display_name} 需要重新登录后才能继续同步组织云数据。", True
+    if identity_state == "unverified":
+        return "needs_login", f"{display_name} 的登录身份尚未完成验证，请重新登录后继续。", True
+    if not has_token and has_verified_offline_snapshot:
+        return (
+            "sync_degraded",
+            f"{display_name} 的云端登录已过期，本地数据可继续使用；重新登录后恢复同步。",
+            True,
+        )
     if identity_state == "error":
         return "sync_degraded", identity_error or f"{display_name} 暂时无法完成云端身份验证，已停止后台同步。", False
+    if identity_state != "verified" or not has_complete_cloud_identity:
+        return "needs_login", f"{display_name} 的云端身份信息不完整，请重新登录后继续。", True
+    if not has_token:
+        return "needs_login", f"{display_name} 需要重新登录后才能继续同步组织云数据。", True
     return "ready", f"已进入 {display_name} 工作空间。", False
 
 
 def _record_from_row(db: Database, row: Row) -> SandboxWorkspaceRecord:
-    cloud_api_url = get_sandbox_setting(db, str(row["id"]), "cloud_api_url", str(row["cloud_api_url"] or ""))
     sandbox_id = str(row["id"])
-    access_token = get_sandbox_setting(db, sandbox_id, "cloud_access_token", "")
-    refresh_token = get_sandbox_setting(db, sandbox_id, "cloud_refresh_token", "")
-    raw_session_user = get_sandbox_setting(db, sandbox_id, "cloud_session_user", "")
+
+    def _setting(key: str, default: str = "") -> str:
+        setting_row = db.fetchone(
+            "SELECT value FROM sandbox_settings WHERE sandbox_id = ? AND key = ?",
+            (sandbox_id, key),
+        )
+        return str(setting_row["value"]) if setting_row else default
+
+    cloud_api_url = _setting("cloud_api_url", str(row["cloud_api_url"] or ""))
+    access_token = _setting("cloud_access_token")
+    refresh_token = _setting("cloud_refresh_token")
+    raw_session_user = _setting("cloud_session_user")
     session_user = _load_json_object(raw_session_user)
-    session_snapshot = _load_json_object(get_sandbox_setting(db, sandbox_id, CLOUD_SESSION_SNAPSHOT_KEY, "")) or session_user
+    session_snapshot = _load_json_object(_setting(CLOUD_SESSION_SNAPSHOT_KEY)) or session_user
+    offline_access_marker = _setting(CLOUD_OFFLINE_LOCAL_ACCESS_KEY)
     organization_id = str(row["organization_id"]) if row["organization_id"] else None
     session_organization_id = str(session_user.get("organizationId") or "").strip()
+    session_user_id = str(session_user.get("id") or "").strip()
     session_mismatches_workspace = bool(organization_id and session_organization_id and session_organization_id != organization_id)
     if session_mismatches_workspace:
         session_user = {}
@@ -902,10 +1112,39 @@ def _record_from_row(db: Database, row: Row) -> SandboxWorkspaceRecord:
     if session_mismatches_workspace and identity_state not in {"mismatch", "error"}:
         identity_state = "mismatch"
         identity_error = identity_error or "本地保存的登录信息属于其他组织，请重新登录当前组织。"
+    snapshot_organization_id = str(session_snapshot.get("organizationId") or "").strip()
+    snapshot_user_id = str(session_snapshot.get("id") or "").strip()
+    cloud_instance_id = str(row["cloud_instance_id"] or "") if "cloud_instance_id" in row.keys() else ""
+    has_complete_cloud_identity = bool(
+        organization_id
+        and cloud_instance_id
+        and session_user_id
+        and session_organization_id == organization_id
+    )
+    has_verified_offline_snapshot = bool(
+        kind == "organization"
+        and str(row["status"] or "") == "active"
+        and identity_state == "verified"
+        and organization_id
+        and snapshot_organization_id == organization_id
+        and snapshot_user_id
+        and str(session_snapshot.get("accountStatus") or "") == "approved"
+        and str(session_snapshot.get("membershipStatus") or "") == "approved"
+        and cloud_offline_local_access_matches(
+            offline_access_marker,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+            cloud_instance_id=cloud_instance_id,
+            cloud_api_url=cloud_api_url,
+            user_id=snapshot_user_id,
+        )
+    )
     runtime_status, status_message, requires_login = _workspace_runtime_status(
         kind=kind,
         has_cloud_url=has_cloud_url,
         has_token=has_token,
+        has_complete_cloud_identity=has_complete_cloud_identity,
+        has_verified_offline_snapshot=has_verified_offline_snapshot,
         identity_state=identity_state,
         identity_error=identity_error,
         organization_name=organization_name,
@@ -920,7 +1159,7 @@ def _record_from_row(db: Database, row: Row) -> SandboxWorkspaceRecord:
         cloudConnected=has_token,
         cloudConnectionStatus=connection_status,  # type: ignore[arg-type]
         cloudNeedsLogin=connection_status == "needs_login",
-        cloudInstanceId=str(row["cloud_instance_id"] or "") if "cloud_instance_id" in row.keys() else "",
+        cloudInstanceId=cloud_instance_id,
         identityState=identity_state,  # type: ignore[arg-type]
         identityVerifiedAt=str(row["identity_verified_at"]) if "identity_verified_at" in row.keys() and row["identity_verified_at"] else None,
         identityError=identity_error,
@@ -1076,11 +1315,18 @@ def set_active_sandbox_setting(db: Database, key: str, value: str) -> None:
 
 def clear_active_cloud_session(db: Database) -> None:
     sandbox_id = ensure_sandbox_registry(db)
-    for key in ("cloud_access_token", "cloud_refresh_token", "cloud_session_user"):
+    for key in (
+        "cloud_access_token",
+        "cloud_refresh_token",
+        "cloud_session_user",
+        CLOUD_OFFLINE_LOCAL_ACCESS_KEY,
+    ):
         set_sandbox_setting(db, sandbox_id, key, "")
 
 
 def activate_sandbox(db: Database, sandbox_id: str) -> SandboxWorkspaceRecord:
+    if load_lab_runtime_authority() is not None:
+        raise LabAuthorityError("隔离实验运行中禁止切换工作空间")
     now = _now_iso()
 
     def _txn(conn: Any) -> None:
@@ -1106,6 +1352,8 @@ def activate_sandbox(db: Database, sandbox_id: str) -> SandboxWorkspaceRecord:
 
 
 def create_sandbox(db: Database, *, kind: str, name: str, cloud_api_url: str = "") -> SandboxWorkspaceRecord:
+    if load_lab_runtime_authority() is not None:
+        raise LabAuthorityError("隔离实验运行中禁止创建工作空间")
     now = _now_iso()
     if kind == "local":
         raise ValueError("本机草稿不是可创建或切换的工作空间")
@@ -1148,6 +1396,8 @@ def create_sandbox(db: Database, *, kind: str, name: str, cloud_api_url: str = "
 
 
 def update_sandbox(db: Database, sandbox_id: str, *, name: str | None = None, cloud_api_url: str | None = None) -> SandboxWorkspaceRecord:
+    if load_lab_runtime_authority() is not None:
+        raise LabAuthorityError("隔离实验运行中禁止修改工作空间或云端地址")
     now = _now_iso()
 
     def _txn(conn: Any) -> None:
@@ -1158,7 +1408,27 @@ def update_sandbox(db: Database, sandbox_id: str, *, name: str | None = None, cl
                 raise ValueError("工作空间名称不能为空")
             conn.execute("UPDATE sandboxes SET name = ?, updated_at = ? WHERE id = ?", (normalized_name, now, sandbox_id))
         if cloud_api_url is not None:
-            _write_sandbox_setting_to_conn(conn, sandbox_id, "cloud_api_url", cloud_api_url)
+            current_cloud_api_url = _sandbox_cloud_url_from_conn(conn, sandbox_id)
+            next_cloud_api_url = _normalize_cloud_api_url(cloud_api_url)
+            _write_sandbox_setting_to_conn(conn, sandbox_id, "cloud_api_url", next_cloud_api_url)
+            if next_cloud_api_url != current_cloud_api_url:
+                for key in (
+                    "cloud_access_token",
+                    "cloud_refresh_token",
+                    "cloud_session_user",
+                    CLOUD_OFFLINE_LOCAL_ACCESS_KEY,
+                ):
+                    _write_sandbox_setting_to_conn(conn, sandbox_id, key, "")
+                conn.execute(
+                    """
+                    UPDATE sandboxes
+                       SET cloud_api_url = ?, cloud_instance_id = '',
+                           identity_state = 'unverified', identity_verified_at = NULL,
+                           identity_error = '', updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (next_cloud_api_url, now, sandbox_id),
+                )
 
     db.run_in_transaction(_txn)
     row = db.fetchone("SELECT * FROM sandboxes WHERE id = ?", (sandbox_id,))
@@ -1174,6 +1444,7 @@ def ensure_organization_sandbox_for_session(
     organization_name: str = "",
     cloud_api_url: str = "",
     cloud_instance_id: str = "",
+    defer_local_draft_migration: bool = False,
 ) -> SandboxWorkspaceRecord:
     normalized_org_id = organization_id.strip()
     if not normalized_org_id:
@@ -1185,7 +1456,7 @@ def ensure_organization_sandbox_for_session(
     now = _now_iso()
     display_name = organization_name.strip() or "组织工作空间"
 
-    def _txn(conn: Any) -> None:
+    def _txn(conn: Any) -> str:
         sandbox_id = ""
         preferred_same_org_id = ""
         if normalized_cloud_instance_id:
@@ -1335,6 +1606,12 @@ def ensure_organization_sandbox_for_session(
             organization_id=normalized_org_id,
             cloud_instance_id=normalized_cloud_instance_id,
         )
+        return sandbox_id
 
-    db.run_in_transaction(_txn)
+    activated_id = str(db.run_in_transaction(_txn))
+    if defer_local_draft_migration:
+        row = db.fetchone("SELECT * FROM sandboxes WHERE id = ?", (activated_id,))
+        if not row:
+            raise RuntimeError("organization workspace activation failed")
+        return _record_from_row(db, row)
     return get_active_sandbox(db)

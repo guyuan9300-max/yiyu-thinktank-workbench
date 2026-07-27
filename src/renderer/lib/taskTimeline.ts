@@ -1,10 +1,10 @@
-import type { Task } from '../../shared/types';
+import type { Task } from '../../shared/types.js';
 import {
   getTaskCalendarPlacement,
   getTaskExecutionDate,
   getTaskScheduleRange,
   taskOverlapsDateWindow,
-} from '../../shared/taskTime';
+} from '../../shared/taskTime.js';
 
 const TASK_DEFAULT_DUE_TIME = '09:00';
 const DAY_MINUTES = 24 * 60;

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from app.db import Database, from_json, to_json
 from app.services.data_center_access import normalize_department_ids
+from app.services.data_center_schema import require_data_center_foundation_schema
 
 
 PRIVATE_VISIBILITY_SCOPES = {"self", "private", "personal"}
@@ -331,7 +332,7 @@ def _upsert_outbox_item(
     status: str = "pending",
     error_message: str = "",
 ) -> dict[str, Any]:
-    ensure_data_center_sync_schema(db)
+    require_data_center_foundation_schema(db)
     now = _now_iso()
     source_type = _text(item.get("sourceType"))
     source_id = _text(item.get("sourceId"))
@@ -394,7 +395,7 @@ def _upsert_outbox_item(
 
 
 def enqueue_data_center_sync_for_ingest_event(db: Database, ingest_event_id: str) -> dict[str, Any]:
-    ensure_data_center_sync_schema(db)
+    require_data_center_foundation_schema(db)
     item, reason = build_data_center_sync_item_from_ingest_event(db, ingest_event_id)
     if not item:
         return {"status": "excluded", "reason": reason}
@@ -444,7 +445,7 @@ def enqueue_data_center_lifecycle_for_ingest_event(
     *,
     lifecycle_status: str | None = None,
 ) -> dict[str, Any]:
-    ensure_data_center_sync_schema(db)
+    require_data_center_foundation_schema(db)
     item, reason = build_lifecycle_sync_item_from_ingest_event(
         db,
         ingest_event_id,
@@ -488,7 +489,7 @@ def _preview_record_from_outbox(row: Any) -> dict[str, Any]:
 
 
 def build_data_center_sync_preview(db: Database, *, limit: int = 100) -> dict[str, Any]:
-    ensure_data_center_sync_schema(db)
+    require_data_center_foundation_schema(db)
     limit = max(1, min(int(limit or 100), 500))
     outbox_rows = db.fetchall(
         """

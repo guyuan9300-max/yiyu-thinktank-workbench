@@ -14,6 +14,11 @@ from app.models import (
     WorkspaceAnswerIntent,
 )
 from app.services.evidence_quality import classify_evidence_quality_fields
+from app.services.final_model_context import FinalContextSegment, assemble_final_model_context
+from app.services.grounded_answer_truth import (
+    is_strict_original_file_prompt,
+    requires_exhaustive_evidence_coverage,
+)
 from app.services.answer_layer import (
     should_include_answer_action_cards,
     should_include_answer_boundary,
@@ -54,6 +59,7 @@ def build_workspace_data_center_request(
         mode="answer",
         includeRawEvidence=include_raw_evidence,
         includeActionSuggestions=include_action_suggestions,
+        sourceScopeMode="strict" if is_strict_original_file_prompt(prompt) else "auto",
         shadow=shadow,
         persistDrafts=persist_drafts,
     )
@@ -84,6 +90,16 @@ def build_workspace_data_center_request_from_route(
         mode=mode,  # type: ignore[arg-type]
         includeRawEvidence=route.includeRawEvidence,
         includeActionSuggestions=route.includeActionSuggestions,
+        # An explicit working-document selection is an exact server-authorized
+        # allowlist, not merely a ranking hint.  The chat start route has
+        # already issued a receipt; strict mode keeps page context and every
+        # retrieval channel inside that same set.
+        sourceScopeMode=(
+            "strict"
+            if is_strict_original_file_prompt(prompt)
+            or any(str(item or "").strip() for item in (working_document_ids or []))
+            else "auto"
+        ),
         shadow=effective_shadow,
         persistDrafts=persist_drafts,
         workingDocumentIds=[str(item).strip() for item in (working_document_ids or []) if str(item).strip()],
@@ -349,6 +365,10 @@ class ConsultantSynthesisMaterialPack:
     excluded_noise_count: int = 0
     boundary_notes: list[str] = field(default_factory=list)
     context_chars: int = 0
+    candidate_context_chars: int = 0
+    incomplete_coverage: bool = False
+    coverage_omissions: dict[str, int] = field(default_factory=dict)
+    coverage_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -358,6 +378,8 @@ class ActionAdvisoryMaterialPack:
     source_counts: dict[str, int] = field(default_factory=dict)
     boundary_notes: list[str] = field(default_factory=list)
     context_chars: int = 0
+    candidate_context_chars: int = 0
+    incomplete_coverage: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,6 +391,9 @@ class DnaToolContextRecord:
     source_level_summary: str = ""
     time_scope_summary: str = ""
     warnings: list[str] = field(default_factory=list)
+    candidate_context_chars: int = 0
+    incomplete_coverage: bool = False
+    omission_reasons: list[str] = field(default_factory=list)
 
     @property
     def context_chars(self) -> int:
@@ -1184,7 +1209,7 @@ def build_strategic_pack(
     brand_strategy: dict[str, object] | None = None,
     brand_strategy_budget: int = 1200,
 ) -> str:
-    """构造"战略素材包"：组织 DNA + 已采纳判断推导 + 项目演进时间线 + 历史 chat 沉淀 + 文档目录 + 组织记忆。
+    """构造"战略素材包"：组织 DNA + 已采纳判断推导 + 项目演进时间线 + 文档目录 + 组织记忆。
 
     与 :func:`build_workspace_background_pack` 互补：
     - background_pack 是"客户当前状态"（项目清单 + 任务 + 会议 + 矛盾），扁平且时效性强
@@ -1231,10 +1256,12 @@ def build_strategic_pack(
     if documents_block:
         sections.append(documents_block)
 
-    # 段 6：历史 chat 中沉淀的关键观点
-    chat_block = _strategic_chat_insight_block(workspace_snapshot, budget=chat_insight_budget)
-    if chat_block:
-        sections.append(chat_block)
+    # 历史 assistant 回答不是来源，也不等于用户采纳。曾经命中资料的回答在来源
+    # 撤销后若继续进入下一轮模型上下文，会绕开 active/queryable 权威边界；来源恢复后
+    # 还会形成 ABA（旧回答按旧生命周期版本重新进入）。因此这里只允许已经进入上方
+    # notebook / approved judgment 的显式采纳内容，绝不直接拼 recentMessages。
+    # 保留参数仅用于兼容旧调用签名。
+    _ = chat_insight_budget
 
     if not sections:
         return ""
@@ -1351,7 +1378,10 @@ def _strategic_notebook_block(
             if not content:
                 return
         take = min(len(content), remaining - len(label) - 4)
-        if take <= 30:
+        # Short, user-confirmed facts (for example a corrected headcount or
+        # deadline) are often the most important memory.  Only skip when no
+        # character can fit; a minimum-length gate silently erased them.
+        if take <= 0:
             return
         snippet = content[:take]
         if len(content) > take:
@@ -1637,53 +1667,74 @@ def build_dna_tool_context_from_workspace(
         return (kind_score + token_score * 6 + source_kind_score, len(text), str(_field_value(module, "updatedAt") or ""), module_key)
 
     ordered_modules = sorted(modules, key=module_rank, reverse=True)
+    included_modules = ordered_modules[:6]
     selected_modules: list[str] = []
     selected_kinds: list[str] = []
-    blocks: list[str] = [
+    base_blocks: list[str] = [
         "【客户 DNA 工具调用】",
         f"purpose={resolved_purpose}",
         "使用规则：DNA 是客户理解、战略判断和行动建议工具；不能单独作为正式事实来源。",
         "证据边界：没有 L1/L2 支撑的内容只能作为高置信判断或待证据确认；内部战略口径不能直接用于对外公开回答。",
         "数字边界：比例、倍数、规模、成效、时间节点必须有来源；无来源数字只能作为待核验线索。",
     ]
-    content_budget = max(1800, max_chars - sum(len(line) for line in blocks) - 80)
-    module_budget = max(1800, content_budget // max(1, min(len(ordered_modules), 4)))
-    used_chars = 0
-    for module in ordered_modules:
+    omission_reasons: list[str] = []
+    if len(ordered_modules) > len(included_modules):
+        omission_reasons.append(f"DNA 模块数量裁剪：候选 {len(ordered_modules)}，本轮选择 {len(included_modules)}")
+
+    prepared_modules: list[tuple[str, str, list[str], str, str]] = []
+    for module in included_modules:
         title = _clean_text(_field_value(module, "title"), limit=120) or "客户 DNA"
         module_key = _clean_text(_field_value(module, "moduleKey"), limit=80)
         source_kind = _clean_text(_field_value(module, "sourceKind"), limit=80) or "manual"
         updated_at = _clean_text(_field_value(module, "updatedAt"), limit=80)
         kinds = _dna_module_kinds(module)
         raw_text = _full_text_field(module, ("normalizedText", "markdownContent", "summary", "text", "content"))
-        raw_text = _filter_dna_text_for_purpose(raw_text, resolved_purpose)
-        guarded_text = _mark_unverified_dna_numbers(re.sub(r"\s+", " ", raw_text).strip())
-        remaining = content_budget - used_chars
-        if remaining <= 600:
-            break
-        take = min(module_budget, remaining)
-        snippet = guarded_text[:take].rstrip()
-        if len(guarded_text) > take:
-            snippet += "…"
-        blocks.append(
-            "\n".join(
-                [
-                    f"[DNA 模块] {title}",
-                    f"moduleKey={module_key or '-'}；kinds={','.join(kinds)}；sourceKind={source_kind}；updatedAt={updated_at or '-'}",
-                    snippet,
-                ]
-            )
+        filtered_text = _filter_dna_text_for_purpose(raw_text, resolved_purpose)
+        if re.sub(r"\s+", " ", filtered_text).strip() != re.sub(r"\s+", " ", raw_text).strip():
+            omission_reasons.append(f"DNA 用途筛选：{module_key or title}")
+        guarded_text = _mark_unverified_dna_numbers(re.sub(r"\s+", " ", filtered_text).strip())
+        header = "\n".join(
+            [
+                f"[DNA 模块] {title}",
+                f"moduleKey={module_key or '-'}；kinds={','.join(kinds)}；sourceKind={source_kind}；updatedAt={updated_at or '-'}",
+            ]
         )
-        used_chars += len(snippet)
+        prepared_modules.append((title, module_key, kinds, header, guarded_text))
         selected_modules.append(title)
         selected_kinds.extend(kinds)
-        if len(selected_modules) >= 6:
-            break
+
+    header_blocks = [item[3] for item in prepared_modules]
+    fixed_chars = len("\n\n".join(base_blocks + header_blocks)) + len(prepared_modules)
+    available_body_chars = max(0, int(max_chars or 0) - fixed_chars)
+    remaining_body_chars = available_body_chars
+    rendered_module_blocks: list[str] = []
+    for index, (_title, module_key, _kinds, header, guarded_text) in enumerate(prepared_modules):
+        remaining_modules = len(prepared_modules) - index
+        take = min(len(guarded_text), remaining_body_chars // max(1, remaining_modules))
+        if take >= len(guarded_text):
+            snippet = guarded_text
+        elif take <= 1:
+            snippet = "…" if take else ""
+        else:
+            marker = "…【中段省略，保留文件尾部】…"
+            usable = max(0, take - len(marker))
+            head_chars = max(1, int(usable * 0.65)) if usable else 0
+            tail_chars = max(0, usable - head_chars)
+            snippet = (
+                guarded_text[:head_chars].rstrip()
+                + marker
+                + (guarded_text[-tail_chars:].lstrip() if tail_chars else "")
+            )[:take]
+        if len(snippet) < len(guarded_text):
+            omission_reasons.append(
+                f"DNA 正文预算裁剪：{module_key or _title} 候选 {len(guarded_text)}，送达 {len(snippet)}"
+            )
+        rendered_module_blocks.append(header + ("\n" + snippet if snippet else ""))
+        remaining_body_chars -= len(snippet)
 
     selected_kinds = list(dict.fromkeys(selected_kinds))
-    context_text = "\n\n".join(blocks).strip()
-    if len(context_text) > max_chars:
-        context_text = context_text[: max_chars - 1].rstrip() + "…"
+    context_text = "\n\n".join(base_blocks + rendered_module_blocks).strip()
+    candidate_context_chars = fixed_chars + sum(len(item[4]) for item in prepared_modules)
     source_level_summary = "；".join(
         f"{level}={context_text.count(level)}"
         for level in ("L1", "L2", "L3", "L4")
@@ -1705,6 +1756,9 @@ def build_dna_tool_context_from_workspace(
         source_level_summary=source_level_summary,
         time_scope_summary=time_scope_summary,
         warnings=warnings,
+        candidate_context_chars=candidate_context_chars,
+        incomplete_coverage=bool(omission_reasons),
+        omission_reasons=list(dict.fromkeys(omission_reasons)),
     )
 
 
@@ -1749,12 +1803,28 @@ def _format_consultant_item(
     source_type = _first_text_field(item, ("sourceType", "kind", "type", "retrievalStage"), limit=80)
     if _consultant_noise_text(title=title, body=body, path=path, source_type=source_type):
         return "", True
+    lineage_parts: list[str] = []
+    for field_name, label in (
+        ("id", "id"),
+        ("documentId", "documentId"),
+        ("sourceId", "sourceId"),
+        ("version", "version"),
+        ("updatedAt", "updatedAt"),
+        ("severity", "severity"),
+    ):
+        value = str(_field_value(item, field_name) or "").strip()
+        if value:
+            lineage_parts.append(f"{label}={value}")
+    evidence_ids = [str(value).strip() for value in _list_value(_field_value(item, "evidenceIds")) if str(value).strip()]
+    if evidence_ids:
+        lineage_parts.append("evidenceIds=" + ",".join(evidence_ids))
+    lineage = f" 【追溯：{'；'.join(lineage_parts)}】" if lineage_parts else ""
     if title and body and title not in body:
-        return f"- {title}：{body}", False
+        return f"- {title}：{body}{lineage}", False
     if body:
-        return f"- {body}", False
+        return f"- {body}{lineage}", False
     if title:
-        return f"- {title}", False
+        return f"- {title}{lineage}", False
     return "", False
 
 
@@ -1770,6 +1840,22 @@ def build_consultant_synthesis_material_pack(
     source_counts: dict[str, int] = {}
     excluded_noise_count = 0
     sections: list[str] = []
+    exhaustive_coverage = requires_exhaustive_evidence_coverage(prompt)
+    coverage_omissions: dict[str, int] = {}
+    coverage_reasons: list[str] = []
+    upstream_candidate_extra_chars = 0
+
+    def record_omission(source_key: str, count: int, reason: str, *, extra_chars: int = 0) -> None:
+        nonlocal upstream_candidate_extra_chars
+        if count <= 0 and extra_chars <= 0:
+            return
+        coverage_omissions[source_key] = coverage_omissions.get(source_key, 0) + max(0, count)
+        upstream_candidate_extra_chars += max(0, extra_chars)
+        if reason:
+            coverage_reasons.append(reason)
+
+    def coverage_limit(items: list[object], default: int) -> int:
+        return max(default, len(items)) if exhaustive_coverage else default
 
     def add_section(title: str, lines: list[str], source_key: str) -> None:
         cleaned_lines = [line for line in lines if str(line).strip()]
@@ -1790,7 +1876,17 @@ def build_consultant_synthesis_material_pack(
     ) -> list[str]:
         nonlocal excluded_noise_count
         lines: list[str] = []
-        for item in items:
+        seen_identities: set[str] = set()
+        for ordinal, item in enumerate(items):
+            if len(lines) >= limit:
+                remaining = items[ordinal:]
+                record_omission(
+                    source_key,
+                    len(remaining),
+                    f"{source_key} 数量上限：候选 {len(items)}，送达 {len(lines)}",
+                    extra_chars=sum(len(_full_text_field(value, body_fields)) for value in remaining),
+                )
+                break
             title = _first_text_field(item, title_fields, limit=220)
             body = _first_text_field(item, body_fields, limit=body_limit)
             if high_signal_only and not _is_high_signal_consultant_material(
@@ -1798,7 +1894,23 @@ def build_consultant_synthesis_material_pack(
                 body=body,
                 tags=_field_value(item, "tags"),
             ):
+                record_omission(
+                    source_key,
+                    1,
+                    f"{source_key} 高信号筛选省略候选项",
+                    extra_chars=len(_full_text_field(item, body_fields)),
+                )
                 continue
+            raw_title = _full_text_field(item, title_fields)
+            raw_body = _full_text_field(item, body_fields)
+            clipped_chars = max(0, len(raw_title) - 220) + max(0, len(raw_body) - body_limit)
+            if clipped_chars:
+                record_omission(
+                    source_key,
+                    0,
+                    f"{source_key} 单项文字预算裁剪",
+                    extra_chars=clipped_chars,
+                )
             line, is_noise = _format_consultant_item(
                 item,
                 title_fields=title_fields,
@@ -1808,10 +1920,47 @@ def build_consultant_synthesis_material_pack(
             if is_noise:
                 excluded_noise_count += 1
                 continue
-            if line and line not in lines:
+            stable_identity_parts = []
+            for field_name in ("id", "documentId", "sourceId", "version", "updatedAt"):
+                value = str(_field_value(item, field_name) or "").strip()
+                if value:
+                    stable_identity_parts.append(f"{field_name}={value}")
+            identity = "|".join(stable_identity_parts) if stable_identity_parts else f"{source_key}:ordinal:{ordinal}"
+            if line and identity not in seen_identities:
                 lines.append(line)
-            if len(lines) >= limit:
-                break
+                seen_identities.add(identity)
+        return lines
+
+    def collect_text_items(
+        items: list[object],
+        *,
+        source_key: str,
+        default_limit: int,
+        char_limit: int,
+    ) -> list[str]:
+        resolved_limit = coverage_limit(items, default_limit)
+        selected = items[:resolved_limit]
+        if len(selected) < len(items):
+            omitted = items[len(selected):]
+            record_omission(
+                source_key,
+                len(omitted),
+                f"{source_key} 数量上限：候选 {len(items)}，送达 {len(selected)}",
+                extra_chars=sum(len(str(value or "").strip()) for value in omitted),
+            )
+        lines: list[str] = []
+        for value in selected:
+            raw = str(value or "").strip()
+            cleaned = _clean_text(raw, limit=char_limit)
+            if len(raw) > char_limit:
+                record_omission(
+                    source_key,
+                    0,
+                    f"{source_key} 单项文字预算裁剪",
+                    extra_chars=len(raw) - char_limit,
+                )
+            if cleaned:
+                lines.append(f"- {cleaned}")
         return lines
 
     client_lines: list[str] = []
@@ -1864,84 +2013,148 @@ def build_consultant_synthesis_material_pack(
     if dna_tool_context.context_text:
         source_counts["clientDnaTool"] = max(1, len(dna_tool_context.selected_modules))
         sections.append(dna_tool_context.context_text)
+        if dna_tool_context.incomplete_coverage:
+            record_omission(
+                "clientDnaTool",
+                max(1, len(dna_tool_context.omission_reasons)),
+                "；".join(dna_tool_context.omission_reasons),
+                extra_chars=max(0, dna_tool_context.candidate_context_chars - len(dna_tool_context.context_text)),
+            )
 
     boundary_notes: list[str] = []
     if page_context is not None:
         boundary_notes = [
             _clean_text(item, limit=260)
-            for item in list(page_context.boundaryNotes or [])[:8]
+            for item in list(page_context.boundaryNotes or [])
             if _clean_text(item, limit=260)
         ]
         missing_context = [
             _clean_text(item, limit=260)
-            for item in list(page_context.missingContext or [])[:8]
+            for item in list(page_context.missingContext or [])
             if _clean_text(item, limit=260)
         ]
-        add_section("正式判断", collect_items(list(page_context.officialJudgments or []), source_key="officialJudgments", limit=10), "officialJudgments")
-        add_section("候选判断与待确认洞察", collect_items(list(page_context.candidateJudgments or []), source_key="candidateJudgments", limit=12), "candidateJudgments")
-        add_section("证据卡与分析卡", collect_items(list(page_context.evidenceCards or []), source_key="evidenceCards", limit=12), "evidenceCards")
-        add_section("原文证据摘录", collect_items(list(page_context.rawEvidence or []), source_key="rawEvidence", limit=16, body_limit=1200), "rawEvidence")
-        add_section("相关会议", collect_items(list(page_context.relatedMeetings or []), source_key="relatedMeetings", limit=8), "relatedMeetings")
-        add_section("相关任务与近期工作", collect_items(list(page_context.relatedTasks or []), source_key="relatedTasks", limit=8), "relatedTasks")
-        add_section("相关文档", collect_items(list(page_context.relatedDocuments or []), source_key="relatedDocuments", limit=10, high_signal_only=True), "relatedDocuments")
-        add_section("开放问题", [f"- {item}" for item in missing_context[:5]], "missingContext")
-        add_section("边界说明", [f"- {item}" for item in boundary_notes[:5]], "boundaryNotes")
-        add_section("统一记忆", [f"- {_clean_text(item, limit=500)}" for item in list(page_context.memoryFacts or [])[:10] if _clean_text(item, limit=500)], "memoryFacts")
+        official_judgments = list(page_context.officialJudgments or [])
+        candidate_judgments = list(page_context.candidateJudgments or [])
+        evidence_cards = list(page_context.evidenceCards or [])
+        raw_evidence = list(page_context.rawEvidence or [])
+        add_section("正式判断", collect_items(official_judgments, source_key="officialJudgments", limit=coverage_limit(official_judgments, 10)), "officialJudgments")
+        add_section("候选判断与待确认洞察", collect_items(candidate_judgments, source_key="candidateJudgments", limit=coverage_limit(candidate_judgments, 12)), "candidateJudgments")
+        add_section("证据卡与分析卡", collect_items(evidence_cards, source_key="evidenceCards", limit=coverage_limit(evidence_cards, 12)), "evidenceCards")
+        add_section("原文证据摘录", collect_items(raw_evidence, source_key="rawEvidence", limit=coverage_limit(raw_evidence, 16), body_limit=1200), "rawEvidence")
+        page_conflicts = list(page_context.conflicts or [])
+        add_section(
+            "事实与判断冲突",
+            collect_items(
+                page_conflicts,
+                source_key="pageConflicts",
+                title_fields=("title", "conflictType", "id"),
+                body_fields=("summary", "description", "reason", "status"),
+                limit=coverage_limit(page_conflicts, 8),
+                body_limit=1000,
+            ),
+            "pageConflicts",
+        )
+        related_meetings = list(page_context.relatedMeetings or [])
+        related_tasks = list(page_context.relatedTasks or [])
+        related_documents = list(page_context.relatedDocuments or [])
+        memory_facts = list(page_context.memoryFacts or [])
+        add_section("相关会议", collect_items(related_meetings, source_key="relatedMeetings", limit=coverage_limit(related_meetings, 8)), "relatedMeetings")
+        add_section("相关任务与近期工作", collect_items(related_tasks, source_key="relatedTasks", limit=coverage_limit(related_tasks, 8)), "relatedTasks")
+        add_section("相关文档", collect_items(related_documents, source_key="relatedDocuments", limit=coverage_limit(related_documents, 10), high_signal_only=not exhaustive_coverage), "relatedDocuments")
+        add_section("开放问题", collect_text_items(missing_context, source_key="missingContext", default_limit=5, char_limit=260), "missingContext")
+        add_section("边界说明", collect_text_items(boundary_notes, source_key="boundaryNotes", default_limit=5, char_limit=260), "boundaryNotes")
+        add_section("统一记忆", collect_text_items(memory_facts, source_key="memoryFacts", default_limit=10, char_limit=500), "memoryFacts")
 
     if answer_material is not None:
-        add_section("关键事实", [f"- {_clean_text(item, limit=700)}" for item in list(answer_material.keyFacts or [])[:12] if _clean_text(item, limit=700)], "keyFacts")
-        add_section("结构化线索", [f"- {_clean_text(item, limit=700)}" for item in list(answer_material.structuredPoints or [])[:12] if _clean_text(item, limit=700)], "structuredPoints")
-        add_section("精选原文与证据片段", collect_items(list(answer_material.evidenceHighlights or []), source_key="evidenceHighlights", limit=24, body_limit=1600), "evidenceHighlights")
-        add_section("下一步线索", [f"- {_clean_text(item, limit=500)}" for item in list(answer_material.nextActions or [])[:8] if _clean_text(item, limit=500)], "nextActions")
+        key_facts = list(answer_material.keyFacts or [])
+        structured_points = list(answer_material.structuredPoints or [])
+        next_actions = list(answer_material.nextActions or [])
+        add_section("关键事实", collect_text_items(key_facts, source_key="keyFacts", default_limit=12, char_limit=700), "keyFacts")
+        add_section("结构化线索", collect_text_items(structured_points, source_key="structuredPoints", default_limit=12, char_limit=700), "structuredPoints")
+        evidence_highlights = list(answer_material.evidenceHighlights or [])
+        add_section("精选原文与证据片段", collect_items(evidence_highlights, source_key="evidenceHighlights", limit=coverage_limit(evidence_highlights, 24), body_limit=1600), "evidenceHighlights")
+        add_section("下一步线索", collect_text_items(next_actions, source_key="nextActions", default_limit=8, char_limit=500), "nextActions")
 
     if workspace_snapshot is not None:
+        workspace_conflicts = list(workspace_snapshot.latestConflicts or [])
+        add_section(
+            "工作台全部矛盾",
+            collect_items(
+                workspace_conflicts,
+                source_key="workspaceConflicts",
+                title_fields=("title", "conflictType", "id"),
+                body_fields=("summary", "description", "reason", "resolutionStatus"),
+                limit=coverage_limit(workspace_conflicts, 8),
+                body_limit=1000,
+            ),
+            "workspaceConflicts",
+        )
+        workspace_documents = list(workspace_snapshot.documents or [])
         add_section(
             "客户工作台高信号文档",
             collect_items(
-                list(workspace_snapshot.documents or []),
+                workspace_documents,
                 source_key="workspaceDocuments",
                 title_fields=("title", "fileName", "path"),
                 body_fields=("excerpt", "summary", "markdownContent"),
-                limit=14,
+                limit=coverage_limit(workspace_documents, 14),
                 body_limit=1200,
-                high_signal_only=True,
+                high_signal_only=not exhaustive_coverage,
             ),
             "workspaceDocuments",
         )
+        project_structure = list(workspace_snapshot.projectModules or []) + list(workspace_snapshot.projectFlows or [])
         add_section(
             "项目结构与业务线",
             collect_items(
-                list(workspace_snapshot.projectModules or []) + list(workspace_snapshot.projectFlows or []),
+                project_structure,
                 source_key="projectStructure",
                 title_fields=("title", "name", "label"),
                 body_fields=("summary", "description", "content", "status"),
-                limit=12,
+                limit=coverage_limit(project_structure, 12),
                 body_limit=900,
             ),
             "projectStructure",
         )
+        workspace_tasks = list(workspace_snapshot.relatedTasks or [])
         add_section(
             "工作台近期任务",
             collect_items(
-                list(workspace_snapshot.relatedTasks or []),
+                workspace_tasks,
                 source_key="workspaceTasks",
                 title_fields=("title", "name"),
                 body_fields=("summary", "description", "status", "notes"),
-                limit=8,
+                limit=coverage_limit(workspace_tasks, 8),
                 body_limit=800,
             ),
             "workspaceTasks",
         )
 
-    content = "\n\n".join(section for section in sections if section.strip()).strip()
-    if len(content) > max_chars:
-        content = content[: max_chars - 1].rstrip() + "…"
+    candidate_content = "\n\n".join(section for section in sections if section.strip()).strip()
+    assembled = assemble_final_model_context(
+        segments=[
+            FinalContextSegment(
+                key="consultant_material",
+                label="顾问综合候选材料",
+                content=candidate_content,
+                candidate_chars=len(candidate_content) + upstream_candidate_extra_chars,
+                incomplete_coverage=bool(coverage_reasons),
+                omission_reasons=tuple(dict.fromkeys(coverage_reasons)),
+            )
+        ],
+        max_chars=max_chars,
+    )
+    content = assembled.content
     return ConsultantSynthesisMaterialPack(
         content=content,
         source_counts=source_counts,
         excluded_noise_count=excluded_noise_count,
         boundary_notes=boundary_notes,
         context_chars=len(content),
+        candidate_context_chars=assembled.candidate_chars,
+        incomplete_coverage=assembled.incomplete_coverage,
+        coverage_omissions=coverage_omissions,
+        coverage_reasons=assembled.omission_reasons,
     )
 
 
@@ -2086,14 +2299,25 @@ def build_action_advisory_material_pack(
             "workspaceTasks",
         )
 
-    content = "\n\n".join(section for section in sections if section.strip()).strip()
-    if len(content) > max_chars:
-        content = content[: max_chars - 1].rstrip() + "…"
+    candidate_content = "\n\n".join(section for section in sections if section.strip()).strip()
+    assembled = assemble_final_model_context(
+        segments=[
+            FinalContextSegment(
+                key="action_advisory_material",
+                label="行动建议候选材料",
+                content=candidate_content,
+            )
+        ],
+        max_chars=max_chars,
+    )
+    content = assembled.content
     return ActionAdvisoryMaterialPack(
         content=content,
         source_counts=source_counts,
         boundary_notes=boundary_notes,
         context_chars=len(content),
+        candidate_context_chars=assembled.candidate_chars,
+        incomplete_coverage=assembled.incomplete_coverage,
     )
 
 
@@ -2136,6 +2360,36 @@ def build_open_workspace_answer_context(
 ) -> str:
     page_context = kernel_result.pageContext
     answer_material = kernel_result.answerMaterial
+    strict_original_file_request = is_strict_original_file_prompt(prompt)
+    strict_scope = (
+        kernel_result.debug.get("strictSourceScope")
+        if isinstance(kernel_result.debug, dict)
+        and isinstance(kernel_result.debug.get("strictSourceScope"), dict)
+        else {}
+    )
+    strict_scope_status = str(strict_scope.get("status") or "").strip()
+    strict_allowed_document_ids = {
+        str(item).strip()
+        for item in strict_scope.get("documentIds", [])
+        if str(item).strip()
+    } if isinstance(strict_scope.get("documentIds"), list) else set()
+
+    def _fit_context_with_coverage_receipt(content: str) -> str:
+        if len(content) <= max_chars:
+            return content
+        notice = "\n".join(
+            [
+                "【证据覆盖状态】",
+                "证据覆盖不完整：候选上下文超过本轮模型输入预算，后部内容没有全部送达。",
+                "不得声称已比较全部资料、全部版本或已经穷尽所有矛盾；只能明确说明当前覆盖有限并请求缩小范围。",
+                f"候选上下文字符数：{len(content)}；本轮预算：{max_chars}。",
+            ]
+        )
+        separator = "\n\n"
+        remaining = max_chars - len(notice) - len(separator)
+        if remaining <= 1:
+            return notice[:max_chars]
+        return notice + separator + content[: remaining - 1].rstrip() + "…"
     client_name = ""
     if workspace_snapshot is not None and workspace_snapshot.client is not None:
         client_name = str(workspace_snapshot.client.name or "").strip()
@@ -2160,20 +2414,59 @@ def build_open_workspace_answer_context(
         return False
 
     document_sections: list[str] = []
+    kernel_identity_conflicts = (
+        kernel_result.debug.get("identityConflictDocumentIds", [])
+        if isinstance(kernel_result.debug, dict)
+        else []
+    )
+    conflicted_document_ids: set[str] = {
+        str(item).strip()
+        for item in kernel_identity_conflicts
+        if str(item).strip()
+    } if isinstance(kernel_identity_conflicts, list) else set()
     if answer_material is not None:
         evidence_highlights = _list_value(_field_value(answer_material, "evidenceHighlights"))
+        document_identity_kinds: dict[str, set[str]] = {}
+        for identity_item in evidence_highlights:
+            identity_document_id = _clean_text(_field_value(identity_item, "documentId"), limit=120)
+            identity_kind = _clean_text(_field_value(identity_item, "canonicalKind"), limit=60) or "raw_file"
+            if not identity_document_id:
+                continue
+            document_identity_kinds.setdefault(identity_document_id, set()).add(identity_kind.lower())
+        conflicted_document_ids.update({
+            document_id
+            for document_id, kinds in document_identity_kinds.items()
+            if len(kinds) > 1
+        })
         grouped: dict[str, dict[str, object]] = {}
         # P2.14 FREEZE(answer-shaping-document-pack-window): 旧 raw_document_pack 的窗口限制已冻结。
-        # P2.15 V2(answer-reading-pack-window): workspace/chat 主链已切到 family-first 的 raw_reading_pack_v2。
-        for item in evidence_highlights:
+        # P2.15 V2(answer-reading-pack-window): 家族编号只用于浏览归类，不再作为证据等价键。
+        for item_index, item in enumerate(evidence_highlights):
             title = _clean_text(_field_value(item, "title"), limit=200) or "资料"
             excerpt = _clean_text(_field_value(item, "excerpt"), limit=2400)
             path = _clean_text(_field_value(item, "path"), limit=360)
             section_label = _clean_text(_field_value(item, "sectionLabel"), limit=120)
             source_type = _clean_text(_field_value(item, "sourceType"), limit=60)
             document_id = _clean_text(_field_value(item, "documentId"), limit=120)
+            evidence_id = _clean_text(_field_value(item, "id"), limit=160)
+            origin_type = _clean_text(_field_value(item, "originType"), limit=80)
+            origin_id = _clean_text(_field_value(item, "originId"), limit=160)
             document_family_id = _clean_text(_field_value(item, "documentFamilyId"), limit=160)
             canonical_kind = _clean_text(_field_value(item, "canonicalKind"), limit=60) or "raw_file"
+            if document_id and document_id in conflicted_document_ids:
+                # 一个稳定资料编号只能属于一种权威对象类型。冲突时整体隔离，
+                # 不能把同一个对象伪装成“原文 + AI 结论”两份独立佐证。
+                continue
+            if strict_original_file_request:
+                if canonical_kind.lower() != "raw_file":
+                    continue
+                # Once the authoritative strict scope has been resolved, the
+                # reading pack is a hard document-ID allowlist.  Missing or
+                # unlisted stable IDs fail closed at this final model boundary.
+                if strict_scope_status != "resolved" or not strict_allowed_document_ids:
+                    continue
+                if not document_id or document_id not in strict_allowed_document_ids:
+                    continue
             if not excerpt:
                 continue
             if _is_noise_doc(
@@ -2184,9 +2477,17 @@ def build_open_workspace_answer_context(
                 section_label=section_label,
             ):
                 continue
-            group_key = document_family_id or document_id or path or title
-            if not group_key:
-                continue
+            # 只有同一类型、同一稳定对象的多个分块可以合并。原文和 AI 衍生物即使
+            # 共享一个资料家族，也必须保留为独立证据对象。缺少稳定编号时宁可
+            # 拆开也不做模糊合并，避免把系统推断伪装成原始事实。
+            if document_id:
+                group_key = f"document:{canonical_kind.lower()}:{document_id}"
+            elif origin_type and origin_id:
+                group_key = f"origin:{canonical_kind.lower()}:{origin_type}:{origin_id}"
+            elif evidence_id:
+                group_key = f"evidence:{canonical_kind.lower()}:{evidence_id}"
+            else:
+                group_key = f"anonymous:{canonical_kind.lower()}:{item_index}"
             bucket = grouped.setdefault(
                 group_key,
                 {
@@ -2194,6 +2495,7 @@ def build_open_workspace_answer_context(
                     "path": path,
                     "sourceType": source_type,
                     "canonicalKind": canonical_kind,
+                    "documentId": document_id,
                     "documentFamilyId": document_family_id,
                     "segments": [],
                 },
@@ -2204,27 +2506,26 @@ def build_open_workspace_answer_context(
             segment_text = f"{section_label}：{excerpt}" if section_label else excerpt
             if segment_text in segments:
                 continue
-            if len(segments) >= 3:
-                continue
             segments.append(segment_text)
 
         total_segments = 0
-        for index, bucket in enumerate(list(grouped.values())[:12], start=1):
+        for index, bucket in enumerate(grouped.values(), start=1):
             segments = bucket.get("segments") if isinstance(bucket, dict) else None
             if not isinstance(segments, list) or not segments:
                 continue
-            if total_segments >= 24:
-                break
-            segments_for_doc = segments[: max(0, min(3, 24 - total_segments))]
+            segments_for_doc = segments
             if not segments_for_doc:
                 continue
             lines = [f"[文档 {index}]", f"标题：{str(bucket.get('title') or '资料').strip()}"]
             canonical_kind = str(bucket.get("canonicalKind") or "").strip()
+            document_id = str(bucket.get("documentId") or "").strip()
             document_family_id = str(bucket.get("documentFamilyId") or "").strip()
             source_type = str(bucket.get("sourceType") or "").strip()
             path = str(bucket.get("path") or "").strip()
             if canonical_kind:
                 lines.append(f"文档类型：{canonical_kind}")
+            if document_id:
+                lines.append(f"文档编号：{document_id}")
             if document_family_id:
                 lines.append(f"文档家族：{document_family_id}")
             if source_type:
@@ -2235,6 +2536,37 @@ def build_open_workspace_answer_context(
                 lines.append(f"片段 {seg_index}：{str(segment).strip()}")
             total_segments += len(segments_for_doc)
             document_sections.append("\n".join(lines).strip())
+
+    if strict_original_file_request:
+        # Defense in depth: this formatter is also called outside the current
+        # chat endpoint.  A strict source request must never inherit the normal
+        # workspace background/DNA layers, even if a caller accidentally passes
+        # a populated workspace snapshot or dna_tool_context.
+        strict_sections = [
+            "\n".join(
+                [
+                    "【用户问题】",
+                    prompt.strip(),
+                    "",
+                    "【严格原文回答规则】",
+                    "只能使用下方「已允许原始文件阅读包」中明示的内容回答。",
+                    "不得使用客户画像、工作台状态、DNA、历史对话、战略包、结构化字段、已验证属性或模型常识补全事实。",
+                    "文件没有写的内容，必须明确说「原始文件中没有写」。",
+                    "不要暴露系统过程或检索细节。",
+                ]
+            ).strip(),
+        ]
+        if conflicted_document_ids:
+            strict_sections.append(
+                "【证据身份冲突】\n以下资料编号出现互相冲突的对象类型，已整体隔离且不得用于回答："
+                + "、".join(sorted(conflicted_document_ids))
+            )
+        strict_sections.append(
+            "【已允许原始文件阅读包】\n"
+            + "\n\n".join(document_sections or ["当前没有可用的已允许原文片段。"])
+        )
+        strict_content = "\n\n".join(section for section in strict_sections if section.strip()).strip()
+        return _fit_context_with_coverage_receipt(strict_content)
 
     resolved_dna_tool_context = dna_tool_context or build_dna_tool_context_from_workspace(
         workspace_snapshot,
@@ -2264,14 +2596,15 @@ def build_open_workspace_answer_context(
         sections.append(background_pack)
     if resolved_dna_tool_context.context_text:
         sections.append(resolved_dna_tool_context.context_text)
+    if conflicted_document_ids:
+        sections.append(
+            "【证据身份冲突】\n以下资料编号出现互相冲突的对象类型，已整体隔离且不得用于回答："
+            + "、".join(sorted(conflicted_document_ids))
+        )
     sections.append("【原始阅读资料包 v2】\n" + "\n\n".join(document_sections or ["当前没有可用的文档原文片段。"]))
 
     content = "\n\n".join(section for section in sections if section.strip()).strip()
-    # P2.14 FREEZE(answer-shaping-context-max-chars): 单包上下文仍然受 max_chars 截断。
-    # 这是旧塑形半层的最后一道硬边界，先冻结为待拆层。
-    if len(content) <= max_chars:
-        return content
-    return content[: max_chars - 1].rstrip() + "…"
+    return _fit_context_with_coverage_receipt(content)
 
 
 def _resolve_open_workspace_answer_intent(kernel_result: DataCenterKernelResultRecord) -> str | None:

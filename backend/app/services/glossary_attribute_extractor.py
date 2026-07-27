@@ -409,10 +409,11 @@ def extract_candidates(
     try:
         from .auto_verify_rules import auto_verify_qualifying_attributes
         auto_verify_stats = auto_verify_qualifying_attributes(db, client_id)
-        try:
-            db.conn.commit()
-        except Exception:  # noqa: BLE001
-            pass
+        if not getattr(db, "_in_transaction", False):
+            try:
+                db.conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001
         logger.warning("[glossary-attr-extract] auto-verify failed: %s", exc)
 

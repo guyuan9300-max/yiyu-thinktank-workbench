@@ -35,7 +35,7 @@ def create_test_client_record(client: TestClient, name: str = "私人任务隔�
     return created.json()["id"]
 
 
-def test_personal_only_task_is_visible_only_to_task_board_and_excluded_from_derivatives(tmp_path: Path):
+def test_personal_only_task_is_visible_in_personal_review_and_excluded_from_work_derivatives(tmp_path: Path):
     client = make_client(tmp_path)
     db = client.app.state.app_state.db
     client_id = create_test_client_record(client)
@@ -90,9 +90,20 @@ def test_personal_only_task_is_visible_only_to_task_board_and_excluded_from_deri
 
     reviews = client.get("/api/v1/reviews", params={"weekLabel": "2026-W18", "skipAi": "true"})
     assert reviews.status_code == 200, reviews.text
-    review_payload_text = json.dumps(reviews.json(), ensure_ascii=False)
-    assert "和杨沐媛去韶关" not in review_payload_text
-    assert reviews.json()["personalItems"] == []
+    review_payload = reviews.json()
+    assert review_payload["workItems"] == []
+    assert [item["taskId"] for item in review_payload["personalItems"]] == [task_id]
+    assert review_payload["personalItems"][0]["contentDomain"] == "personal"
+    assert "和杨沐媛去韶关" not in json.dumps(
+        {
+            "workItems": review_payload["workItems"],
+            "workAnalysis": review_payload["workAnalysis"],
+            "selfReport": review_payload["selfReport"],
+            "departmentReports": review_payload["departmentReports"],
+            "executiveOrgReport": review_payload["executiveOrgReport"],
+        },
+        ensure_ascii=False,
+    )
 
     forced_review = client.post(
         "/api/v1/reviews/weekly/draft",
@@ -105,10 +116,10 @@ def test_personal_only_task_is_visible_only_to_task_board_and_excluded_from_deri
                 {
                     "taskId": task_id,
                     "contentDomain": "work",
-                    "note": "强行把私人任务塞进周复盘，也必须被忽略。",
+                    "note": "调用方错标为工作域，也必须按个人域保存。",
                     "structuredNote": {
-                        "progress": "不应保存",
-                        "successReason": "不应进入成长",
+                        "progress": "个人安排已确认",
+                        "successReason": "只进入个人复盘",
                         "blockerReason": "",
                         "supportNeeded": "",
                         "nextAction": "",
@@ -119,8 +130,17 @@ def test_personal_only_task_is_visible_only_to_task_board_and_excluded_from_deri
     )
     assert forced_review.status_code == 200, forced_review.text
     assert forced_review.json()["workItems"] == []
-    assert forced_review.json()["personalItems"] == []
-    assert db.scalar("SELECT COUNT(1) FROM weekly_review_task_entries WHERE task_id = ?", (task_id,)) == 0
+    assert [item["taskId"] for item in forced_review.json()["personalItems"]] == [task_id]
+    assert forced_review.json()["personalItems"][0]["contentDomain"] == "personal"
+    stored_draft = db.fetchone(
+        "SELECT payload_json FROM weekly_review_drafts WHERE week_label = ?",
+        ("2026-W18",),
+    )
+    assert stored_draft is not None
+    stored_entries = json.loads(stored_draft["payload_json"])["taskEntries"]
+    stored_review_entry = next(item for item in stored_entries if item["taskId"] == task_id)
+    assert stored_review_entry["contentDomain"] == "personal"
+    assert stored_review_entry["structuredNote"]["progress"] == "个人安排已确认"
     assert db.scalar("SELECT COUNT(1) FROM growth_signal_events WHERE task_id = ?", (task_id,)) == 0
 
     assert ingest_task_by_id(db, client.app.state.app_state.data_dir, task_id) is None

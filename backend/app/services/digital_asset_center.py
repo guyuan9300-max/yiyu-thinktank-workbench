@@ -1,3 +1,13 @@
+"""数字资产中心的只读聚合卫星。
+
+本模块把有权读取的文件、正式事实、判断和业务活动组合成仪表盘素材，但不拥有任何
+上游真值。客户、组织、沙箱和来源生命周期必须由各自主线裁决；资料撤销或事实资格
+变化后，统计与素材应在下一次读取时同步消失。旧助手结论统一通过
+``memory_fact_authority`` 隔离，禁止为了让某个数字好看而在这里放宽正式事实定义。
+
+这里产生的分数、洞察和展示数量都是可重建投影，不能反向覆盖来源、事实或判断状态。
+"""
+
 from __future__ import annotations
 
 import re
@@ -7,6 +17,13 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from app.db import Database, from_json
+from app.services.memory_foundation import refresh_organization_notebook_snapshot
+from app.services.memory_fact_authority import formal_memory_fact_source_predicate
+from app.services.judgment_projection_authority import current_judgment_version_predicate
+from app.services.shared_document_lineage import (
+    eligible_shared_document_reference_ids,
+    eligible_shared_document_source_ids,
+)
 from app.models import (
     DigitalAssetClientDetailRecord,
     DigitalAssetClientSummaryRecord,
@@ -34,6 +51,15 @@ class AssetSource:
     title: str
     text: str
     updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class AuthorizedAssetDocumentScope:
+    sandbox_id: str
+    organization_id: str
+    v2_document_ids: tuple[str, ...]
+    document_ids: tuple[str, ...]
+    source_registry_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -942,6 +968,7 @@ def _build_digital_asset_pulse(
         FROM memory_facts mf
         JOIN clients c ON c.id = mf.scope_id
         WHERE mf.scope_type = 'client'
+          AND {formal_memory_fact_source_predicate("mf")}
           AND COALESCE(c.alias, '') != ?
           AND COALESCE(c.name, '') != ?
           {sandbox_clause}
@@ -991,7 +1018,11 @@ def _build_digital_asset_pulse(
     days_accompanied = _digital_asset_days_accompanied(db, sandbox_id=sandbox_id)
     funnel = [
         DigitalAssetPulseFunnelItemRecord(key="documents", label="资料归档", value=_global_count_for_clients(db, "documents", "client_id", sandbox_id=sandbox_id)),
-        DigitalAssetPulseFunnelItemRecord(key="memoryFacts", label="组织记忆", value=_global_count_for_clients(db, "memory_facts", "scope_id", "scope_type = 'client'", sandbox_id=sandbox_id)),
+        DigitalAssetPulseFunnelItemRecord(
+            key="memoryFacts",
+            label="组织记忆",
+            value=_global_formal_memory_count(db, sandbox_id=sandbox_id),
+        ),
         DigitalAssetPulseFunnelItemRecord(key="eventLines", label="事件线", value=_global_count_for_clients(db, "event_lines", "primary_client_id", sandbox_id=sandbox_id)),
         DigitalAssetPulseFunnelItemRecord(key="evidenceCards", label="证据卡", value=_global_count_for_clients(db, "evidence_cards", "client_id", sandbox_id=sandbox_id)),
         DigitalAssetPulseFunnelItemRecord(key="judgments", label="判断", value=_global_count_for_clients(db, "judgment_versions", "client_id", sandbox_id=sandbox_id)),
@@ -1071,6 +1102,35 @@ def _global_count_for_clients(
     )
 
 
+def _global_formal_memory_count(db: Database, *, sandbox_id: str | None = None) -> int:
+    """统计仍具正式资格的客户事实，不让通用计数器绕过事实权威。
+
+    ``memory_facts`` 不是普通业务表：其中保留了被撤销、已过期以及旧 AI 派生事实，
+    这些行可供审计却不能出现在前台“组织记忆”数字里。单独建立入口，是为了避免
+    后续维护者只看表名直接 ``COUNT(*)``，让历史污染从统计支线重新回到产品叙事。
+    """
+
+    sandbox_filter = "AND COALESCE(c.sandbox_id, '') = ?" if sandbox_id else ""
+    return _safe_count(
+        db,
+        f"""
+        SELECT COUNT(1) AS count
+        FROM memory_facts mf
+        JOIN clients c ON c.id = mf.scope_id
+        WHERE mf.scope_type = 'client'
+          AND {formal_memory_fact_source_predicate("mf")}
+          AND COALESCE(c.alias, '') != ?
+          AND COALESCE(c.name, '') != ?
+          {sandbox_filter}
+        """,
+        (
+            INTERNAL_SMOKE_CLIENT_ALIAS,
+            INTERNAL_SMOKE_CLIENT_NAME,
+            *((sandbox_id,) if sandbox_id else ()),
+        ),
+    )
+
+
 def _weekly_client_count(db: Database, table: str, client_column: str, client_id: str, extra_where: str = "1=1") -> int:
     return _safe_count(
         db,
@@ -1085,13 +1145,30 @@ def _weekly_client_count(db: Database, table: str, client_column: str, client_id
     )
 
 
+def _weekly_formal_client_memory_count(db: Database, client_id: str) -> int:
+    """返回一个客户近七天新增的正式事实数；派生、撤销、过期行不计入。"""
+
+    return _safe_count(
+        db,
+        f"""
+        SELECT COUNT(1) AS count
+        FROM memory_facts mf
+        WHERE mf.scope_type = 'client'
+          AND mf.scope_id = ?
+          AND {formal_memory_fact_source_predicate("mf")}
+          AND date(mf.created_at) >= date('now', '-7 days')
+        """,
+        (client_id,),
+    )
+
+
 def _build_pulse_active_organizations(
     db: Database,
     clients: list[DigitalAssetClientSummaryRecord],
 ) -> list[DigitalAssetPulseOrganizationRecord]:
     scored: list[tuple[float, DigitalAssetPulseOrganizationRecord]] = []
     for client in clients:
-        weekly_facts = _weekly_client_count(db, "memory_facts", "scope_id", client.id, "scope_type = 'client'")
+        weekly_facts = _weekly_formal_client_memory_count(db, client.id)
         weekly_documents = _weekly_client_count(db, "documents", "client_id", client.id)
         weekly_evidence = _weekly_client_count(db, "evidence_cards", "client_id", client.id)
         strongest = sorted(client.materialMaturityRows or [], key=lambda row: row.percent, reverse=True)[:2]
@@ -1199,13 +1276,72 @@ def _build_pulse_asset_alerts(clients: list[DigitalAssetClientSummaryRecord]) ->
     return [item for _, item in sorted(alerts, key=lambda pair: pair[0], reverse=True)[:3]]
 
 
+def get_authorized_asset_document_scope(db: Database, client_id: str) -> AuthorizedAssetDocumentScope:
+    workspace = db.fetchone(
+        f"""
+        SELECT c.sandbox_id, COALESCE(s.organization_id, '') AS organization_id, s.kind
+        FROM clients c
+        JOIN sandboxes s ON s.id = c.sandbox_id
+        WHERE c.id = ?
+          AND s.status = 'active'
+          AND (
+                (s.kind = 'local' AND COALESCE(s.organization_id, '') = '')
+             OR (s.kind = 'organization' AND COALESCE(s.organization_id, '') != '')
+          )
+        """,
+        (client_id,),
+    )
+    if workspace is None:
+        raise ValueError("Client workspace is not authorized")
+    sandbox_id = str(workspace["sandbox_id"] or "").strip()
+    organization_id = str(workspace["organization_id"] or "").strip()
+    candidate_rows = db.fetchall(
+        "SELECT id, document_id FROM v2_documents WHERE client_id = ?",
+        (client_id,),
+    )
+    candidate_v2_ids = tuple(str(row["id"] or "").strip() for row in candidate_rows)
+    candidate_document_ids = tuple(str(row["document_id"] or "").strip() for row in candidate_rows)
+    eligible_references = eligible_shared_document_reference_ids(
+        db,
+        reference_ids=(*candidate_v2_ids, *candidate_document_ids),
+        client_id=client_id,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    source_rows = db.fetchall(
+        "SELECT source_id FROM source_registry WHERE client_id = ?",
+        (client_id,),
+    )
+    eligible_sources = eligible_shared_document_source_ids(
+        db,
+        source_registry_ids=(str(row["source_id"] or "").strip() for row in source_rows),
+        client_id=client_id,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
+    return AuthorizedAssetDocumentScope(
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+        v2_document_ids=tuple(value for value in candidate_v2_ids if value in eligible_references),
+        document_ids=tuple(value for value in candidate_document_ids if value in eligible_references),
+        source_registry_ids=tuple(sorted(eligible_sources)),
+    )
+
+
 def build_client_digital_assets(db: Database, client_id: str) -> DigitalAssetClientDetailRecord:
     client_row = db.fetchone("SELECT id, name, stage, intro, updated_at FROM clients WHERE id = ?", (client_id,))
     if not client_row:
         raise ValueError("Client not found")
 
-    sources = _filter_profile_sources(_collect_sources(db, client_id))
-    metrics = _build_metrics(db, client_id)
+    # Notebook, direct documents, document cards, memory facts and counters are
+    # all projections of the same current source authority. Reconcile once at
+    # the public read boundary, then give every downstream builder the same
+    # frozen eligible-id set so a revoke cannot disappear from one panel while
+    # surviving in another.
+    refresh_organization_notebook_snapshot(db, client_id)
+    document_scope = get_authorized_asset_document_scope(db, client_id)
+    sources = _filter_profile_sources(_collect_sources(db, client_id, document_scope))
+    metrics = _build_metrics(db, client_id, document_scope)
     notebook = _read_notebook_snapshot(db, client_id)
     understanding_score = _normalize_score(float(notebook.get("confidence", 0.0)) if notebook else 0.0)
     source_total = sum(metric.value for metric in metrics if metric.key in {"documents", "memoryFacts", "eventLines", "meetings", "tasks"})
@@ -3155,19 +3291,54 @@ def _build_understanding_statement(
     return f"{prefix}，当前最清晰的资产集中在{top_labels or '资料沉淀'}。{gap_sentence}"
 
 
-def _build_metrics(db: Database, client_id: str) -> list[DigitalAssetMetricRecord]:
-    document_count = _safe_count(db, "SELECT COUNT(1) AS count FROM documents WHERE client_id = ?", (client_id,))
-    ready_document_count = _safe_count(
+def _build_metrics(
+    db: Database,
+    client_id: str,
+    document_scope: AuthorizedAssetDocumentScope,
+) -> list[DigitalAssetMetricRecord]:
+    document_count = len(document_scope.document_ids)
+    ready_document_count = 0
+    if document_scope.v2_document_ids:
+        placeholders = ",".join("?" for _ in document_scope.v2_document_ids)
+        ready_document_count = _safe_count(
+            db,
+            f"""SELECT COUNT(1) AS count FROM v2_documents
+                WHERE client_id = ?
+                  AND id IN ({placeholders})
+                  AND parse_status IN ('ready','partial_ready')""",
+            (client_id, *document_scope.v2_document_ids),
+        )
+    memory_rows = _safe_fetchall(
         db,
-        "SELECT COUNT(1) AS count FROM v2_documents WHERE client_id = ? AND parse_status IN ('ready','partial_ready')",
-        (client_id,),
+        f"""
+        SELECT source_type, source_id
+        FROM memory_facts
+        WHERE scope_type = 'client' AND scope_id = ?
+          AND {formal_memory_fact_source_predicate()}
+          AND COALESCE(sandbox_id, '') = ?
+          AND COALESCE(organization_id, '') = ?
+          AND visibility_scope = 'project_public'
+          AND content_domain = 'work'
+          AND lifecycle_status = 'active'
+          AND COALESCE(valid_to, '') = ''
+        """,
+        (client_id, document_scope.sandbox_id, document_scope.organization_id),
     )
-    memory_fact_count = _safe_count(
+    eligible_source_ids = set(document_scope.source_registry_ids)
+    memory_fact_count = sum(
+        1
+        for row in memory_rows
+        if str(row["source_type"] or "") != "document"
+        or str(row["source_id"] or "") in eligible_source_ids
+    )
+    event_line_count = _safe_count(
         db,
-        "SELECT COUNT(1) AS count FROM memory_facts WHERE scope_type = 'client' AND scope_id = ?",
-        (client_id,),
+        """SELECT COUNT(1) AS count FROM event_lines
+           WHERE primary_client_id = ?
+             AND COALESCE(sandbox_id, '') = ?
+             AND COALESCE(organization_id, '') = ?""",
+        (client_id, document_scope.sandbox_id, document_scope.organization_id),
     )
-    event_line_count = _safe_count(db, "SELECT COUNT(1) AS count FROM event_lines WHERE primary_client_id = ?", (client_id,))
     meeting_count = _safe_count(db, "SELECT COUNT(1) AS count FROM meetings WHERE client_id = ?", (client_id,))
     task_count = _safe_count(
         db,
@@ -3177,18 +3348,21 @@ def _build_metrics(db: Database, client_id: str) -> list[DigitalAssetMetricRecor
         LEFT JOIN event_lines e ON t.event_line_id = e.id
         WHERE (e.primary_client_id = ? OR (t.source_type = 'client' AND t.source_id = ?))
           AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+          AND COALESCE(t.sandbox_id, '') = ?
+          AND COALESCE(t.organization_id, '') = ?
         """,
-        (client_id, client_id),
+        (client_id, client_id, document_scope.sandbox_id, document_scope.organization_id),
     )
     dna_count = _safe_count(
         db,
         "SELECT COUNT(1) AS count FROM client_dna_documents WHERE client_id = ? AND summary != '' AND summary IS NOT NULL",
         (client_id,),
     )
-    evidence_count = _safe_count(db, "SELECT COUNT(1) AS count FROM evidence_cards WHERE client_id = ?", (client_id,))
-    theme_count = _safe_count(db, "SELECT COUNT(1) AS count FROM theme_clusters WHERE client_id = ?", (client_id,))
-    question_count = _safe_count(db, "SELECT COUNT(1) AS count FROM open_questions WHERE client_id = ?", (client_id,))
-    judgment_count = _safe_count(db, "SELECT COUNT(1) AS count FROM judgment_versions WHERE client_id = ?", (client_id,))
+    authorized_evidence_ids = _authorized_evidence_card_ids(db, client_id, document_scope)
+    evidence_count = len(authorized_evidence_ids)
+    theme_count = len(_authorized_theme_cluster_rows(db, client_id, authorized_evidence_ids))
+    question_count = len(_authorized_open_question_rows(db, client_id, authorized_evidence_ids))
+    judgment_count = len(_authorized_judgment_version_rows(db, client_id, authorized_evidence_ids))
     analysis_run_count = _safe_count(db, "SELECT COUNT(1) AS count FROM client_analysis_runs WHERE client_id = ?", (client_id,))
     return [
         DigitalAssetMetricRecord(key="documents", label="资料", value=document_count, hint=f"{ready_document_count} 份已解析"),
@@ -3205,7 +3379,195 @@ def _build_metrics(db: Database, client_id: str) -> list[DigitalAssetMetricRecor
     ]
 
 
-def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
+def _authorized_document_card_ids(
+    db: Database,
+    client_id: str,
+    document_scope: AuthorizedAssetDocumentScope,
+) -> set[str]:
+    if not document_scope.document_ids:
+        return set()
+    placeholders = ",".join("?" for _ in document_scope.document_ids)
+    rows = _safe_fetchall(
+        db,
+        f"""
+        SELECT dc.id
+        FROM document_cards dc
+        JOIN knowledge_documents kd ON kd.id = dc.knowledge_document_id
+        WHERE kd.client_id = ?
+          AND kd.document_id IN ({placeholders})
+          AND COALESCE(kd.lifecycle_status, 'current') = 'current'
+        """,
+        (client_id, *document_scope.document_ids),
+    )
+    return {str(row["id"] or "") for row in rows if row["id"]}
+
+
+def _evidence_card_row_authorized(
+    row: object,
+    *,
+    document_ids: set[str],
+    v2_document_ids: set[str],
+    document_card_ids: set[str],
+    source_registry_ids: set[str],
+) -> bool:
+    source_type = str(row["source_type"] or "").strip()
+    source_id = str(row["source_id"] or "").strip() if "source_id" in row.keys() else ""
+    source_ref = str(row["source_ref"] or "").strip() if "source_ref" in row.keys() else ""
+    document_id = str(row["document_id"] or "").strip() if "document_id" in row.keys() else ""
+    if document_id:
+        return document_id in document_ids
+    candidates = {source_id, source_ref}
+    if source_type in {"document_card", "document_finding"}:
+        return source_id.split(":", 1)[0] in document_card_ids
+    if source_type == "document":
+        return bool(candidates & document_ids)
+    if source_type == "v2_document":
+        return bool(candidates & v2_document_ids)
+    if source_type == "source_registry":
+        return bool(candidates & source_registry_ids)
+    return True
+
+
+def _authorized_evidence_card_ids(
+    db: Database,
+    client_id: str,
+    document_scope: AuthorizedAssetDocumentScope,
+) -> set[str]:
+    rows = _safe_fetchall(
+        db,
+        """
+        SELECT id, source_type, source_id, source_ref, document_id
+        FROM evidence_cards
+        WHERE client_id = ?
+        """,
+        (client_id,),
+    )
+    document_ids = set(document_scope.document_ids)
+    v2_document_ids = set(document_scope.v2_document_ids)
+    source_registry_ids = set(document_scope.source_registry_ids)
+    document_card_ids = _authorized_document_card_ids(db, client_id, document_scope)
+    return {
+        str(row["id"] or "")
+        for row in rows
+        if row["id"]
+        and _evidence_card_row_authorized(
+            row,
+            document_ids=document_ids,
+            v2_document_ids=v2_document_ids,
+            document_card_ids=document_card_ids,
+            source_registry_ids=source_registry_ids,
+        )
+    }
+
+
+def _authorized_theme_cluster_rows(
+    db: Database,
+    client_id: str,
+    evidence_ids: set[str],
+    limit: int = 80,
+) -> list[object]:
+    rows = _safe_fetchall(
+        db,
+        """
+        SELECT id, theme_key, title, gap_summary, latest_change_summary,
+               support_ids_json, updated_at, origin_type, quality_tier
+        FROM theme_clusters
+        WHERE client_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (client_id, limit),
+    )
+    return [
+        dict(row)
+        for row in rows
+        if _projection_support_readable(row, evidence_ids, support_key="support_ids_json")
+    ]
+
+
+def _authorized_open_question_rows(
+    db: Database,
+    client_id: str,
+    evidence_ids: set[str],
+    limit: int = 80,
+) -> list[object]:
+    authorized_theme_keys = {
+        str(row["theme_key"] or "")
+        for row in _authorized_theme_cluster_rows(db, client_id, evidence_ids, limit=500)
+        if row["theme_key"]
+    }
+    rows = _safe_fetchall(
+        db,
+        """
+        SELECT id, theme_key, question, reason, blocker_level, updated_at,
+               origin_type, quality_tier
+        FROM open_questions
+        WHERE client_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (client_id, limit),
+    )
+    return [
+        dict(row)
+        for row in rows
+        if str(row["theme_key"] or "") in authorized_theme_keys
+        or _projection_support_readable(row, evidence_ids, support_key="")
+    ]
+
+
+def _authorized_judgment_version_rows(
+    db: Database,
+    client_id: str,
+    evidence_ids: set[str],
+    limit: int = 100,
+) -> list[object]:
+    rows = _safe_fetchall(
+        db,
+        f"""
+        SELECT id, target_type, topic, status, summary, risk_level, confidence, updated_at,
+               evidence_ids_json, origin_type, quality_tier, authority_level
+        FROM judgment_versions
+        WHERE client_id = ?
+          AND {current_judgment_version_predicate('judgment_versions')}
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (client_id, limit),
+    )
+    return [
+        dict(row)
+        for row in rows
+        # judgment_versions 是判断域业务权威，不是由资料生成后即可随意复用的普通投影。
+        # SQL 已排除 invalidated/rejected/superseded；有证据链时继续回源验票，尚未
+        # 补齐 evidence_ids 的当前判断仍需保留，避免数字资产把新旧判断一起清空。
+        if (
+            not _parse_json_list(row["evidence_ids_json"])
+            and str(row["authority_level"] or "") in {"candidate", "approved"}
+        )
+        or _projection_support_readable(row, evidence_ids, support_key="evidence_ids_json")
+    ]
+
+
+def _projection_support_readable(
+    row: object,
+    evidence_ids: set[str],
+    *,
+    support_key: str,
+) -> bool:
+    if str(row["origin_type"] or "") == "human_override" and str(row["quality_tier"] or "") == "reviewed":
+        return True
+    if not support_key:
+        return False
+    support_ids = {str(item or "").strip() for item in _parse_json_list(row[support_key]) if str(item or "").strip()}
+    return bool(support_ids) and support_ids.issubset(evidence_ids)
+
+
+def _collect_sources(
+    db: Database,
+    client_id: str,
+    document_scope: AuthorizedAssetDocumentScope,
+) -> list[AssetSource]:
     sources: list[AssetSource] = []
     notebook = _read_notebook_snapshot(db, client_id)
     if notebook:
@@ -3233,21 +3595,29 @@ def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
                 )
             )
 
-    for row in _safe_fetchall(
-        db,
-        """
+    if document_scope.v2_document_ids and document_scope.document_ids:
+        v2_placeholders = ",".join("?" for _ in document_scope.v2_document_ids)
+        document_placeholders = ",".join("?" for _ in document_scope.document_ids)
+        document_rows = _safe_fetchall(
+            db,
+            f"""
         SELECT
           d.id, d.title, d.excerpt, d.kind, d.created_at,
           vd.file_name, vd.visible_category, vd.secondary_category, vd.preview_text,
           vd.doc_index_text, vd.markdown_content, vd.parse_status, vd.updated_at
         FROM documents d
-        LEFT JOIN v2_documents vd ON vd.document_id = d.id
+        JOIN v2_documents vd ON vd.document_id = d.id
         WHERE d.client_id = ?
+          AND d.id IN ({document_placeholders})
+          AND vd.id IN ({v2_placeholders})
         ORDER BY COALESCE(vd.updated_at, d.created_at) DESC
         LIMIT 240
         """,
-        (client_id,),
-    ):
+            (client_id, *document_scope.document_ids, *document_scope.v2_document_ids),
+        )
+    else:
+        document_rows = []
+    for row in document_rows:
         title = _first_text(row["file_name"], row["title"], fallback="资料")
         text = _join_text(
             row["title"],
@@ -3262,19 +3632,25 @@ def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
         )
         sources.append(AssetSource("document", str(row["id"]), title, text, str(row["updated_at"] or row["created_at"] or "") or None))
 
-    for row in _safe_fetchall(
-        db,
-        """
+    if document_scope.document_ids:
+        document_placeholders = ",".join("?" for _ in document_scope.document_ids)
+        document_card_rows = _safe_fetchall(
+            db,
+            f"""
         SELECT dc.id, dc.title, dc.one_line_summary, dc.summary_200, dc.keywords_json,
                dc.tags_json, dc.entities_json, dc.updated_at
         FROM document_cards dc
         JOIN knowledge_documents kd ON kd.id = dc.knowledge_document_id
         WHERE kd.client_id = ?
+          AND kd.document_id IN ({document_placeholders})
         ORDER BY dc.updated_at DESC
         LIMIT 180
         """,
-        (client_id,),
-    ):
+            (client_id, *document_scope.document_ids),
+        )
+    else:
+        document_card_rows = []
+    for row in document_card_rows:
         text = _join_text(
             row["title"],
             row["one_line_summary"],
@@ -3285,17 +3661,31 @@ def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
         )
         sources.append(AssetSource("document_card", str(row["id"]), str(row["title"] or "文档卡"), text, str(row["updated_at"] or "") or None))
 
-    for row in _safe_fetchall(
+    memory_rows = _safe_fetchall(
         db,
-        """
-        SELECT id, fact_key, fact_value, source_type, confidence, updated_at
+        f"""
+        SELECT id, fact_key, fact_value, source_type, source_id, confidence, updated_at
         FROM memory_facts
         WHERE scope_type = 'client' AND scope_id = ?
+          AND {formal_memory_fact_source_predicate()}
+          AND COALESCE(sandbox_id, '') = ?
+          AND COALESCE(organization_id, '') = ?
+          AND visibility_scope = 'project_public'
+          AND content_domain = 'work'
+          AND lifecycle_status = 'active'
+          AND COALESCE(valid_to, '') = ''
         ORDER BY updated_at DESC
         LIMIT 180
         """,
-        (client_id,),
-    ):
+        (client_id, document_scope.sandbox_id, document_scope.organization_id),
+    )
+    eligible_source_ids = set(document_scope.source_registry_ids)
+    for row in memory_rows:
+        if (
+            str(row["source_type"] or "") == "document"
+            and str(row["source_id"] or "") not in eligible_source_ids
+        ):
+            continue
         title = _first_text(row["fact_key"], row["source_type"], fallback="组织记忆")
         sources.append(AssetSource("memory", str(row["id"]), title, _join_text(row["fact_key"], row["fact_value"], row["source_type"]), str(row["updated_at"] or "") or None))
 
@@ -3306,10 +3696,12 @@ def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
                recent_decision, next_step, updated_at
         FROM event_lines
         WHERE primary_client_id = ?
+          AND COALESCE(sandbox_id, '') = ?
+          AND COALESCE(organization_id, '') = ?
         ORDER BY updated_at DESC
         LIMIT 120
         """,
-        (client_id,),
+        (client_id, document_scope.sandbox_id, document_scope.organization_id),
     ):
         text = _join_text(row["name"], row["kind"], row["business_category"], row["stage"], row["summary"], row["intent"], row["current_blocker"], row["recent_decision"], row["next_step"])
         sources.append(AssetSource("event_line", str(row["id"]), str(row["name"] or "事件线"), text, str(row["updated_at"] or "") or None))
@@ -3337,14 +3729,17 @@ def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
         LEFT JOIN event_lines e ON t.event_line_id = e.id
         WHERE (e.primary_client_id = ? OR (t.source_type = 'client' AND t.source_id = ?))
           AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+          AND COALESCE(t.sandbox_id, '') = ?
+          AND COALESCE(t.organization_id, '') = ?
         ORDER BY t.updated_at DESC
         LIMIT 120
         """,
-        (client_id, client_id),
+        (client_id, client_id, document_scope.sandbox_id, document_scope.organization_id),
     ):
         text = _join_text(row["title"], row["description"], row["business_category"], row["current_blocker"], row["next_action"], row["recent_decision"], " ".join(_parse_json_list(row["tags_json"])))
         sources.append(AssetSource("task", str(row["id"]), str(row["title"] or "任务"), text, str(row["updated_at"] or "") or None))
 
+    authorized_evidence_ids = _authorized_evidence_card_ids(db, client_id, document_scope)
     for row in _safe_fetchall(
         db,
         """
@@ -3357,49 +3752,21 @@ def _collect_sources(db: Database, client_id: str) -> list[AssetSource]:
         """,
         (client_id,),
     ):
+        if str(row["id"] or "") not in authorized_evidence_ids:
+            continue
         title = _first_text(row["normalized_claim"], row["source_ref"], fallback="证据卡")
         text = _join_text(row["normalized_claim"], row["quote"], row["source_type"], row["evidence_type"], " ".join(_parse_json_list(row["tags_json"])), " ".join(_parse_json_list(row["topic_keys_json"])))
         sources.append(AssetSource("evidence", str(row["id"]), title, text, str(row["updated_at"] or "") or None))
 
-    for row in _safe_fetchall(
-        db,
-        """
-        SELECT id, theme_key, title, gap_summary, latest_change_summary, updated_at
-        FROM theme_clusters
-        WHERE client_id = ?
-        ORDER BY updated_at DESC
-        LIMIT 80
-        """,
-        (client_id,),
-    ):
+    for row in _authorized_theme_cluster_rows(db, client_id, authorized_evidence_ids):
         text = _join_text(row["theme_key"], row["title"], row["gap_summary"], row["latest_change_summary"])
         sources.append(AssetSource("theme", str(row["id"]), str(row["title"] or "主题簇"), text, str(row["updated_at"] or "") or None))
 
-    for row in _safe_fetchall(
-        db,
-        """
-        SELECT id, theme_key, question, reason, blocker_level, updated_at
-        FROM open_questions
-        WHERE client_id = ?
-        ORDER BY updated_at DESC
-        LIMIT 80
-        """,
-        (client_id,),
-    ):
+    for row in _authorized_open_question_rows(db, client_id, authorized_evidence_ids):
         text = _join_text(row["theme_key"], row["question"], row["reason"], row["blocker_level"])
         sources.append(AssetSource("question", str(row["id"]), str(row["question"] or "开放问题"), text, str(row["updated_at"] or "") or None))
 
-    for row in _safe_fetchall(
-        db,
-        """
-        SELECT id, target_type, topic, status, summary, confidence, updated_at
-        FROM judgment_versions
-        WHERE client_id = ?
-        ORDER BY updated_at DESC
-        LIMIT 100
-        """,
-        (client_id,),
-    ):
+    for row in _authorized_judgment_version_rows(db, client_id, authorized_evidence_ids):
         text = _join_text(row["target_type"], row["topic"], row["status"], row["summary"], row["confidence"])
         sources.append(AssetSource("judgment", str(row["id"]), str(row["topic"] or "判断"), text, str(row["updated_at"] or "") or None))
 

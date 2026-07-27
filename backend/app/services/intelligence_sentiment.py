@@ -789,6 +789,9 @@ def compute_sentiment_profile(
       - 高频词（tags 聚合）
       - 注意点（负面集中 source 域名）
     """
+    if not project_module_id and not client_id:
+        raise ValueError("sentiment profile requires a WorkspaceContext-scoped client or project module")
+
     cutoff = datetime.now(timezone.utc).timestamp() - within_days * 86400
     cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
 
@@ -796,7 +799,7 @@ def compute_sentiment_profile(
         "content_kind = 'public_opinion'",
         "captured_at >= ?",
         # 排除用户已确认误判 / 已处理的条目，避免画像被脏数据拖垮
-        "COALESCE(user_status, 'active') NOT IN ('dismissed', 'misclassified')",
+        "COALESCE(user_status, 'active') NOT IN ('dismissed', 'misclassified', 'resolved')",
     ]
     params: list[Any] = [cutoff_iso]
     if project_module_id:
@@ -806,6 +809,29 @@ def compute_sentiment_profile(
         where.append("client_id = ?")
         params.append(client_id)
     where_sql = " AND ".join(where)
+    latest_where = ["content_kind = 'public_opinion'"]
+    latest_params: list[Any] = []
+    if project_module_id:
+        latest_where.append("project_module_id = ?")
+        latest_params.append(project_module_id)
+    elif client_id:
+        latest_where.append("client_id = ?")
+        latest_params.append(client_id)
+    # WorkspaceContext is resolved by the endpoint before this service call;
+    # the branch above also fails closed when no scoped target was supplied.
+    latest_row = db.fetchone(
+        f"""
+        SELECT MAX(captured_at) AS last_captured_at
+        FROM intelligence_items
+        WHERE {' AND '.join(latest_where)}
+        """,
+        tuple(latest_params),
+    )
+    last_captured_at = (
+        str(latest_row["last_captured_at"])
+        if latest_row and latest_row["last_captured_at"]
+        else None
+    )
 
     rows = db.fetchall(
         f"SELECT timeliness_label, source, tags_json FROM intelligence_items WHERE {where_sql}",
@@ -850,6 +876,9 @@ def compute_sentiment_profile(
         "negativeCount": negative_count,
         "neutralCount": neutral_count,
         "positiveCount": positive_count,
+        # 新鲜度与处置状态分离：即使最近一条被标成误判或已处理，
+        # 顶部仍应诚实显示这次抓取确实发生过。
+        "lastCapturedAt": last_captured_at,
         "topNegativeSources": [
             {"source": s, "count": c} for s, c in top_neg_sources
         ],

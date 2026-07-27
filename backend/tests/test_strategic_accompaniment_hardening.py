@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.main import create_app
-from app.services.sandbox_registry import ensure_organization_sandbox_for_session, set_active_sandbox_setting
+from app.services.sandbox_registry import ensure_organization_sandbox_for_session
+from tests.verified_workspace import bind_verified_organization_identity
 
 
 NOW = "2026-05-03T10:00:00"
@@ -102,6 +103,16 @@ def _insert_cached_insight(
 
 def _insert_strategic_context(client: TestClient, client_id: str) -> None:
     db = client.app.state.app_state.db
+    workspace_scope = db.fetchone(
+        """
+        SELECT c.sandbox_id, COALESCE(s.organization_id, '') AS organization_id
+        FROM clients c
+        JOIN sandboxes s ON s.id = c.sandbox_id
+        WHERE c.id = ?
+        """,
+        (client_id,),
+    )
+    assert workspace_scope is not None
     db.execute(
         """
         INSERT INTO client_dna_documents(
@@ -114,41 +125,40 @@ def _insert_strategic_context(client: TestClient, client_id: str) -> None:
     db.execute(
         """
         INSERT INTO event_lines(
-            id, name, kind, status, stage, summary, intent, current_blocker,
+            id, sandbox_id, organization_id, visibility_scope,
+            name, kind, status, stage, summary, intent, current_blocker,
             recent_decision, next_step, evidence_count, primary_client_id,
             primary_client_name, created_at, updated_at
-        ) VALUES('event_boundary', '边界测试事件线', 'project_line', 'active', '推进中',
+        ) VALUES('event_boundary', ?, ?, 'project_public',
+            '边界测试事件线', 'project_line', 'active', '推进中',
             '近期任务和会议正在形成新的判断信号。', '确认项目推进边界。',
             '仍缺少足够稳定的证据。', '先不把旧判断当成本次新结论。',
             '等待模型输出新的可引用洞察。', 2, ?, '战略陪伴边界客户', ?, ?)
         """,
-        (client_id, NOW, NOW),
+        (str(workspace_scope["sandbox_id"]), str(workspace_scope["organization_id"]), client_id, NOW, NOW),
     )
 
 
 def test_brain_dashboard_excludes_private_tasks_and_internal_smoke_clients(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     db = client.app.state.app_state.db
-    ensure_organization_sandbox_for_session(
+    organization = ensure_organization_sandbox_for_session(
         db,
         organization_id="org-dashboard-test",
         organization_name="战略陪伴测试组织",
+        cloud_api_url="https://dashboard-test.example.test",
+        cloud_instance_id="cli-dashboard-test",
     )
-    set_active_sandbox_setting(
-        db,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": "dashboard-user",
-                "organizationId": "org-dashboard-test",
-                "email": "dashboard@example.com",
-                "fullName": "战略陪伴测试成员",
-                "primaryRole": "employee",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+    bind_verified_organization_identity(
+        client,
+        organization.id,
+        organization_id="org-dashboard-test",
+        organization_name="战略陪伴测试组织",
+        cloud_instance_id="cli-dashboard-test",
+        user_id="dashboard-user",
+        full_name="战略陪伴测试成员",
+        primary_role="employee",
+        online=False,
     )
     client_id = create_test_client_record(client)
     _insert_internal_smoke_client(client)
@@ -230,3 +240,66 @@ def test_refresh_strategic_thoughts_hides_unfavorite_cache_when_ai_returns_empty
     assert client.app.state.app_state.db.scalar(
         "SELECT is_deleted FROM strategic_thought_insights WHERE id = 'thought_hide'"
     ) == 1
+
+
+def test_approved_judgment_enters_strategic_stable_base(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    client = make_client(tmp_path)
+    client_id = create_test_client_record(client)
+    _insert_strategic_context(client, client_id)
+    approved_token = "APPROVED_JUDGMENT_STABLE_BASE_TOKEN"
+    client.app.state.app_state.db.execute(
+        """
+        INSERT INTO judgment_versions(
+            id, client_id, target_type, target_id, topic, version, status,
+            summary, evidence_ids_json, risk_level, confidence, created_at,
+            updated_at, origin_type, authority_level, quality_tier,
+            source_snapshot_hash, context_pack_id, invalidated_by, stale_reason
+        ) VALUES(
+            'judgment_approved_stable', ?, 'client', ?, '已审批判断', 1,
+            'awaiting_review', ?, '[]', 'medium', 'high', ?, ?,
+            'analysis', 'candidate', 'reviewed',
+            'approved-stable-source-snapshot', NULL, '', ''
+        )
+        """,
+        (client_id, client_id, approved_token, NOW, NOW),
+    )
+    confirmed = client.post(
+        "/api/v1/memory/judgments/confirm",
+        json={
+            "judgmentId": "judgment_approved_stable",
+            "action": "approved",
+            "note": "测试已审批判断进入稳定底座",
+        },
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "approved"
+    observed: dict[str, object] = {}
+
+    def fake_generate_strategic_insights(
+        *,
+        context_pack: dict[str, object],
+        limit: int,
+    ) -> dict[str, object]:
+        observed.update(context_pack)
+        return {"insights": []}
+
+    monkeypatch.setattr(
+        client.app.state.app_state.ai,
+        "generate_strategic_insights",
+        fake_generate_strategic_insights,
+    )
+
+    response = client.post(
+        "/api/v1/strategic/thoughts/refresh",
+        json={"clientId": client_id, "limit": 8},
+    )
+
+    assert response.status_code == 200, response.text
+    stable_payload = json.dumps(
+        observed.get("stableBase") or [],
+        ensure_ascii=False,
+    )
+    assert approved_token in stable_payload

@@ -5,6 +5,7 @@ import {
   getTaskCalendarPlacement,
   getTaskDeadline,
   getTaskDisplayTime,
+  getTaskRescheduleDurationMinutes,
   getTaskScheduleRange,
   isTaskInCurrentWeek,
   isTaskOverdue,
@@ -58,6 +59,16 @@ test('timed legacy dueDate becomes a scheduled calendar block', () => {
   assert.equal(range?.start.getMinutes(), 0);
   assert.equal(range ? (range.end.getTime() - range.start.getTime()) / 60_000 : 0, 45);
   assert.equal(getTaskCalendarPlacement(record).kind, 'scheduled');
+});
+
+test('rescheduling an explicit multi-day task preserves its full range instead of a stale minute duration', () => {
+  const record = task({
+    scheduledStartAt: '2026-07-08T09:00',
+    scheduledEndAt: '2026-07-10T10:00',
+    durationMinutes: 60,
+  });
+
+  assert.equal(getTaskRescheduleDurationMinutes(record), 49 * 60);
 });
 
 test('completed tasks are never overdue even when deadline is in the past', () => {

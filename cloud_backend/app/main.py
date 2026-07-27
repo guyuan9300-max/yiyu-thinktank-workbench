@@ -32,6 +32,14 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 logger = logging.getLogger(__name__)
 
 from app.db import Database, from_json, to_json
+from app.services import client_lifecycle
+from app.services.team_source_lifecycle_sync import (
+    derivative_lineage_is_active,
+    ensure_team_derivative_lineage_schema,
+    replace_derivative_lineage,
+    team_sync_scope_binding_is_active,
+    validate_derivative_dependencies,
+)
 from app.models import (
     AuthTokenResponse,
     ClientCreatePayload,
@@ -82,6 +90,9 @@ from app.models import (
     EventLineRecord,
     EventLineReportAttachmentRecord,
     EventLineReportSnapshotRecord,
+    EventLineMilestoneMutationPayload,
+    EventLineTaskCandidateRecord,
+    EventLineTaskLinkPayload,
     EventLineUpdatePayload,
     FeishuBadgeNotificationPayload,
     FeishuDeliveryProfileRecord,
@@ -156,10 +167,12 @@ from app.models import (
     PrimaryRole,
     RefreshPayload,
     ReviewDashboardResponse,
+    DepartmentMemberWorkloadSignal,
     DepartmentSignalActionAlert,
     DepartmentSignalOneOnOneSuggestion,
     DepartmentSnapshot,
     DepartmentSignalsResponse,
+    DepartmentWorkloadTaskRef,
     ClientStrategicProfileRecord,
     ClientStrategicProfileUpdatePayload,
     ExternalPersonRecord,
@@ -256,6 +269,7 @@ from app.services.event_line_timeline import build_event_line_timeline_nodes
 from app.services import client_narrative as narrative_service
 from app.services import narrative_generator
 from app.services import event_line_narrative
+from app.services.feishu_notification_claim import claim_queued_feishu_notification
 
 
 APP_NAME = "益语智库中心任务后端"
@@ -2086,6 +2100,300 @@ def _list_org_department_plans(state: AppState, organization_id: str) -> list[Or
     ]
 
 
+def _org_department_plan_semantic_payload(plan: OrgDepartmentPlanRecord) -> dict:
+    payload = plan.model_dump()
+    payload.pop("updatedAt", None)
+    for item in payload.get("items", []):
+        if isinstance(item, dict):
+            item.pop("updatedAt", None)
+    return payload
+
+
+def _can_manage_department_plan(
+    state: AppState,
+    user: SessionUser,
+    department_id: str | None,
+) -> bool:
+    if _is_org_model_editor(state, user):
+        return True
+    if not department_id:
+        return False
+    if user.accountStatus != "approved" or user.membershipStatus != "approved":
+        return False
+    binding = _org_binding_row_for_user(state, user.organizationId, user.id)
+    if (
+        binding
+        and str(_row_get(binding, "department_id") or "") == department_id
+        and bool(int(_row_get(binding, "is_manager") or 0))
+    ):
+        return True
+    account = state.db.fetchone(
+        """
+        SELECT department_id, is_department_lead
+        FROM employee_accounts
+        WHERE id = ? AND organization_id = ?
+        """,
+        (user.id, user.organizationId),
+    )
+    if (
+        account
+        and str(_row_get(account, "department_id") or "") == department_id
+        and bool(int(_row_get(account, "is_department_lead") or 0))
+    ):
+        return True
+    department = state.db.fetchone(
+        """
+        SELECT leader_user_id
+        FROM org_departments
+        WHERE id = ? AND organization_id = ? AND active = 1
+        """,
+        (department_id, user.organizationId),
+    )
+    return bool(department and str(_row_get(department, "leader_user_id") or "") == user.id)
+
+
+def _save_scoped_org_department_plan(
+    state: AppState,
+    current_user: SessionUser,
+    payload: OrgDepartmentPlanRecord,
+    *,
+    expected_updated_at: str | None,
+) -> OrgDepartmentPlanRecord:
+    organization_id = current_user.organizationId
+    if not payload.id.strip():
+        raise HTTPException(status_code=422, detail="计划编号不能为空")
+    if not payload.weekLabel.strip():
+        raise HTTPException(status_code=422, detail="计划周期不能为空")
+
+    existing_row = state.db.fetchone(
+        "SELECT * FROM org_department_plans WHERE id = ? AND organization_id = ?",
+        (payload.id, organization_id),
+    )
+    foreign_row = state.db.fetchone(
+        "SELECT organization_id FROM org_department_plans WHERE id = ?",
+        (payload.id,),
+    )
+    if foreign_row and not existing_row:
+        raise HTTPException(status_code=404, detail="部门计划不存在")
+
+    existing_department_id = (
+        str(existing_row["department_id"]) if existing_row and existing_row["department_id"] else None
+    )
+    target_department_id = payload.departmentId or None
+    if not _can_manage_department_plan(state, current_user, target_department_id):
+        raise HTTPException(status_code=403, detail="只能维护本人负责部门的计划")
+    if (
+        existing_row
+        and existing_department_id != target_department_id
+        and not _is_org_model_editor(state, current_user)
+    ):
+        raise HTTPException(status_code=403, detail="部门负责人不能变更计划所属范围")
+
+    if target_department_id and not state.db.fetchone(
+        "SELECT id FROM org_departments WHERE id = ? AND organization_id = ? AND active = 1",
+        (target_department_id, organization_id),
+    ):
+        raise HTTPException(status_code=422, detail="计划所属部门不存在")
+
+    allowed_user_ids = {
+        str(row["id"])
+        for row in state.db.fetchall(
+            "SELECT id FROM employee_accounts WHERE organization_id = ?",
+            (organization_id,),
+        )
+    }
+    if payload.ownerUserId and payload.ownerUserId not in allowed_user_ids:
+        raise HTTPException(status_code=422, detail="计划负责人不属于当前组织")
+
+    focus_item_ids = {
+        str(row["id"])
+        for row in state.db.fetchall(
+            "SELECT id FROM org_focus_items WHERE organization_id = ?",
+            (organization_id,),
+        )
+    }
+    incoming_item_ids: set[str] = set()
+    for item in payload.items:
+        if not item.id.strip() or not item.title.strip():
+            raise HTTPException(status_code=422, detail="计划项编号和标题不能为空")
+        if item.id in incoming_item_ids:
+            raise HTTPException(status_code=422, detail=f"计划项编号重复: {item.id}")
+        incoming_item_ids.add(item.id)
+        if item.ownerUserId and item.ownerUserId not in allowed_user_ids:
+            raise HTTPException(status_code=422, detail=f"计划项负责人不属于当前组织: {item.id}")
+        if item.focusItemId and item.focusItemId not in focus_item_ids:
+            raise HTTPException(status_code=422, detail=f"计划项关联的机构重点不存在: {item.id}")
+        occupied = state.db.fetchone(
+            """
+            SELECT organization_id, plan_id
+            FROM org_department_plan_items
+            WHERE id = ?
+            """,
+            (item.id,),
+        )
+        if occupied and (
+            str(occupied["organization_id"]) != organization_id
+            or str(occupied["plan_id"]) != payload.id
+        ):
+            raise HTTPException(status_code=409, detail=f"计划项编号已被其他计划占用: {item.id}")
+
+    existing_record = None
+    if existing_row:
+        existing_record = next(
+            (
+                plan
+                for plan in _list_org_department_plans(state, organization_id)
+                if plan.id == payload.id
+            ),
+            None,
+        )
+        current_updated_at = str(existing_row["updated_at"] or "")
+        normalized_expected = str(expected_updated_at or "").strip()
+        if normalized_expected and normalized_expected != current_updated_at:
+            if (
+                existing_record is not None
+                and _org_department_plan_semantic_payload(existing_record)
+                == _org_department_plan_semantic_payload(payload)
+            ):
+                return existing_record
+            raise HTTPException(
+                status_code=409,
+                detail="计划已被其他成员更新，请刷新后再保存",
+            )
+
+    # This endpoint uses updated_at as its optimistic concurrency token.  The
+    # repository-wide now_iso() is second-granularity, which lets two saves in
+    # the same second share a token and silently overwrite each other.
+    timestamp = datetime.now().isoformat(timespec="microseconds")
+
+    def apply_plan(conn) -> None:
+        if existing_row:
+            conn.execute(
+                """
+                UPDATE org_department_plans
+                   SET department_id = ?, week_label = ?, owner_user_id = ?,
+                       summary = ?, major_risks_json = ?, dependencies_json = ?,
+                       status = ?, updated_at = ?
+                 WHERE id = ? AND organization_id = ?
+                """,
+                (
+                    target_department_id,
+                    payload.weekLabel.strip(),
+                    payload.ownerUserId or None,
+                    payload.summary.strip(),
+                    to_json([item.strip() for item in payload.majorRisks if item.strip()]),
+                    to_json([item.strip() for item in payload.dependencies if item.strip()]),
+                    payload.status,
+                    timestamp,
+                    payload.id,
+                    organization_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO org_department_plans(
+                    id, organization_id, department_id, week_label, owner_user_id,
+                    summary, major_risks_json, dependencies_json, status, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.id,
+                    organization_id,
+                    target_department_id,
+                    payload.weekLabel.strip(),
+                    payload.ownerUserId or None,
+                    payload.summary.strip(),
+                    to_json([item.strip() for item in payload.majorRisks if item.strip()]),
+                    to_json([item.strip() for item in payload.dependencies if item.strip()]),
+                    payload.status,
+                    timestamp,
+                ),
+            )
+
+        existing_item_ids = {
+            str(row["id"])
+            for row in conn.execute(
+                """
+                SELECT id FROM org_department_plan_items
+                WHERE organization_id = ? AND plan_id = ?
+                """,
+                (organization_id, payload.id),
+            ).fetchall()
+        }
+        for item in payload.items:
+            values = (
+                item.focusItemId or None,
+                item.title.strip(),
+                item.statement.strip(),
+                item.ownerUserId or None,
+                item.status,
+                item.expectedOutput.strip(),
+                item.sortOrder,
+                timestamp,
+                item.id,
+                organization_id,
+                payload.id,
+            )
+            if item.id in existing_item_ids:
+                conn.execute(
+                    """
+                    UPDATE org_department_plan_items
+                       SET focus_item_id = ?, title = ?, statement = ?, owner_user_id = ?,
+                           status = ?, expected_output = ?, sort_order = ?, updated_at = ?
+                     WHERE id = ? AND organization_id = ? AND plan_id = ?
+                    """,
+                    values,
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO org_department_plan_items(
+                        focus_item_id, title, statement, owner_user_id, status,
+                        expected_output, sort_order, updated_at,
+                        id, organization_id, plan_id
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+
+        removed_item_ids = existing_item_ids - incoming_item_ids
+        if removed_item_ids:
+            placeholders = ",".join("?" for _ in removed_item_ids)
+            conn.execute(
+                f"""
+                DELETE FROM org_department_plan_items
+                WHERE organization_id = ? AND plan_id = ? AND id IN ({placeholders})
+                """,
+                (organization_id, payload.id, *sorted(removed_item_ids)),
+            )
+
+    state.db.run_in_transaction(apply_plan, mode="IMMEDIATE")
+    _log_audit(
+        state,
+        "save_scoped_org_department_plan",
+        actor_user_id=current_user.id,
+        target_user_id=None,
+        detail={
+            "planId": payload.id,
+            "departmentId": target_department_id,
+            "itemCount": len(payload.items),
+            "expectedUpdatedAt": expected_updated_at or None,
+        },
+    )
+    saved = next(
+        (
+            plan
+            for plan in _list_org_department_plans(state, organization_id)
+            if plan.id == payload.id
+        ),
+        None,
+    )
+    if saved is None:
+        raise HTTPException(status_code=500, detail="计划保存后未能读取权威回执")
+    return saved
+
+
 def _week_label_for_task_due_date(value: str | None) -> str:
     due_date = _parse_date_only(value) or datetime.now().date()
     iso = due_date.isocalendar()
@@ -2723,7 +3031,10 @@ def _mirror_latest_row(
         sql += " AND source_id = ?"
         params.append(source_id)
     sql += " ORDER BY updated_at DESC, published_at DESC LIMIT 1"
-    return state.db.fetchone(sql, tuple(params))
+    row = state.db.fetchone(sql, tuple(params))
+    # Do not fall back to an older snapshot when the newest snapshot lost one
+    # of its source dependencies.  That would silently revive stale knowledge.
+    return row if row and _mirror_row_lineage_active(state, row) else None
 
 
 def _mirror_rows(
@@ -2733,7 +3044,7 @@ def _mirror_rows(
     client_id: str,
     limit: int = 4,
 ):
-    return state.db.fetchall(
+    rows = state.db.fetchall(
         f"""
         SELECT *
         FROM {table_name}
@@ -2741,7 +3052,20 @@ def _mirror_rows(
         ORDER BY updated_at DESC, published_at DESC
         LIMIT ?
         """,
-        (organization_id, client_id, limit),
+        (organization_id, client_id, max(limit * 4, limit)),
+    )
+    return [row for row in rows if _mirror_row_lineage_active(state, row)][:limit]
+
+
+def _mirror_row_lineage_active(state: AppState, row) -> bool:
+    return derivative_lineage_is_active(
+        state.db,
+        organization_id=str(row["organization_id"]),
+        derivative_kind=str(row["source_type"]),
+        derivative_id=str(row["source_id"]),
+        client_id=str(row["client_id"]),
+        snapshot_version=int(row["snapshot_version"]),
+        snapshot_hash=str(row["snapshot_hash"]),
     )
 
 
@@ -2760,12 +3084,55 @@ def _mirror_updated_at(row) -> str | None:
 
 def _mirror_has_any_records(state: AppState, organization_id: str) -> bool:
     for table_name in MIRROR_TABLE_BY_SOURCE_TYPE.values():
-        if state.db.scalar(
-            f"SELECT COUNT(1) AS count FROM {table_name} WHERE organization_id = ?",
+        rows = state.db.fetchall(
+            f"SELECT * FROM {table_name} WHERE organization_id = ? ",
             (organization_id,),
-        ):
+        )
+        if any(_mirror_row_lineage_active(state, row) for row in rows):
             return True
     return False
+
+
+def _vector_candidate_lineage_active(
+    state: AppState,
+    *,
+    organization_id: str,
+    client_id: str,
+    metadata: dict[str, object],
+) -> bool:
+    """Reject vectors that cannot be tied to one live, server-bound derivative."""
+    if (
+        str(metadata.get("organization_id") or "") != organization_id
+        or str(metadata.get("client_id") or "") != client_id
+    ):
+        return False
+    try:
+        snapshot_version = int(metadata.get("snapshot_version"))
+    except (TypeError, ValueError):
+        return False
+    required = {
+        key: str(metadata.get(key) or "").strip()
+        for key in (
+            "sandbox_id",
+            "cloud_instance_id",
+            "derivative_kind",
+            "derivative_id",
+            "snapshot_hash",
+        )
+    }
+    if snapshot_version < 1 or not all(required.values()):
+        return False
+    return derivative_lineage_is_active(
+        state.db,
+        organization_id=organization_id,
+        derivative_kind=required["derivative_kind"],
+        derivative_id=required["derivative_id"],
+        client_id=client_id,
+        snapshot_version=snapshot_version,
+        snapshot_hash=required["snapshot_hash"],
+        sandbox_id=required["sandbox_id"],
+        cloud_instance_id=required["cloud_instance_id"],
+    )
 
 
 def _context_source_status(
@@ -2830,19 +3197,16 @@ def _build_mobile_capabilities(state: AppState, current_user: SessionUser) -> Mo
     看到的全是绿灯，但实际可能 understanding 是空的、context bundle 是过期 stub。
     新行为：每个能力字段独立查对应表的实际记录数。
     """
-    understanding_present = bool(
-        state.db.scalar(
-            "SELECT COUNT(1) AS count FROM cloud_client_understanding_snapshots WHERE organization_id = ?",
+    understanding_present = any(
+        _mirror_row_lineage_active(state, row)
+        for row in state.db.fetchall(
+            "SELECT * FROM cloud_client_understanding_snapshots WHERE organization_id = ?",
             (current_user.organizationId,),
         )
     )
-    # contextBundle: 检查 cloud_context_bundle_cache 实际是否有记录
-    context_bundle_present = bool(
-        state.db.scalar(
-            "SELECT COUNT(1) AS count FROM cloud_context_bundle_cache WHERE organization_id = ?",
-            (current_user.organizationId,),
-        )
-    )
+    # The legacy cache has no durable dependency set.  It stays write-only in
+    # the compatibility window and cannot advertise itself as a safe feature.
+    context_bundle_present = False
     return MobileCapabilityRecord(
         consultationChat=True,
         clientWorkspace=True,
@@ -3474,6 +3838,8 @@ def _upsert_cloud_mirror_item(
     state: AppState,
     *,
     organization_id: str,
+    sandbox_id: str,
+    cloud_instance_id: str,
     client_id: str,
     source_type: str,
     source_id: str,
@@ -3483,40 +3849,86 @@ def _upsert_cloud_mirror_item(
     published_at: str,
     payload: dict[str, object],
     evidence_refs: list[str],
+    dependencies: list[dict[str, object]],
+    transaction_conn=None,
 ) -> None:
     table_name = MIRROR_TABLE_BY_SOURCE_TYPE.get(source_type)
     if not table_name:
         raise HTTPException(status_code=400, detail=f"Unsupported sourceType: {source_type}")
-    state.db.execute(
-        f"""
-        INSERT INTO {table_name}(
-            id, organization_id, client_id, source_type, source_id, snapshot_version, snapshot_hash,
-            payload_json, evidence_refs_json, updated_at, published_at
+    if transaction_conn is None:
+        ensure_team_derivative_lineage_schema(state.db)
+
+    def apply(conn) -> None:
+        verified_dependencies = validate_derivative_dependencies(
+            conn,
+            organization_id=organization_id,
+            sandbox_id=sandbox_id,
+            cloud_instance_id=cloud_instance_id,
+            client_id=client_id,
+            dependencies=dependencies,
         )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(organization_id, client_id, source_id) DO UPDATE SET
-            source_type = excluded.source_type,
-            snapshot_version = excluded.snapshot_version,
-            snapshot_hash = excluded.snapshot_hash,
-            payload_json = excluded.payload_json,
-            evidence_refs_json = excluded.evidence_refs_json,
-            updated_at = excluded.updated_at,
-            published_at = excluded.published_at
-        """,
-        (
-            new_id("mirror"),
-            organization_id,
-            client_id,
-            source_type,
-            source_id,
-            snapshot_version,
-            snapshot_hash,
-            to_json(payload),
-            to_json(evidence_refs),
-            updated_at,
-            published_at,
-        ),
-    )
+        existing = conn.execute(
+            f"""
+            SELECT snapshot_version, snapshot_hash FROM {table_name}
+             WHERE organization_id=? AND client_id=? AND source_id=?
+            """,
+            (organization_id, client_id, source_id),
+        ).fetchone()
+        if existing is not None:
+            current_version = int(existing["snapshot_version"])
+            current_hash = str(existing["snapshot_hash"])
+            if int(snapshot_version) < current_version:
+                raise ValueError("derived snapshot version cannot move backwards")
+            if int(snapshot_version) == current_version and snapshot_hash != current_hash:
+                raise ValueError("one derived snapshot version cannot have two hashes")
+        conn.execute(
+            f"""
+            INSERT INTO {table_name}(
+                id, organization_id, client_id, source_type, source_id, snapshot_version, snapshot_hash,
+                payload_json, evidence_refs_json, updated_at, published_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(organization_id, client_id, source_id) DO UPDATE SET
+                source_type = excluded.source_type,
+                snapshot_version = excluded.snapshot_version,
+                snapshot_hash = excluded.snapshot_hash,
+                payload_json = excluded.payload_json,
+                evidence_refs_json = excluded.evidence_refs_json,
+                updated_at = excluded.updated_at,
+                published_at = excluded.published_at
+            """,
+            (
+                new_id("mirror"),
+                organization_id,
+                client_id,
+                source_type,
+                source_id,
+                snapshot_version,
+                snapshot_hash,
+                to_json(payload),
+                to_json(evidence_refs),
+                updated_at,
+                published_at,
+            ),
+        )
+        replace_derivative_lineage(
+            conn,
+            organization_id=organization_id,
+            sandbox_id=sandbox_id,
+            cloud_instance_id=cloud_instance_id,
+            derivative_kind=source_type,
+            derivative_id=source_id,
+            client_id=client_id,
+            snapshot_version=snapshot_version,
+            snapshot_hash=snapshot_hash,
+            dependencies=verified_dependencies,
+            verified_at=published_at,
+        )
+
+    if transaction_conn is None:
+        state.db.run_in_transaction(apply, mode="IMMEDIATE")
+    else:
+        apply(transaction_conn)
 
 def _event_line_record(state: AppState, row) -> EventLineRecord:
     organization_id = str(row["organization_id"])
@@ -3625,7 +4037,21 @@ def _event_line_activity_record(state: AppState, row) -> EventLineActivityRecord
         title=str(row["title"]),
         summary=str(row["summary"]),
         metadata=metadata if isinstance(metadata, dict) else {},
+        isKey=bool(metadata.get("isMilestone")) if isinstance(metadata, dict) else False,
     )
+
+
+def _next_event_line_updated_at(previous: str) -> str:
+    """Return a strictly newer optimistic-concurrency token without a schema change."""
+    candidate = now_iso()
+    try:
+        previous_dt = datetime.fromisoformat(previous.replace("Z", "+00:00"))
+        candidate_dt = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        if candidate_dt <= previous_dt:
+            return (previous_dt + timedelta(microseconds=1)).isoformat()
+    except ValueError:
+        pass
+    return candidate
 
 
 def _record_event_line_activity(
@@ -3842,6 +4268,76 @@ def _get_org_model_profile(state: AppState, organization_id: str) -> OrgModelPro
         focusItems=focus_items,
         departmentPlans=department_plans,
         updatedAt=updated_at,
+    )
+
+
+def _get_org_model_profile_for_actor(state: AppState, actor: SessionUser) -> OrgModelProfileRecord:
+    """Project the management model to the actor's authorized organization scope.
+
+    Organization leads need the complete model for administration.  Ordinary
+    members receive organization-wide reference data plus only their department's
+    people/reporting/plan details.  This keeps a useful settings projection without
+    publishing another department's operational plan or reporting graph.
+    """
+    profile = _get_org_model_profile(state, actor.organizationId)
+    if _is_organization_lead(state, actor.organizationId, actor.id, actor.primaryRole):
+        return profile
+
+    actor_binding = next((item for item in profile.bindings if item.userId == actor.id), None)
+    department_id = actor_binding.departmentId if actor_binding else None
+    visible_bindings = [
+        item
+        for item in profile.bindings
+        if item.userId == actor.id or (department_id is not None and item.departmentId == department_id)
+    ]
+    visible_user_ids = {item.userId for item in visible_bindings}
+    visible_user_ids.add(actor.id)
+    visible_reporting_lines = [
+        item
+        for item in profile.reportingLines
+        if (
+            item.managerUserId == actor.id
+            or item.reportUserId == actor.id
+            or (
+                item.managerUserId in visible_user_ids
+                and item.reportUserId in visible_user_ids
+            )
+        )
+    ]
+    visible_roles = [
+        item
+        for item in profile.roles
+        if item.departmentId is None or item.departmentId == department_id
+    ]
+    visible_role_ids = {item.id for item in visible_roles}
+    visible_task_rules = [
+        item
+        for item in profile.taskControlRules
+        if item.departmentId is None or item.departmentId == department_id
+    ]
+    visible_process_templates = [
+        item
+        for item in profile.roleProcessTemplates
+        if item.roleTemplateId is None or item.roleTemplateId in visible_role_ids
+    ]
+    visible_plans = [
+        item
+        for item in profile.departmentPlans
+        if (
+            item.ownerUserId == actor.id
+            or item.departmentId is None
+            or (department_id is not None and item.departmentId == department_id)
+        )
+    ]
+    return profile.model_copy(
+        update={
+            "roles": visible_roles,
+            "bindings": visible_bindings,
+            "reportingLines": visible_reporting_lines,
+            "taskControlRules": visible_task_rules,
+            "roleProcessTemplates": visible_process_templates,
+            "departmentPlans": visible_plans,
+        }
     )
 
 
@@ -4637,6 +5133,9 @@ def _log_audit(state: AppState, action: str, *, actor_user_id: str | None, targe
 
 def _save_org_model_profile(state: AppState, current_user: SessionUser, payload: OrgModelProfileRecord) -> OrgModelProfileRecord:
     organization_id = current_user.organizationId
+    organization_name = payload.organization.name.strip()
+    if not organization_name:
+        raise HTTPException(status_code=422, detail="组织名称不能为空。")
     timestamp = now_iso()
     allowed_user_ids = {
         str(row["id"])
@@ -4690,7 +5189,7 @@ def _save_org_model_profile(state: AppState, current_user: SessionUser, payload:
 
     state.db.execute(
         "UPDATE organizations SET name = ?, updated_at = ? WHERE id = ?",
-        (payload.organization.name.strip() or "未命名机构", timestamp, organization_id),
+        (organization_name, timestamp, organization_id),
     )
     state.db.execute(
         """
@@ -9480,7 +9979,8 @@ def _sync_inbound_feishu_task_to_yiyu(
     timestamp = now_iso()
     remote_updated_at = _feishu_task_item_updated_at(item) or timestamp
     temporal = _feishu_task_item_temporal_fields(item, timestamp)
-    progress_status = "done" if _feishu_task_item_is_completed(item) or temporal.get("completed_at") else "todo"
+    remote_is_completed = bool(_feishu_task_item_is_completed(item) or temporal.get("completed_at"))
+    progress_status = "done" if remote_is_completed else "todo"
     remote_url = _feishu_task_item_remote_url(item, remote_id)
     title = _feishu_task_item_title(item)
     description = _feishu_task_item_description(item)
@@ -9501,6 +10001,12 @@ def _sync_inbound_feishu_task_to_yiyu(
             )
             return {"status": "failed", "reason": "orphan_mapping", "remoteId": remote_id}
         task_id = str(task_row["id"])
+        # Feishu exposes only completed/incomplete while Yiyu additionally has
+        # an in-progress state.  An incomplete Feishu echo therefore cannot
+        # distinguish a genuine Yiyu "todo" from "doing"; preserve "doing"
+        # unless Feishu supplies the stronger completed signal.
+        if not remote_is_completed and str(task_row["progress_status"] or "").strip() == "doing":
+            progress_status = "doing"
         if _feishu_mapping_has_pending_local_outbound(existing_mapping, task_row):
             _upsert_feishu_sync_mapping(
                 state,
@@ -12255,6 +12761,12 @@ class FeishuNotificationService:
         for row in rows:
             if str(row["message_type"]) not in {"task_changed", "task_content_changed"}:
                 continue
+            if not claim_queued_feishu_notification(
+                self.state.db,
+                notification_id=str(row["id"]),
+                claimed_at=now_iso(),
+            ):
+                continue
             self._deliver_task_changed_row(row)
 
     def process_overdue_digest(self, *, reference_time: datetime | None = None) -> None:
@@ -13671,6 +14183,27 @@ def _task_row_or_404(state: AppState, task_id: str, *, organization_id: str | No
     return row
 
 
+def _task_visible_to_actor(state: AppState, actor: SessionUser, task_row) -> bool:
+    """Return whether ``actor`` may learn that a task exists.
+
+    This is the task read-ACL trunk.  Detail endpoints raise through
+    ``_assert_task_visible_or_404`` while collection/count projections filter through
+    this predicate, so plan links cannot accidentally create a second visibility
+    policy.
+    """
+    if str(task_row["organization_id"]) != actor.organizationId:
+        return False
+    if actor.primaryRole == "admin":
+        return True
+    visible_user_ids = {
+        str(task_row["creator_id"]),
+        *_task_collaborator_ids(state, str(task_row["id"])),
+    }
+    if task_row["owner_id"]:
+        visible_user_ids.add(str(task_row["owner_id"]))
+    return actor.id in visible_user_ids
+
+
 def _assert_task_visible_or_404(state: AppState, actor: SessionUser, task_row) -> None:
     """Apply the same member-level visibility boundary to every task detail surface.
 
@@ -13678,17 +14211,7 @@ def _assert_task_visible_or_404(state: AppState, actor: SessionUser, task_row) -
     non-members keeps detail, activity, and mutation endpoints from disagreeing and
     avoids confirming that an otherwise hidden task ID exists.
     """
-    if str(task_row["organization_id"]) != actor.organizationId:
-        raise HTTPException(status_code=404, detail="Task not found")
-    if actor.primaryRole == "admin":
-        return
-    visible_user_ids = {
-        str(task_row["creator_id"]),
-        *_task_collaborator_ids(state, str(task_row["id"])),
-    }
-    if task_row["owner_id"]:
-        visible_user_ids.add(str(task_row["owner_id"]))
-    if actor.id not in visible_user_ids:
+    if not _task_visible_to_actor(state, actor, task_row):
         raise HTTPException(status_code=404, detail="Task not found")
 
 
@@ -14010,18 +14533,21 @@ def _visible_tasks_for_user(state: AppState, current_user: SessionUser) -> list[
         """
         SELECT DISTINCT t.*
         FROM tasks t
-        LEFT JOIN task_collaborators tc ON tc.task_id = t.id
+        LEFT JOIN task_collaborators tc
+          ON tc.task_id = t.id
+         AND tc.user_id = ?
+         AND tc.inbox_status = 'accepted'
         WHERE t.organization_id = ?
-          AND (t.creator_id = ? OR tc.user_id = ? OR t.owner_id = ?)
+          AND (tc.user_id = ? OR t.owner_id = ?)
         ORDER BY t.updated_at DESC
         """,
-        (current_user.organizationId, current_user.id, current_user.id, current_user.id),
+        (current_user.id, current_user.organizationId, current_user.id, current_user.id),
     )
     return [_task_record(state, row, current_user.id) for row in rows]
 
 
 def _visible_tasks_for_department(state: AppState, organization_id: str, department_id: str) -> list[TaskRecord]:
-    """Return shared tasks where any member of `department_id` is owner/creator/collaborator.
+    """Return shared tasks where a department member is owner or accepted collaborator.
 
     Membership = users with employee_accounts.department_id matching, plus the dept's leader_user_id.
     """
@@ -14049,12 +14575,11 @@ def _visible_tasks_for_department(state: AppState, organization_id: str, departm
           AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
           AND (
               t.owner_id IN ({placeholders})
-           OR t.creator_id IN ({placeholders})
-           OR tc.user_id IN ({placeholders})
+           OR (tc.user_id IN ({placeholders}) AND tc.inbox_status = 'accepted')
           )
         ORDER BY t.updated_at DESC
         """,
-        (organization_id, *members, *members, *members),
+        (organization_id, *members, *members),
     )
     return [_task_record(state, row) for row in rows]
 
@@ -14181,6 +14706,32 @@ def _coerce_review_structured_note_payload(value: object) -> WeeklyReviewTaskStr
             nextAction=str(parsed.get("nextAction") or "").strip(),
         )
     return WeeklyReviewTaskStructuredNoteRecord()
+
+
+def _weekly_review_payload_has_user_material(payload: WeeklyReviewCreatePayload) -> bool:
+    text_fields = (
+        payload.workProgress,
+        payload.workBlocker,
+        payload.blockerType,
+        payload.workDirection,
+        payload.nextWeekFocus,
+        payload.supportNeeded,
+        payload.workFreeNote,
+        payload.personalGrowthNote,
+        payload.personalPrivateNote,
+    )
+    if any(str(value or "").strip() for value in text_fields):
+        return True
+    empty_structured_note = WeeklyReviewTaskStructuredNoteRecord().model_dump()
+    for raw_entry in payload.taskEntries:
+        if not isinstance(raw_entry, dict) or bool(raw_entry.get("delete")):
+            continue
+        if str(raw_entry.get("note") or "").strip():
+            return True
+        structured_note = _coerce_review_structured_note_payload(raw_entry.get("structuredNote"))
+        if structured_note.model_dump() != empty_structured_note:
+            return True
+    return False
 
 
 def _compose_review_note(structured_note: WeeklyReviewTaskStructuredNoteRecord, fallback_note: str) -> str:
@@ -15688,88 +16239,198 @@ def _compute_department_signals(
 ) -> DepartmentSignalsResponse:
     org_id = current_user.organizationId
     today = datetime.now().date()
-    month_label = _month_label_for(today)
+    bounds = _week_bounds(week_label)
+    week_start, week_end = bounds if bounds else (
+        today - timedelta(days=today.weekday()),
+        today + timedelta(days=6 - today.weekday()),
+    )
+    stalled_before = today - timedelta(days=7)
 
-    if perspective == "department" and department_id:
-        dept_rows = state.db.fetchall(
-            "SELECT id, name, leader_user_id, leader_name FROM org_departments "
-            "WHERE organization_id=? AND id=? AND active=1",
+    if perspective == "mine":
+        member_rows = state.db.fetchall(
+            """
+            SELECT u.id, u.full_name, u.department_id, u.department_name,
+                   d.name AS resolved_department_name
+            FROM employee_accounts u
+            LEFT JOIN org_departments d
+              ON d.id = u.department_id AND d.organization_id = u.organization_id
+            WHERE u.organization_id = ? AND u.id = ? AND u.account_status = 'approved'
+            """,
+            (org_id, current_user.id),
+        )
+    elif perspective == "department" and department_id:
+        member_rows = state.db.fetchall(
+            """
+            SELECT u.id, u.full_name, u.department_id, u.department_name,
+                   d.name AS resolved_department_name
+            FROM employee_accounts u
+            LEFT JOIN org_departments d
+              ON d.id = u.department_id AND d.organization_id = u.organization_id
+            WHERE u.organization_id = ? AND u.department_id = ?
+              AND u.account_status = 'approved'
+            ORDER BY u.full_name COLLATE NOCASE
+            """,
             (org_id, department_id),
         )
     else:
-        dept_rows = state.db.fetchall(
-            "SELECT id, name, leader_user_id, leader_name FROM org_departments "
-            "WHERE organization_id=? AND active=1 ORDER BY name",
+        member_rows = state.db.fetchall(
+            """
+            SELECT u.id, u.full_name, u.department_id, u.department_name,
+                   d.name AS resolved_department_name
+            FROM employee_accounts u
+            LEFT JOIN org_departments d
+              ON d.id = u.department_id AND d.organization_id = u.organization_id
+            WHERE u.organization_id = ? AND u.account_status = 'approved'
+            ORDER BY COALESCE(d.name, u.department_name, ''), u.full_name COLLATE NOCASE
+            """,
             (org_id,),
         )
 
-    snapshots = [
-        _build_department_snapshot(state, row, month_label, today)
-        for row in dept_rows
-    ]
-    employees_by_dept = _employees_by_department(state, org_id)
-    user_display = _user_display_map(state, org_id)
-
-    action_alerts: list[DepartmentSignalActionAlert] = []
-    one_on_ones: list[DepartmentSignalOneOnOneSuggestion] = []
-
-    action_alerts.extend(_signal_plan_unclaimed(snapshots, today))
-
-    pileup_alerts, pileup_suggestions = _signal_collaboration_pileup(
-        state, org_id, employees_by_dept, user_display, today
-    )
-    action_alerts.extend(pileup_alerts)
-    one_on_ones.extend(pileup_suggestions)
-
-    one_on_ones.extend(
-        _signal_low_throughput(state, org_id, employees_by_dept, user_display, today)
-    )
-
-    action_alerts.extend(_signal_dispatch_unconfirmed(state, org_id, today))
-
-    # Sort: high severity first, then medium, then low
-    severity_order = {"high": 0, "medium": 1, "low": 2}
-    action_alerts.sort(key=lambda a: severity_order.get(a.severity, 3))
-
-    # Dedup one-on-ones by userId, keep first occurrence (priority: pileup > low_throughput)
-    seen: set[str] = set()
-    dedup_one_on_ones: list[DepartmentSignalOneOnOneSuggestion] = []
-    for s in one_on_ones:
-        if s.userId in seen:
-            continue
-        seen.add(s.userId)
-        dedup_one_on_ones.append(s)
-
-    viewer_role = (
-        "admin"
-        if current_user.primaryRole == "admin"
-        else (
-            "department_lead"
-            if any(
-                str(d["leader_user_id"] or "") == current_user.id for d in dept_rows
-            )
-            else "employee"
+    def task_ref(row) -> DepartmentWorkloadTaskRef:
+        due_value = str(row["due_date"] or row["deadline_at"] or "").strip() or None
+        return DepartmentWorkloadTaskRef(
+            id=str(row["id"]),
+            title=str(row["title"] or "未命名任务"),
+            status=str(row["progress_status"] or "todo"),
+            priority=str(row["priority"] or "normal"),
+            dueDate=due_value,
+            updatedAt=str(row["updated_at"] or ""),
         )
-    )
 
-    # ── Executive layer (P1 + P2) ──
-    health_indicators = _executive_health_indicators(state, org_id, today, snapshots)
-    executive_decisions = _build_executive_decisions(
-        state, org_id, today, snapshots, user_display
-    )
-    department_scoreboard = _build_department_scoreboard(
-        state, org_id, today, snapshots, employees_by_dept
-    )
+    member_workloads: list[DepartmentMemberWorkloadSignal] = []
+    for member_row in member_rows:
+        user_id = str(member_row["id"])
+        task_rows = state.db.fetchall(
+            """
+            SELECT DISTINCT t.*
+            FROM tasks t
+            LEFT JOIN task_collaborators tc
+              ON tc.task_id = t.id
+             AND tc.user_id = ?
+             AND tc.inbox_status = 'accepted'
+            WHERE t.organization_id = ?
+              AND COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+              AND COALESCE(t.progress_status, '') NOT IN ('done', 'rejected', 'cancelled')
+              AND (t.owner_id = ? OR tc.user_id = ?)
+            ORDER BY COALESCE(t.due_date, t.deadline_at, '9999-12-31'), t.updated_at DESC
+            """,
+            (user_id, org_id, user_id, user_id),
+        )
 
+        metric_rows: dict[str, list] = {
+            "ongoing": list(task_rows),
+            "dueThisWeek": [],
+            "highPriority": [],
+            "overdue": [],
+            "crossDepartment": [],
+            "stalled": [],
+        }
+        for task_row in task_rows:
+            due_value = str(task_row["due_date"] or task_row["deadline_at"] or "").strip()
+            due_date = _parse_date_only(due_value) if due_value else None
+            if due_date and week_start <= due_date <= week_end:
+                metric_rows["dueThisWeek"].append(task_row)
+            if str(task_row["priority"] or "") == "high":
+                metric_rows["highPriority"].append(task_row)
+            if due_date and due_date < today:
+                metric_rows["overdue"].append(task_row)
+
+            participant_departments = {
+                str(row["department_id"])
+                for row in state.db.fetchall(
+                    """
+                    SELECT DISTINCT u.department_id
+                    FROM employee_accounts u
+                    WHERE u.organization_id = ?
+                      AND COALESCE(u.department_id, '') != ''
+                      AND (
+                        u.id = ?
+                        OR u.id IN (
+                          SELECT tc.user_id FROM task_collaborators tc
+                          WHERE tc.task_id = ? AND tc.inbox_status = 'accepted'
+                        )
+                      )
+                    """,
+                    (org_id, str(task_row["owner_id"] or ""), str(task_row["id"])),
+                )
+                if row["department_id"]
+            }
+            if len(participant_departments) > 1:
+                metric_rows["crossDepartment"].append(task_row)
+
+            activity_row = state.db.fetchone(
+                "SELECT MAX(created_at) AS latest_at FROM task_activity_events WHERE task_id = ?",
+                (str(task_row["id"]),),
+            )
+            latest_value = max(
+                str(task_row["updated_at"] or ""),
+                str(activity_row["latest_at"] or "") if activity_row else "",
+            )
+            latest_date = _parse_date_only(latest_value) if latest_value else None
+            if latest_date and latest_date < stalled_before:
+                metric_rows["stalled"].append(task_row)
+
+        ongoing_count = len(metric_rows["ongoing"])
+        overdue_count = len(metric_rows["overdue"])
+        high_priority_count = len(metric_rows["highPriority"])
+        if ongoing_count >= 8 or overdue_count >= 2 or high_priority_count >= 4:
+            load_status = "overloaded"
+            load_reason = (
+                f"按明确规则触发：进行中 {ongoing_count} 项、逾期 {overdue_count} 项、"
+                f"高优先级 {high_priority_count} 项。"
+            )
+        elif ongoing_count <= 1 and overdue_count == 0 and high_priority_count == 0:
+            load_status = "underloaded"
+            load_reason = f"按明确规则触发：当前仅 {ongoing_count} 项进行中任务，且没有逾期或高优先级任务。"
+        else:
+            load_status = "balanced"
+            load_reason = "当前未触发过载或明显不足规则。"
+
+        member_workloads.append(
+            DepartmentMemberWorkloadSignal(
+                userId=user_id,
+                userName=str(member_row["full_name"] or "未命名成员"),
+                departmentId=str(member_row["department_id"] or "") or None,
+                departmentName=str(
+                    member_row["resolved_department_name"]
+                    or member_row["department_name"]
+                    or ""
+                )
+                or None,
+                ongoingTaskCount=ongoing_count,
+                dueThisWeekTaskCount=len(metric_rows["dueThisWeek"]),
+                highPriorityTaskCount=high_priority_count,
+                overdueTaskCount=overdue_count,
+                crossDepartmentTaskCount=len(metric_rows["crossDepartment"]),
+                stalledTaskCount=len(metric_rows["stalled"]),
+                loadStatus=load_status,
+                loadStatusReason=load_reason,
+                metricTasks={
+                    key: [task_ref(row) for row in rows]
+                    for key, rows in metric_rows.items()
+                },
+            )
+        )
+
+    lead_row = state.db.fetchone(
+        "SELECT 1 FROM org_departments WHERE organization_id=? AND leader_user_id=? AND active=1",
+        (org_id, current_user.id),
+    )
+    viewer_role = (
+        "admin" if current_user.primaryRole == "admin"
+        else "department_lead" if lead_row else "employee"
+    )
     return DepartmentSignalsResponse(
         weekLabel=week_label,
         viewerRole=viewer_role,
-        healthIndicators=health_indicators,
-        executiveDecisions=executive_decisions,
-        departmentScoreboard=department_scoreboard,
-        actionAlerts=action_alerts,
-        oneOnOneSuggestions=dedup_one_on_ones,
-        departmentSnapshots=snapshots,
+        memberWorkloads=member_workloads,
+        # 旧经营评分字段保留空值只为兼容旧客户端；工作复盘不再消费绩效式排行或 AI 判断。
+        healthIndicators=[],
+        executiveDecisions=[],
+        departmentScoreboard=[],
+        actionAlerts=[],
+        oneOnOneSuggestions=[],
+        departmentSnapshots=[],
     )
 
 
@@ -16145,6 +16806,7 @@ def create_app() -> FastAPI:
     def health() -> HealthResponse:
         return HealthResponse(
             service=APP_NAME,
+            dataDir=str(state.data_dir.resolve()),
             organizationCount=state.db.scalar("SELECT COUNT(1) AS count FROM organizations"),
             employeeCount=state.db.scalar("SELECT COUNT(1) AS count FROM employee_accounts"),
             taskCount=state.db.scalar("SELECT COUNT(1) AS count FROM tasks"),
@@ -17296,14 +17958,17 @@ def create_app() -> FastAPI:
         try:
             _feishu_fetch_app_access_token(app_id=resolved_app_id, app_secret=app_secret)
         except HTTPException as exc:
+            validation_message = str(exc.detail)
+            if re.search(r"\binvalid param(?:eter)?\b", validation_message, re.IGNORECASE):
+                validation_message = "飞书 App ID 或 App Secret 校验失败，请检查后重试。"
             _record_org_feishu_audit(
                 state,
                 current_user,
                 app_id=resolved_app_id,
                 validation_status="failed",
-                validation_message=str(exc.detail),
+                validation_message=validation_message,
             )
-            raise
+            raise HTTPException(status_code=exc.status_code, detail=validation_message) from exc
 
         encrypted_secret, encryption_nonce = _org_feishu_encrypt(state, app_secret, membership.organizationId)
         timestamp = now_iso()
@@ -18410,7 +19075,7 @@ def create_app() -> FastAPI:
                 encrypted_credentials,
                 encryption_nonce,
                 json.dumps(extra_config, ensure_ascii=False),
-                1 if payload.enabled else 0,
+                1 if payload.enabled and not payload.clearCredentials else 0,
                 current_user.id,
                 timestamp,
             ),
@@ -18438,7 +19103,7 @@ def create_app() -> FastAPI:
     def get_org_model_profile(
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> OrgModelProfileRecord:
-        return _get_org_model_profile(state, current_user.organizationId)
+        return _get_org_model_profile_for_actor(state, current_user)
 
     @app.post("/api/v1/settings/org-model/profile", response_model=OrgModelProfileRecord)
     def save_org_model_profile(
@@ -18446,6 +19111,27 @@ def create_app() -> FastAPI:
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_org_model_editor(app, authorization)),
     ) -> OrgModelProfileRecord:
         return _save_org_model_profile(state, current_user, payload)
+
+    @app.put(
+        "/api/v1/settings/org-model/department-plans/{plan_id}",
+        response_model=OrgDepartmentPlanRecord,
+    )
+    def save_scoped_org_department_plan(
+        plan_id: str,
+        payload: OrgDepartmentPlanRecord,
+        expected_updated_at: str | None = Query(default=None, alias="expectedUpdatedAt"),
+        current_user: SessionUser = Depends(
+            lambda authorization=Header(default=None): _require_approved_member(app, authorization)
+        ),
+    ) -> OrgDepartmentPlanRecord:
+        if payload.id != plan_id:
+            raise HTTPException(status_code=422, detail="路径计划编号与请求体不一致")
+        return _save_scoped_org_department_plan(
+            state,
+            current_user,
+            payload,
+            expected_updated_at=expected_updated_at,
+        )
 
     @app.post("/api/v1/settings/org-model/backfill-task-links", response_model=TaskOrgBackfillResultRecord)
     def backfill_org_task_links(
@@ -18520,56 +19206,77 @@ def create_app() -> FastAPI:
         #   id：local 端的 client.id（id 同步，便于对账）。如果 id 已存在视为重复，返回现有记录。
         timestamp = now_iso()
         client_id = (payload.id or "").strip() or new_id("client")
-        existing = state.db.fetchone(
-            "SELECT * FROM clients WHERE id = ? AND organization_id = ?",
-            (client_id, current_user.organizationId),
-        )
-        if existing:
-            return _client_record_full(state, existing)
-
-        # [B] 5/25 PM (顾源源真用反馈: 同事同步后看到 2 个益语智库 / 2 个测试机构A)
-        # 真因: 顾源源本地建的 client (id=client_53d82aa249) 跟同事本地建的 (id 不同, name 相同)
-        #       push 上来都是新 id → 云端产生 2 条同名 client.
-        # 修法: 加 name dedup — 同一 org 内同名 client 视为重复, 复用现有 id.
-        # 注: 兼容老 schema (无 frozen_at 字段) — Codex 5/25 反馈线上 schema 无此字段
         name_normalized = (payload.name or "").strip()
-        if name_normalized:
-            existing_by_name = state.db.fetchone(
-                """SELECT * FROM clients
-                   WHERE organization_id = ?
-                     AND name = ?
-                   LIMIT 1""",
-                (current_user.organizationId, name_normalized),
-            )
-            if existing_by_name:
-                # 同名 client 已存在, 直接返复用 (不再 INSERT 新条目)
-                # 注: id 可能跟 payload.id 不同, local 端拉回云数据时会同步成云端 id
-                return _client_record_full(state, existing_by_name)
 
-        state.db.execute(
-            """
-            INSERT INTO clients(id, organization_id, creator_id, name, alias, type, domain, intro, stage, color,
-                                is_data_center_included, created_at, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                client_id,
-                current_user.organizationId,
-                current_user.id,
-                payload.name,
-                payload.alias or "",
-                payload.type or "项目",
-                payload.domain or "项目",
-                payload.intro or "",
-                payload.stage or "待导入资料",
-                payload.color or "#5B7BFE",
-                1 if payload.isDataCenterIncluded else 0,
-                timestamp,
-                timestamp,
-            ),
+        def _create_or_find(conn: sqlite3.Connection) -> tuple[str, bool]:
+            # 守门、同编号/同名去重与 INSERT 必须共用 IMMEDIATE 事务；否则
+            # delete 和延迟同步交错时会形成“墓碑 + 活客户”的矛盾状态。
+            client_lifecycle.assert_client_write_allowed(
+                conn,
+                organization_id=current_user.organizationId,
+                client_id=client_id,
+            )
+            existing = conn.execute(
+                "SELECT * FROM clients WHERE id = ? AND organization_id = ?",
+                (client_id, current_user.organizationId),
+            ).fetchone()
+            if existing:
+                return str(existing["id"]), False
+
+            if name_normalized:
+                existing_by_name = conn.execute(
+                    """SELECT * FROM clients
+                       WHERE organization_id = ?
+                         AND name = ?
+                       LIMIT 1""",
+                    (current_user.organizationId, name_normalized),
+                ).fetchone()
+                if existing_by_name:
+                    return str(existing_by_name["id"]), False
+
+            conn.execute(
+                """
+                INSERT INTO clients(id, organization_id, creator_id, name, alias, type, domain, intro, stage, color,
+                                    is_data_center_included, created_at, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    client_id,
+                    current_user.organizationId,
+                    current_user.id,
+                    payload.name,
+                    payload.alias or "",
+                    payload.type or "项目",
+                    payload.domain or "项目",
+                    payload.intro or "",
+                    payload.stage or "待导入资料",
+                    payload.color or "#5B7BFE",
+                    1 if payload.isDataCenterIncluded else 0,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            return client_id, True
+
+        try:
+            resolved_client_id, created = state.db.run_in_transaction(
+                _create_or_find,
+                mode="IMMEDIATE",
+            )
+        except client_lifecycle.ClientLifecycleDeletedError as exc:
+            raise HTTPException(status_code=410, detail="Client has been deleted") from exc
+        except client_lifecycle.ClientLifecycleScopeError as exc:
+            raise HTTPException(status_code=404, detail="Client not found") from exc
+        if created:
+            _replace_client_related_users(
+                state,
+                resolved_client_id,
+                payload.relatedUserIds or [],
+            )
+        row = state.db.fetchone(
+            "SELECT * FROM clients WHERE id = ?",
+            (resolved_client_id,),
         )
-        _replace_client_related_users(state, client_id, payload.relatedUserIds or [])
-        row = state.db.fetchone("SELECT * FROM clients WHERE id = ?", (client_id,))
         return _client_record_full(state, row)
 
     @app.put("/api/v1/clients/{client_id}", response_model=ClientRecord)
@@ -18578,48 +19285,81 @@ def create_app() -> FastAPI:
         payload: ClientUpdatePayload,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> ClientRecord:
-        row = state.db.fetchone(
-            "SELECT * FROM clients WHERE id = ? AND organization_id = ?",
-            (client_id, current_user.organizationId),
-        )
-        if not row:
-            raise HTTPException(status_code=404, detail="Client not found")
-        # 仅 creator 或当前已经在 related_user_ids 的人能改（防止 org 内其他人篡改）。
-        # organization_workspace 类型例外（全员可改其元信息——但本期不放开）。
-        creator_id = str(_row_get(row, "creator_id") or "")
-        if creator_id and creator_id != current_user.id:
-            existing_relation = state.db.fetchone(
-                "SELECT 1 FROM client_related_users WHERE client_id = ? AND user_id = ?",
-                (client_id, current_user.id),
-            )
-            if not existing_relation:
-                raise HTTPException(status_code=403, detail="无权修改该项目（仅创建者或被勾选的相关同事可改）")
         timestamp = now_iso()
-        # 部分字段更新：None 跳过（保留旧值）
-        next_name = payload.name if payload.name is not None else str(row["name"])
-        next_alias = payload.alias if payload.alias is not None else str(row["alias"] or "")
-        next_domain = payload.domain if payload.domain is not None else str(_row_get(row, "domain") or "项目")
-        next_type = payload.type if payload.type is not None else str(_row_get(row, "type") or "项目")
-        next_intro = payload.intro if payload.intro is not None else str(_row_get(row, "intro") or "")
-        next_stage = payload.stage if payload.stage is not None else str(_row_get(row, "stage") or "待导入资料")
-        next_color = payload.color if payload.color is not None else str(_row_get(row, "color") or "#5B7BFE")
-        next_dc = (
-            (1 if payload.isDataCenterIncluded else 0)
-            if payload.isDataCenterIncluded is not None
-            else int(_row_get(row, "is_data_center_included") if _row_get(row, "is_data_center_included") is not None else 1)
-        )
-        state.db.execute(
-            """
-            UPDATE clients
-            SET name = ?, alias = ?, domain = ?, type = ?, intro = ?, stage = ?, color = ?,
-                is_data_center_included = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (next_name, next_alias, next_domain, next_type, next_intro, next_stage, next_color, next_dc, timestamp, client_id),
-        )
-        if payload.relatedUserIds is not None:
-            _replace_client_related_users(state, client_id, payload.relatedUserIds)
-        updated_row = state.db.fetchone("SELECT * FROM clients WHERE id = ?", (client_id,))
+
+        def _update_guarded(conn: sqlite3.Connection):
+            # 生命周期守门、权限复核、主行更新与关联人替换必须是同一线性化点。
+            client_lifecycle.assert_client_write_allowed(
+                conn,
+                organization_id=current_user.organizationId,
+                client_id=client_id,
+            )
+            row = conn.execute(
+                "SELECT * FROM clients WHERE id = ? AND organization_id = ?",
+                (client_id, current_user.organizationId),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Client not found")
+            creator_id = str(_row_get(row, "creator_id") or "")
+            if creator_id and creator_id != current_user.id:
+                existing_relation = conn.execute(
+                    "SELECT 1 FROM client_related_users WHERE client_id = ? AND user_id = ?",
+                    (client_id, current_user.id),
+                ).fetchone()
+                if not existing_relation:
+                    raise HTTPException(status_code=403, detail="无权修改该项目（仅创建者或被勾选的相关同事可改）")
+
+            next_name = payload.name if payload.name is not None else str(row["name"])
+            next_alias = payload.alias if payload.alias is not None else str(row["alias"] or "")
+            next_domain = payload.domain if payload.domain is not None else str(_row_get(row, "domain") or "项目")
+            next_type = payload.type if payload.type is not None else str(_row_get(row, "type") or "项目")
+            next_intro = payload.intro if payload.intro is not None else str(_row_get(row, "intro") or "")
+            next_stage = payload.stage if payload.stage is not None else str(_row_get(row, "stage") or "待导入资料")
+            next_color = payload.color if payload.color is not None else str(_row_get(row, "color") or "#5B7BFE")
+            next_dc = (
+                (1 if payload.isDataCenterIncluded else 0)
+                if payload.isDataCenterIncluded is not None
+                else int(_row_get(row, "is_data_center_included") if _row_get(row, "is_data_center_included") is not None else 1)
+            )
+            cursor = conn.execute(
+                """
+                UPDATE clients
+                SET name = ?, alias = ?, domain = ?, type = ?, intro = ?, stage = ?, color = ?,
+                    is_data_center_included = ?, updated_at = ?
+                WHERE id = ? AND organization_id = ?
+                """,
+                (next_name, next_alias, next_domain, next_type, next_intro, next_stage,
+                 next_color, next_dc, timestamp, client_id, current_user.organizationId),
+            )
+            if cursor.rowcount != 1:
+                raise HTTPException(status_code=409, detail="Client changed during update")
+            if payload.relatedUserIds is not None:
+                clean_ids = [
+                    str(user_id).strip()
+                    for user_id in payload.relatedUserIds
+                    if str(user_id).strip()
+                ]
+                conn.execute("DELETE FROM client_related_users WHERE client_id = ?", (client_id,))
+                for index, user_id in enumerate(clean_ids):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO client_related_users(
+                            client_id, user_id, order_index, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (client_id, user_id, index, timestamp, timestamp),
+                    )
+            return conn.execute(
+                "SELECT * FROM clients WHERE id = ? AND organization_id = ?",
+                (client_id, current_user.organizationId),
+            ).fetchone()
+
+        try:
+            updated_row = state.db.run_in_transaction(_update_guarded, mode="IMMEDIATE")
+        except client_lifecycle.ClientLifecycleDeletedError as exc:
+            raise HTTPException(status_code=410, detail="Client has been deleted") from exc
+        except client_lifecycle.ClientLifecycleScopeError as exc:
+            raise HTTPException(status_code=404, detail="Client not found") from exc
         return _client_record_full(state, updated_row)
 
     @app.delete("/api/v1/clients/{client_id}")
@@ -18630,25 +19370,58 @@ def create_app() -> FastAPI:
         # 跨端删除：local desktop 删客户时调本端点把云端那条也删掉，否则 GET /clients
         # 会把它反向 pull 回各端（"删了又来"根因）。权限与 PUT 一致：creator 或被勾选的
         # related-user 才能删。子表全部 ON DELETE CASCADE，删 client 主行即级联清干净。
-        row = state.db.fetchone(
-            "SELECT * FROM clients WHERE id = ? AND organization_id = ?",
-            (client_id, current_user.organizationId),
-        )
-        if not row:
-            # 已不存在视为删除成功（幂等）——避免 local 重试时 404 噪音。
-            return {"deleted": True}
-        # organization_workspace 是组织默认工作台，list_clients 会自动重建，禁止删除。
-        if str(_row_get(row, "type") or "") == ORGANIZATION_WORKSPACE_CLIENT_TYPE:
-            raise HTTPException(status_code=400, detail="组织默认工作台不可删除")
-        creator_id = str(_row_get(row, "creator_id") or "")
-        if creator_id and creator_id != current_user.id:
-            existing_relation = state.db.fetchone(
-                "SELECT 1 FROM client_related_users WHERE client_id = ? AND user_id = ?",
-                (client_id, current_user.id),
+        timestamp = now_iso()
+
+        def _delete_with_tombstone(conn: sqlite3.Connection) -> None:
+            tombstone = conn.execute(
+                "SELECT organization_id FROM client_deletion_tombstones WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()
+            if tombstone and str(tombstone["organization_id"]) != current_user.organizationId:
+                raise HTTPException(status_code=404, detail="Client not found")
+            row = conn.execute(
+                "SELECT * FROM clients WHERE id = ?",
+                (client_id,),
+            ).fetchone()
+            if row is None:
+                # 只有本组织已有墓碑才可幂等成功。云端从未见过的编号没有可验证归属，
+                # 当前合同必须 fail closed，不能让任意组织预占全局稳定编号。
+                if tombstone:
+                    return
+                raise HTTPException(status_code=404, detail="Client not found")
+            if str(row["organization_id"]) != current_user.organizationId:
+                raise HTTPException(status_code=404, detail="Client not found")
+            if str(_row_get(row, "type") or "") == ORGANIZATION_WORKSPACE_CLIENT_TYPE:
+                raise HTTPException(status_code=400, detail="组织默认工作台不可删除")
+            creator_id = str(_row_get(row, "creator_id") or "")
+            if creator_id and creator_id != current_user.id:
+                existing_relation = conn.execute(
+                    "SELECT 1 FROM client_related_users WHERE client_id = ? AND user_id = ?",
+                    (client_id, current_user.id),
+                ).fetchone()
+                if not existing_relation:
+                    raise HTTPException(status_code=403, detail="无权删除该项目（仅创建者或被勾选的相关同事可删）")
+            conn.execute(
+                """
+                INSERT INTO client_deletion_tombstones(
+                    client_id, organization_id, deleted_at, deleted_by_user_id,
+                    reason, deletion_version
+                ) VALUES (?, ?, ?, ?, 'manual_delete', 1)
+                ON CONFLICT(client_id) DO UPDATE SET
+                    deleted_at = excluded.deleted_at,
+                    deleted_by_user_id = excluded.deleted_by_user_id,
+                    reason = excluded.reason,
+                    deletion_version = client_deletion_tombstones.deletion_version + 1
+                WHERE client_deletion_tombstones.organization_id = excluded.organization_id
+                """,
+                (client_id, current_user.organizationId, timestamp, current_user.id),
             )
-            if not existing_relation:
-                raise HTTPException(status_code=403, detail="无权删除该项目（仅创建者或被勾选的相关同事可删）")
-        state.db.execute("DELETE FROM clients WHERE id = ?", (client_id,))
+            conn.execute(
+                "DELETE FROM clients WHERE id = ? AND organization_id = ?",
+                (client_id, current_user.organizationId),
+            )
+
+        state.db.run_in_transaction(_delete_with_tombstone, mode="IMMEDIATE")
         return {"deleted": True}
 
     @app.get("/api/v1/mobile/capabilities", response_model=MobileCapabilityRecord)
@@ -18806,6 +19579,31 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=500, detail="failed to write narrative")
         return result
 
+    @app.get(
+        "/api/v1/clients/{client_id}/narrative/operations/{operation_id}",
+        response_model=ClientNarrativeRecord,
+    )
+    def get_client_narrative_operation_receipt(
+        client_id: str,
+        operation_id: str,
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> ClientNarrativeRecord:
+        """只读返回操作号已经提交的冻结叙事；调用端应在重新生成前先查询。"""
+        try:
+            result = narrative_service.get_narrative_by_operation_id(
+                state.db,
+                current_user.organizationId,
+                client_id,
+                operation_id,
+            )
+        except narrative_service.NarrativeClientDeletedError as exc:
+            raise HTTPException(status_code=410, detail="Client has been deleted") from exc
+        except narrative_service.NarrativeClientScopeError as exc:
+            raise HTTPException(status_code=404, detail="Client not found") from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="Narrative operation not found")
+        return result
+
     @app.post(
         "/api/v1/clients/{client_id}/narrative/ingest",
         response_model=ClientNarrativeRecord,
@@ -18831,40 +19629,51 @@ def create_app() -> FastAPI:
         )
         if client_owner and str(client_owner["organization_id"]) != current_user.organizationId:
             raise HTTPException(status_code=404, detail="Client not found")
-        existing_client = client_owner
-        if not existing_client:
-            now = datetime.now(timezone.utc).isoformat()
-            fallback_name = (payload.clientName or "").strip() or client_id
-            fallback_alias = (payload.clientAlias or "").strip()
-            state.db.execute(
-                """INSERT INTO clients (id, organization_id, name, alias, type, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'client', ?, ?)""",
-                (client_id, current_user.organizationId, fallback_name,
-                 fallback_alias or None, now, now),
-            )
         # 把 payload.dimensions 强制成 generator 期望的格式 (dim → dict)
         dims_payload: dict[str, dict] = {}
         for d in narrative_service.DIMENSIONS:
             v = payload.dimensions.get(d)
             dims_payload[d] = v if isinstance(v, dict) else {}
-        new_rev = narrative_service.write_new_version(
-            state.db,
-            current_user.organizationId,
-            client_id,
-            dims_payload,
-            overall_confidence=float(payload.overallConfidence or 0.0),
-            data_layer_gaps=list(payload.dataLayerGaps or []),
-            generator=str(payload.generator or "backend_local_ai"),
-            model_name=str(payload.modelName or ""),
-            triggered_by_user_id=current_user.id,
-            triggered_by_display_name=current_user.fullName,
-            trigger=str(payload.trigger or "manual"),
-        )
-        result = narrative_service.get_latest_narrative(
-            state.db, current_user.organizationId, client_id
-        )
-        if result is None:
-            raise HTTPException(status_code=500, detail="failed to write narrative")
+        canonical_request = {
+            "dimensions": dims_payload,
+            "overallConfidence": float(payload.overallConfidence or 0.0),
+            "generator": str(payload.generator or "backend_local_ai"),
+            "modelName": str(payload.modelName or ""),
+            "dataLayerGaps": list(payload.dataLayerGaps or []),
+            "trigger": str(payload.trigger or "manual"),
+            "factBundleSummary": dict(payload.factBundleSummary or {}),
+            "clientName": str(payload.clientName or "").strip(),
+            "clientAlias": str(payload.clientAlias or "").strip(),
+        }
+        try:
+            request_hash = narrative_service.canonical_narrative_ingest_request_hash(
+                canonical_request
+            )
+            result = narrative_service.ingest_narrative_idempotently(
+                state.db,
+                current_user.organizationId,
+                client_id,
+                operation_id=payload.operationId,
+                request_hash=request_hash,
+                client_name=canonical_request["clientName"],
+                client_alias=canonical_request["clientAlias"],
+                dimensions=dims_payload,
+                overall_confidence=canonical_request["overallConfidence"],
+                data_layer_gaps=canonical_request["dataLayerGaps"],
+                generator=canonical_request["generator"],
+                model_name=canonical_request["modelName"],
+                triggered_by_user_id=current_user.id,
+                triggered_by_display_name=current_user.fullName,
+                trigger=canonical_request["trigger"],
+            )
+        except narrative_service.NarrativeIngestConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except narrative_service.NarrativeClientDeletedError as exc:
+            raise HTTPException(status_code=410, detail="Client has been deleted") from exc
+        except narrative_service.NarrativeClientScopeError as exc:
+            raise HTTPException(status_code=404, detail="Client not found") from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return result
 
     # ============================================================
@@ -19130,29 +19939,66 @@ def create_app() -> FastAPI:
         if not payload.items:
             raise HTTPException(status_code=400, detail="至少需要一条知识快照。")
 
+        sandbox_id = payload.sandboxId.strip()
+        cloud_instance_id = payload.cloudInstanceId.strip()
+        configured_cloud_id = state.db.get_setting("cloud_instance_id", "").strip()
+        if not sandbox_id:
+            raise HTTPException(status_code=422, detail="sandboxId is required")
+        if not configured_cloud_id or cloud_instance_id != configured_cloud_id:
+            raise HTTPException(status_code=409, detail="cloud instance scope mismatch")
+        if not team_sync_scope_binding_is_active(
+            state.db,
+            organization_id=current_user.organizationId,
+            sandbox_id=sandbox_id,
+            cloud_instance_id=cloud_instance_id,
+        ):
+            raise HTTPException(status_code=403, detail="sandbox scope is not authorized")
+
         published_at = now_iso()
         client_ids: set[str] = set()
         source_types: set[str] = set()
         published_count = 0
 
+        prepared_items = []
         for item in payload.items:
+            if not item.sourceId.strip() or item.snapshotVersion < 1 or not item.snapshotHash.strip():
+                raise HTTPException(status_code=422, detail="invalid derived snapshot identity")
             client_row = _client_row_or_404(state, item.clientId, current_user.organizationId)
-            _upsert_cloud_mirror_item(
-                state,
-                organization_id=current_user.organizationId,
-                client_id=str(client_row["id"]),
-                source_type=item.sourceType,
-                source_id=item.sourceId,
-                snapshot_version=item.snapshotVersion,
-                snapshot_hash=item.snapshotHash,
-                updated_at=item.updatedAt,
-                published_at=item.publishedAt or published_at,
-                payload=item.payload,
-                evidence_refs=item.evidenceRefs,
-            )
-            client_ids.add(item.clientId)
-            source_types.add(item.sourceType)
-            published_count += 1
+            prepared_items.append((item, str(client_row["id"])))
+
+        ensure_team_derivative_lineage_schema(state.db)
+
+        def apply_batch(conn) -> None:
+            nonlocal published_count
+            for item, client_id in prepared_items:
+                _upsert_cloud_mirror_item(
+                    state,
+                    organization_id=current_user.organizationId,
+                    sandbox_id=sandbox_id,
+                    cloud_instance_id=cloud_instance_id,
+                    client_id=client_id,
+                    source_type=item.sourceType,
+                    source_id=item.sourceId,
+                    snapshot_version=item.snapshotVersion,
+                    snapshot_hash=item.snapshotHash,
+                    updated_at=item.updatedAt,
+                    published_at=item.publishedAt or published_at,
+                    payload=item.payload,
+                    evidence_refs=item.evidenceRefs,
+                    dependencies=[
+                        dependency.model_dump(mode="python")
+                        for dependency in item.dependencies
+                    ],
+                    transaction_conn=conn,
+                )
+                client_ids.add(client_id)
+                source_types.add(item.sourceType)
+                published_count += 1
+
+        try:
+            state.db.run_in_transaction(apply_batch, mode="IMMEDIATE")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         _log_audit(
             state,
@@ -19969,6 +20815,313 @@ def create_app() -> FastAPI:
                 return True
         return False
 
+    @app.get(
+        "/api/v1/event-lines/{event_line_id}/task-candidates",
+        response_model=list[EventLineTaskCandidateRecord],
+    )
+    def list_event_line_task_candidates(
+        event_line_id: str,
+        q: str = Query(default="", max_length=120),
+        scope: str = Query(default="client", pattern="^(client|project|organization)$"),
+        limit: int = Query(default=40, ge=1, le=100),
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> list[EventLineTaskCandidateRecord]:
+        line_row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        _assert_event_line_editable_or_404(current_user, line_row)
+        if str(line_row["status"] or "") in {"archived", "done", "paused"}:
+            raise HTTPException(status_code=409, detail="该事件线当前不可关联任务，请先恢复进行")
+        line_client_id = str(_event_line_primary_client_id(line_row) or "").strip()
+        normalized_scope = "client" if scope == "project" else scope
+        if normalized_scope == "client" and not line_client_id:
+            return []
+        clauses = [
+            "t.organization_id = ?",
+            "COALESCE(t.scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'",
+        ]
+        params: list[object] = [current_user.organizationId]
+        if normalized_scope == "client":
+            clauses.append("t.client_id = ?")
+            params.append(line_client_id)
+        query = q.strip()
+        if query:
+            clauses.append("(t.title LIKE ? OR t.description LIKE ?)")
+            like = f"%{query}%"
+            params.extend([like, like])
+        rows = state.db.fetchall(
+            f"""
+            SELECT t.*, c.name AS client_name, el.name AS event_line_name
+            FROM tasks t
+            LEFT JOIN clients c ON c.id = t.client_id AND c.organization_id = t.organization_id
+            LEFT JOIN event_lines el ON el.id = t.event_line_id AND el.organization_id = t.organization_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY CASE WHEN t.event_line_id = ? THEN 0 ELSE 1 END,
+                     COALESCE(t.updated_at, t.created_at) DESC
+            LIMIT ?
+            """,
+            (*params, event_line_id, limit * 3),
+        )
+        result: list[EventLineTaskCandidateRecord] = []
+        for task_row in rows:
+            if not _task_visible_to_actor(state, current_user, task_row):
+                continue
+            result.append(
+                EventLineTaskCandidateRecord(
+                    id=str(task_row["id"]),
+                    title=str(task_row["title"] or ""),
+                    description=str(task_row["description"] or ""),
+                    clientId=str(task_row["client_id"]) if task_row["client_id"] else None,
+                    clientName=str(task_row["client_name"]) if task_row["client_name"] else None,
+                    eventLineId=str(task_row["event_line_id"]) if task_row["event_line_id"] else None,
+                    eventLineName=str(task_row["event_line_name"]) if task_row["event_line_name"] else None,
+                    progressStatus=str(task_row["progress_status"] or "todo"),
+                    updatedAt=str(task_row["updated_at"] or task_row["created_at"] or ""),
+                )
+            )
+            if len(result) >= limit:
+                break
+        return result
+
+    @app.post("/api/v1/event-lines/{event_line_id}/tasks/{task_id}/link")
+    def link_task_to_event_line(
+        event_line_id: str,
+        task_id: str,
+        payload: EventLineTaskLinkPayload,
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> dict:
+        line_row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        _assert_event_line_editable_or_404(current_user, line_row)
+        if str(line_row["status"] or "") in {"archived", "done", "paused"}:
+            raise HTTPException(status_code=409, detail="该事件线当前不可关联任务，请先恢复进行")
+        if str(line_row["updated_at"] or "") != payload.expectedUpdatedAt:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
+        line_client_id = str(_event_line_primary_client_id(line_row) or "").strip()
+        if not line_client_id:
+            raise HTTPException(status_code=409, detail="事件线尚未绑定项目，不能关联任务")
+        task_row = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
+        _assert_task_visible_or_404(state, current_user, task_row)
+        if str(task_row["client_id"] or "") != line_client_id:
+            raise HTTPException(status_code=409, detail="该任务与事件线不属于同一项目，请先修正项目归属")
+        previous_event_line_id = str(task_row["event_line_id"] or "").strip()
+        previous_line_row = None
+        if previous_event_line_id and previous_event_line_id != event_line_id:
+            if not payload.allowReassign:
+                raise HTTPException(status_code=409, detail="该任务已关联其他事件线，请确认改挂后重试")
+            previous_line_row = _event_line_row_or_404(
+                state,
+                previous_event_line_id,
+                current_user.organizationId,
+            )
+            _assert_event_line_editable_or_404(current_user, previous_line_row)
+        timestamp = _next_event_line_updated_at(payload.expectedUpdatedAt)
+
+        def _apply(conn) -> str:
+            cursor = conn.execute(
+                """
+                UPDATE tasks SET event_line_id = ?, updated_at = ?
+                WHERE id = ? AND organization_id = ? AND client_id = ?
+                  AND COALESCE(event_line_id, '') = ?
+                """,
+                (
+                    event_line_id,
+                    timestamp,
+                    task_id,
+                    current_user.organizationId,
+                    line_client_id,
+                    previous_event_line_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("任务关联已在其他设备更新，请刷新后重试")
+            conn.execute(
+                "UPDATE task_attachments SET event_line_id = ? WHERE task_id = ? AND organization_id = ?",
+                (event_line_id, task_id, current_user.organizationId),
+            )
+            if previous_event_line_id and previous_event_line_id != event_line_id:
+                old_activity = conn.execute(
+                    """
+                    SELECT id, metadata_json FROM event_line_activities
+                    WHERE event_line_id = ? AND source_type = 'task_activity' AND source_id = ?
+                    ORDER BY happened_at ASC LIMIT 1
+                    """,
+                    (previous_event_line_id, task_id),
+                ).fetchone()
+                if old_activity:
+                    old_metadata = from_json(old_activity["metadata_json"], {})
+                    old_metadata = old_metadata if isinstance(old_metadata, dict) else {}
+                    old_metadata.update({"associationStatus": "revoked", "isMilestone": False})
+                    conn.execute(
+                        "UPDATE event_line_activities SET metadata_json = ? WHERE id = ?",
+                        (to_json(old_metadata), str(old_activity["id"])),
+                    )
+                conn.execute(
+                    "UPDATE event_lines SET updated_at = ? WHERE id = ? AND organization_id = ?",
+                    (timestamp, previous_event_line_id, current_user.organizationId),
+                )
+            activity = conn.execute(
+                """
+                SELECT id FROM event_line_activities
+                WHERE event_line_id = ? AND source_type = 'task_activity' AND source_id = ?
+                ORDER BY happened_at ASC LIMIT 1
+                """,
+                (event_line_id, task_id),
+            ).fetchone()
+            activity_id = str(activity["id"]) if activity else new_id("ela")
+            metadata = {"eventType": "task_link_confirmed", "associationStatus": "confirmed"}
+            if activity:
+                conn.execute(
+                    """
+                    UPDATE event_line_activities
+                    SET title = ?, summary = ?, actor_id = ?, metadata_json = ?
+                    WHERE id = ? AND event_line_id = ?
+                    """,
+                    (
+                        str(task_row["title"] or "任务"),
+                        str(task_row["description"] or ""),
+                        current_user.id,
+                        to_json(metadata),
+                        activity_id,
+                        event_line_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO event_line_activities(
+                        id, event_line_id, source_type, source_id, happened_at, actor_id,
+                        title, summary, metadata_json
+                    ) VALUES(?, ?, 'task_activity', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        activity_id,
+                        event_line_id,
+                        task_id,
+                        str(task_row["created_at"] or timestamp),
+                        current_user.id,
+                        str(task_row["title"] or "任务"),
+                        str(task_row["description"] or ""),
+                        to_json(metadata),
+                    ),
+                )
+            line_cursor = conn.execute(
+                """
+                UPDATE event_lines SET updated_at = ?
+                WHERE id = ? AND organization_id = ? AND updated_at = ?
+                """,
+                (timestamp, event_line_id, current_user.organizationId, payload.expectedUpdatedAt),
+            )
+            if line_cursor.rowcount != 1:
+                raise ValueError("事件线已在其他设备更新，请刷新后重试")
+            return activity_id
+
+        try:
+            activity_id = str(state.db.run_in_transaction(_apply))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        updated_line = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        updated_task = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
+        activity_row = state.db.fetchone("SELECT * FROM event_line_activities WHERE id = ?", (activity_id,))
+        response: dict[str, object | None] = {
+            "eventLine": _event_line_record(state, updated_line).model_dump(mode="json"),
+            "task": _task_record(state, updated_task, current_user.id).model_dump(mode="json"),
+            "activity": _event_line_activity_record(state, activity_row).model_dump(mode="json") if activity_row else None,
+            "previousEventLine": None,
+        }
+        if previous_line_row is not None:
+            refreshed_previous = _event_line_row_or_404(
+                state,
+                previous_event_line_id,
+                current_user.organizationId,
+            )
+            response["previousEventLine"] = _event_line_record(state, refreshed_previous).model_dump(mode="json")
+        return response
+
+    @app.patch("/api/v1/event-lines/{event_line_id}/tasks/{task_id}/milestone")
+    def set_event_line_task_milestone(
+        event_line_id: str,
+        task_id: str,
+        payload: EventLineMilestoneMutationPayload,
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> dict:
+        line_row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        _assert_event_line_editable_or_404(current_user, line_row)
+        if str(line_row["status"] or "") in {"archived", "done", "paused"}:
+            raise HTTPException(status_code=409, detail="该事件线当前不可设置里程碑，请先恢复进行")
+        if str(line_row["updated_at"] or "") != payload.expectedUpdatedAt:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
+        task_row = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
+        _assert_task_visible_or_404(state, current_user, task_row)
+        if str(task_row["event_line_id"] or "") != event_line_id:
+            raise HTTPException(status_code=409, detail="该任务尚未正式关联到当前事件线")
+        timestamp = _next_event_line_updated_at(payload.expectedUpdatedAt)
+
+        def _apply(conn) -> str:
+            activity = conn.execute(
+                """
+                SELECT id, metadata_json FROM event_line_activities
+                WHERE event_line_id = ? AND source_type = 'task_activity' AND source_id = ?
+                ORDER BY happened_at ASC LIMIT 1
+                """,
+                (event_line_id, task_id),
+            ).fetchone()
+            activity_id = str(activity["id"]) if activity else new_id("ela")
+            metadata = from_json(activity["metadata_json"], {}) if activity else {}
+            metadata = metadata if isinstance(metadata, dict) else {}
+            metadata.update(
+                {
+                    "associationStatus": "confirmed",
+                    "isMilestone": bool(payload.isMilestone),
+                    "keySource": "human" if payload.isMilestone else "",
+                    "keyUpdatedByUserId": current_user.id,
+                    "keyUpdatedAt": timestamp,
+                }
+            )
+            if activity:
+                conn.execute(
+                    "UPDATE event_line_activities SET metadata_json = ? WHERE id = ? AND event_line_id = ?",
+                    (to_json(metadata), activity_id, event_line_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO event_line_activities(
+                        id, event_line_id, source_type, source_id, happened_at, actor_id,
+                        title, summary, metadata_json
+                    ) VALUES(?, ?, 'task_activity', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        activity_id,
+                        event_line_id,
+                        task_id,
+                        str(task_row["created_at"] or timestamp),
+                        current_user.id,
+                        str(task_row["title"] or "任务"),
+                        str(task_row["description"] or ""),
+                        to_json(metadata),
+                    ),
+                )
+            line_cursor = conn.execute(
+                """
+                UPDATE event_lines SET updated_at = ?
+                WHERE id = ? AND organization_id = ? AND updated_at = ?
+                """,
+                (timestamp, event_line_id, current_user.organizationId, payload.expectedUpdatedAt),
+            )
+            if line_cursor.rowcount != 1:
+                raise ValueError("事件线已在其他设备更新，请刷新后重试")
+            return activity_id
+
+        try:
+            activity_id = str(state.db.run_in_transaction(_apply))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        updated_line = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        activity_row = state.db.fetchone("SELECT * FROM event_line_activities WHERE id = ?", (activity_id,))
+        return {
+            "eventLine": _event_line_record(state, updated_line).model_dump(mode="json"),
+            "task": _task_record(state, task_row, current_user.id).model_dump(mode="json"),
+            "activity": _event_line_activity_record(state, activity_row).model_dump(mode="json") if activity_row else None,
+        }
+
     @app.post("/api/v1/event-lines/{event_line_id}/close")
     def close_event_line(
         event_line_id: str,
@@ -20270,9 +21423,8 @@ def create_app() -> FastAPI:
         task_id: str,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> TaskPlanLinkRecord | None:
-        task_row = _task_row_or_404(state, task_id)
-        if str(task_row["organization_id"]) != current_user.organizationId:
-            raise HTTPException(status_code=404, detail="Task not found")
+        task_row = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
+        _assert_task_visible_or_404(state, current_user, task_row)
         row = _task_plan_link_row(state, task_id)
         return _task_plan_link_record(row) if row else None
 
@@ -20282,21 +21434,38 @@ def create_app() -> FastAPI:
     ) -> dict[str, int]:
         rows = state.db.fetchall(
             """
-            SELECT department_plan_item_id AS item_id, COUNT(*) AS cnt
-            FROM task_plan_links
-            WHERE organization_id = ?
-              AND department_plan_item_id IS NOT NULL
-            GROUP BY department_plan_item_id
+            SELECT l.department_plan_item_id AS item_id, t.*
+            FROM task_plan_links l
+            JOIN tasks t
+              ON t.id = l.task_id
+             AND t.organization_id = l.organization_id
+            JOIN org_department_plan_items pi
+              ON pi.id = l.department_plan_item_id
+             AND pi.organization_id = l.organization_id
+            WHERE l.organization_id = ?
+              AND l.department_plan_item_id IS NOT NULL
             """,
             (current_user.organizationId,),
         )
-        return {str(row["item_id"]): int(row["cnt"]) for row in rows}
+        counts: dict[str, int] = {}
+        for row in rows:
+            if not _task_visible_to_actor(state, current_user, row):
+                continue
+            item_id = str(row["item_id"])
+            counts[item_id] = counts.get(item_id, 0) + 1
+        return counts
 
     @app.get("/api/v1/org-model/plan-items/{item_id}/tasks", response_model=list[TaskRecord])
     def list_tasks_for_plan_item(
         item_id: str,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> list[TaskRecord]:
+        item_row = state.db.fetchone(
+            "SELECT id FROM org_department_plan_items WHERE id = ? AND organization_id = ?",
+            (item_id, current_user.organizationId),
+        )
+        if item_row is None:
+            raise HTTPException(status_code=404, detail="Plan item not found")
         rows = state.db.fetchall(
             """
             SELECT t.* FROM tasks t
@@ -20308,16 +21477,19 @@ def create_app() -> FastAPI:
             """,
             (item_id, current_user.organizationId, current_user.organizationId),
         )
-        return [_task_record(state, row, current_user.id) for row in rows]
+        return [
+            _task_record(state, row, current_user.id)
+            for row in rows
+            if _task_visible_to_actor(state, current_user, row)
+        ]
 
     @app.post("/api/v1/tasks/{task_id}/plan-link/recompute", response_model=TaskPlanLinkRecord | None)
     def recompute_task_plan_link(
         task_id: str,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> TaskPlanLinkRecord | None:
-        task_row = _task_row_or_404(state, task_id)
-        if str(task_row["organization_id"]) != current_user.organizationId:
-            raise HTTPException(status_code=404, detail="Task not found")
+        task_row = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
+        _assert_task_visible_or_404(state, current_user, task_row)
         row = _sync_task_plan_link(state, task_row, _task_org_link_row(state, task_id))
         _record_activity(state, task_id, current_user.id, "plan_link_recomputed", {})
         return _task_plan_link_record(row) if row else None
@@ -21545,112 +22717,34 @@ def create_app() -> FastAPI:
         elif resolved_client_id:
             _mark_missing("knowledge_surrogate", "当前云端没有知识代理摘要，无法用客户资料替代原始长文。")
 
-        # ── Desktop knowledge fallback (dev / compatibility only) ──
-        # 封测安全(P0-2): 这条回退直接读桌面 app.db 且【无 organization_id 过滤】,
-        # 触发键(resolved_client_id / resolved_client_name)来自客户端任意输入 ——
-        # 一旦生产机上存在桌面 app.db, 任意隔离-org 账号即可跨组读他人客户档案。
-        # 默认关闭, 仅在显式设 YIYU_ENABLE_DESKTOP_KB_FALLBACK=1 的开发环境启用。
-        resolved_desktop_client_id = resolved_client_id
-        if (
-            os.getenv("YIYU_ENABLE_DESKTOP_KB_FALLBACK", "").strip() == "1"
-            and not dna_context
-            and (resolved_client_id or resolved_client_name)
-        ):
-            try:
-                import sqlite3 as _sqlite3
-                from app.knowledge_store import find_desktop_app_db_path
-
-                desktop_db_path = find_desktop_app_db_path()
-                if desktop_db_path is not None:
-                    dconn = _sqlite3.connect(str(desktop_db_path))
-                    dconn.row_factory = _sqlite3.Row
-
-                    if resolved_desktop_client_id:
-                        check = dconn.execute("SELECT id FROM clients WHERE id = ?", (resolved_desktop_client_id,)).fetchone()
-                        if not check and resolved_client_name:
-                            name_match = dconn.execute(
-                                "SELECT id FROM clients WHERE name = ? OR alias = ? LIMIT 1",
-                                (resolved_client_name, resolved_client_name),
-                            ).fetchone()
-                            if name_match:
-                                resolved_desktop_client_id = str(name_match["id"])
-                    elif resolved_client_name:
-                        name_match = dconn.execute(
-                            "SELECT id FROM clients WHERE name = ? OR alias = ? LIMIT 1",
-                            (resolved_client_name, resolved_client_name),
-                        ).fetchone()
-                        if name_match:
-                            resolved_desktop_client_id = str(name_match["id"])
-
-                    dna_parts: list[str] = []
-                    if resolved_desktop_client_id:
-                        dna_docs = dconn.execute(
-                            "SELECT module_key, title, summary, normalized_text FROM client_dna_documents WHERE client_id = ?",
-                            (resolved_desktop_client_id,),
-                        ).fetchall()
-                        for doc in dna_docs:
-                            text = str(doc["normalized_text"] or doc["summary"] or "")
-                            if text.startswith('{"prompt'):
-                                continue
-                            module = str(doc["module_key"] or "")
-                            title = str(doc["title"] or module or "客户资料")
-                            if module:
-                                dna_doc_map[module] = text
-                            dna_parts.append(f"【{title}】\n{text[:2000]}")
-
-                        surrogates = dconn.execute(
-                            """SELECT title, overview_summary, retrieval_summary
-                               FROM knowledge_surrogates
-                               WHERE client_id = ? AND source_type = 'memory_answer'
-                               ORDER BY updated_at DESC LIMIT 10""",
-                            (resolved_desktop_client_id,),
-                        ).fetchall()
-                        surrogate_parts: list[str] = []
-                        for s in surrogates:
-                            s_title = str(s["title"] or "知识代理")
-                            s_overview = str(s["overview_summary"] or "")
-                            if s_overview:
-                                surrogate_overviews.append(s_overview)
-                                surrogate_parts.append(f"【{s_title}】\n{s_overview[:1500]}")
-                        all_parts = surrogate_parts + dna_parts
-                        if all_parts:
-                            dna_context = "\n\n客户知识档案：\n" + "\n---\n".join(all_parts)
-                            _mark_available("client_dna")
-                            if not any(item.type == "client_dna" for item in evidence):
-                                _append_evidence(
-                                    "client_dna",
-                                    "桌面端客户知识档案",
-                                    snippet=all_parts[0],
-                                    evidence_id=f"desktop-dna:{resolved_desktop_client_id}",
-                                    source_name="client_dna",
-                                )
-                    dconn.close()
-            except Exception as dna_err:
-                logger.warning("Desktop knowledge read failed: %s", dna_err)
+        # Desktop app.db has no server-owned org/sandbox/cloud binding or
+        # canonical document lineage.  It is deliberately not a runtime
+        # fallback, even in development, because an environment flag must not
+        # bypass tenant isolation or revocation.
         if not dna_context and resolved_client_id:
             _mark_missing("client_dna", "当前云端没有客户 DNA 摘要，因此无法准确介绍这位客户的使命、业务和项目类型。")
 
         knowledge_context = ""
-        if not any(item.type == "knowledge_surrogate" for item in evidence):
+        if (
+            resolved_client_id
+            and not any(item.type == "knowledge_surrogate" for item in evidence)
+        ):
             try:
                 from app.knowledge_store import query_knowledge
 
-                search_client_id = resolved_desktop_client_id or resolved_client_id
                 vector_snippets = await asyncio.to_thread(
                     query_knowledge,
                     organization_id=current_user.organizationId,
                     query=payload.message,
                     n_results=20,
-                    client_id=search_client_id,
-                )
-                if not vector_snippets and search_client_id:
-                    vector_snippets = await asyncio.to_thread(
-                        query_knowledge,
+                    client_id=resolved_client_id,
+                    lineage_guard=lambda metadata: _vector_candidate_lineage_active(
+                        state,
                         organization_id=current_user.organizationId,
-                        query=payload.message,
-                        n_results=20,
-                        client_id=None,
-                    )
+                        client_id=resolved_client_id,
+                        metadata=metadata,
+                    ),
+                )
                 if vector_snippets:
                     knowledge_context = "\n\n相关知识参考：\n" + "\n---\n".join(
                         snippet[:1200] for snippet in vector_snippets[:10]
@@ -21660,37 +22754,15 @@ def create_app() -> FastAPI:
                         "knowledge_surrogate",
                         "检索知识片段",
                         snippet=vector_snippets[0],
-                        evidence_id=f"vector:{resolved_client_id or 'global'}",
+                        evidence_id=f"vector:{resolved_client_id}",
                         source_name="knowledge_surrogate",
                     )
             except Exception as vec_err:
                 logger.warning("Vector knowledge query failed: %s", vec_err)
 
-        if not knowledge_context and resolved_client_id:
-            recent_answers = state.db.fetchall(
-                """SELECT question, answer, created_at FROM consultation_answers
-                   WHERE organization_id = ? AND client_id = ?
-                   ORDER BY created_at DESC LIMIT 5""",
-                (current_user.organizationId, resolved_client_id),
-            )
-            if recent_answers:
-                snippets = []
-                for row in recent_answers:
-                    q = str(row["question"]) if row["question"] else ""
-                    a = str(row["answer"]) if row["answer"] else ""
-                    if q and a:
-                        snippets.append(f"Q: {q[:200]}\nA: {a[:400]}")
-                if snippets:
-                    knowledge_context = "\n\n已有知识沉淀：\n" + "\n---\n".join(snippets[:3])
-                    _mark_available("knowledge_surrogate")
-                    if not any(item.type == "knowledge_surrogate" for item in evidence):
-                        _append_evidence(
-                            "knowledge_surrogate",
-                            "历史咨询沉淀",
-                            snippet=snippets[0],
-                            updated_at=str(recent_answers[0]["created_at"]) if recent_answers[0]["created_at"] else None,
-                            source_name="knowledge_surrogate",
-                        )
+        # Historical consultation_answers have no immutable input dependency
+        # envelope.  They remain user-visible history but are not AI context
+        # until a durable answer-lineage contract exists.
 
         logger.info("Consult context for client %s: workspace=%s dna=%s cockpit=%s knowledge=%s",
             resolved_client_id,
@@ -22039,23 +23111,9 @@ def create_app() -> FastAPI:
             ),
         )
 
-        # Auto-ingest Q&A into vector knowledge store (fire-and-forget)
-        async def _ingest_bg():
-            try:
-                from app.knowledge_store import ingest_consultation_answer
-                await asyncio.to_thread(
-                    ingest_consultation_answer,
-                    organization_id=current_user.organizationId,
-                    question=payload.message,
-                    answer=response,
-                    client_id=payload.clientId,
-                    client_name=payload.clientName,
-                    event_line_id=payload.eventLineId,
-                )
-            except Exception as ingest_err:
-                logger.warning("Knowledge ingest failed: %s", ingest_err)
-        if answer_mode not in ("missing_context", "out_of_scope"):
-            asyncio.create_task(_ingest_bg())
+        # Do not auto-ingest the answer yet.  consultation_answers has no
+        # immutable input dependency envelope, so a fire-and-forget vector
+        # write could outlive a revoked source and later contaminate AI context.
 
         return ConsultationChatResponse(
             reply=response,
@@ -24106,19 +25164,25 @@ def create_app() -> FastAPI:
             actor=current_user,
         )
         timestamp = now_iso()
-        state.db.execute(
-            """
-            UPDATE task_collaborators
-            SET inbox_status = 'accepted', return_reason = NULL, handled_at = ?, updated_at = ?
-            WHERE task_id = ?
-              AND user_id = ?
-              AND EXISTS (
-                    SELECT 1 FROM tasks t
-                    WHERE t.id = task_collaborators.task_id AND t.organization_id = ?
-                  )
-            """,
-            (timestamp, timestamp, task_id, current_user.id, current_user.organizationId),
-        )
+        def _accept_pending(conn) -> bool:
+            cursor = conn.execute(
+                """
+                UPDATE task_collaborators
+                SET inbox_status = 'accepted', return_reason = NULL, handled_at = ?, updated_at = ?
+                WHERE task_id = ?
+                  AND user_id = ?
+                  AND inbox_status = 'pending'
+                  AND EXISTS (
+                        SELECT 1 FROM tasks t
+                        WHERE t.id = task_collaborators.task_id AND t.organization_id = ?
+                      )
+                """,
+                (timestamp, timestamp, task_id, current_user.id, current_user.organizationId),
+            )
+            return cursor.rowcount == 1
+
+        if not state.db.run_in_transaction(_accept_pending):
+            raise HTTPException(status_code=409, detail="任务邀请已被处理或不再有效")
         # Notification tasks go straight to done after acknowledgement (don't enter calendar/task list)
         if str(task_row["source_type"]) == "event_line_notification":
             all_accepted = not state.db.fetchone(
@@ -24160,26 +25224,32 @@ def create_app() -> FastAPI:
             actor=current_user,
         )
         timestamp = now_iso()
-        state.db.execute(
-            """
-            UPDATE task_collaborators
-            SET inbox_status = 'returned', return_reason = ?, handled_at = ?, updated_at = ?
-            WHERE task_id = ?
-              AND user_id = ?
-              AND EXISTS (
-                    SELECT 1 FROM tasks t
-                    WHERE t.id = task_collaborators.task_id AND t.organization_id = ?
-                  )
-            """,
-            (
-                payload.reason.strip(),
-                timestamp,
-                timestamp,
-                task_id,
-                current_user.id,
-                current_user.organizationId,
-            ),
-        )
+        def _return_pending(conn) -> bool:
+            cursor = conn.execute(
+                """
+                UPDATE task_collaborators
+                SET inbox_status = 'returned', return_reason = ?, handled_at = ?, updated_at = ?
+                WHERE task_id = ?
+                  AND user_id = ?
+                  AND inbox_status = 'pending'
+                  AND EXISTS (
+                        SELECT 1 FROM tasks t
+                        WHERE t.id = task_collaborators.task_id AND t.organization_id = ?
+                      )
+                """,
+                (
+                    payload.reason.strip(),
+                    timestamp,
+                    timestamp,
+                    task_id,
+                    current_user.id,
+                    current_user.organizationId,
+                ),
+            )
+            return cursor.rowcount == 1
+
+        if not state.db.run_in_transaction(_return_pending):
+            raise HTTPException(status_code=409, detail="任务邀请已被处理或不再有效")
         _record_activity(state, task_id, current_user.id, "returned", {"userId": user_id, "reason": payload.reason.strip()})
         return _task_record(
             state,
@@ -24423,6 +25493,14 @@ def create_app() -> FastAPI:
         payload: WeeklyReviewCreatePayload,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> ReviewDashboardResponse:
+        if not _weekly_review_payload_has_user_material(payload):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "weekly_review_material_required",
+                    "message": "请先完成至少一条事件复盘或填写补充说明，再生成周复盘。",
+                },
+            )
         timestamp = now_iso()
         legacy_work_segments = [
             payload.workProgress.strip(),
@@ -24454,7 +25532,9 @@ def create_app() -> FastAPI:
             task_row = _task_record(state, _task_row_or_404(state, task_id, organization_id=current_user.organizationId), current_user.id)
             structured_note = _coerce_review_structured_note_payload(entry.get("structuredNote"))
             note = _compose_review_note(structured_note, str(entry.get("note", "")).strip())
-            domain = str(entry.get("contentDomain") or ("personal" if _is_private_task(task_row) else "work"))
+            # The task scope is authoritative. Trusting the caller's contentDomain would allow a
+            # PERSONAL_ONLY task to be persisted in the aggregatable work-review domain.
+            domain = "personal" if _is_private_task(task_row) else "work"
             normalized_entries.append((task_row, note, domain, to_json(structured_note.model_dump()), bool(entry.get("delete"))))
         work_text = "\n".join(f"{task.title}：{note}" for task, note, domain, _, delete_requested in normalized_entries if domain == "work" and note and not delete_requested) or legacy_work_text
         personal_text = "\n".join(f"{task.title}：{note}" for task, note, domain, _, delete_requested in normalized_entries if domain == "personal" and note and not delete_requested) or legacy_personal_text
@@ -25076,8 +26156,14 @@ def create_app() -> FastAPI:
 
     # 发版与反馈控制台路由 (独立文件, 不堆进 main.py)
     from app.routes_releases import register_release_routes
+    from app.routes_team_source_sync import register_team_source_sync_routes
 
     register_release_routes(app, state)
+    register_team_source_sync_routes(
+        app,
+        state,
+        require_approved_member=_require_approved_member,
+    )
 
     return app
 

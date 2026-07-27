@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import type { MDXEditorMethods } from '@mdxeditor/editor';
 import {
   CheckSquare,
   Settings,
@@ -64,7 +65,6 @@ import {
   Square,
   Link2,
   X,
-  ClipboardList,
   Mic,
   StopCircle,
   Palette,
@@ -202,6 +202,7 @@ import type {
   WeeklyReviewTaskStructuredNote,
   StateAnswerSections,
   WorkspaceAnswerActionCard,
+  WorkspaceAnswerEvidenceChip,
   WorkspaceAnswerExperience,
   WorkspaceAnswerFinalization,
   WorkspaceAnswerPresentation,
@@ -210,6 +211,10 @@ import type {
   SandboxWorkspaceRecord,
   SandboxWorkspacesResponse,
   WorkspaceRuntimeStatus,
+  WorkingDocumentReceipt,
+  ExactFileOpenReceipt,
+  ExactFileOpenRequest,
+  DocumentAuthorityPurpose,
 } from '../shared/types';
 import {
   CLIENT_CHAT_DRAFT_THREAD_ID,
@@ -221,6 +226,16 @@ import {
   initialWorkspaceClientUiState,
   workspaceClientUiReducer,
 } from './lib/workspaceClientUiStore';
+import {
+  isWorkspaceProjectionResponseStale,
+  isWorkspaceProjectionStructurallyUnchanged,
+  mergeWorkspaceMessageProjection,
+  sequenceWorkspaceMessages,
+} from '../shared/workspaceMessageProjection';
+import {
+  isWorkspaceAnswerDerivativeUsable,
+  partitionWorkspaceAnswerDerivativeIds,
+} from '../shared/workspaceAnswerUsability';
 import { ClientWorkspaceView } from './components/client_workspace/ClientWorkspaceView';
 import { FileTypeIcon, hasOpenableFile } from './components/FileTypeIcon';
 import { MiniPanel } from './components/mini_panel/MiniPanel';
@@ -239,6 +254,13 @@ import {
   shiftCalendarMonth,
 } from '../shared/calendar';
 import {
+  canDisplayTaskOnSurface,
+  formatCalendarDateKey,
+  type CalendarDisplayMode,
+  type CalendarNavigationRequest,
+  type CalendarNavigationSource,
+} from '../shared/taskCalendarPresentation';
+import {
   formatStateSourceSummary,
   getChatRouteDecisionFromDataCenter,
   getChatRouteDecision,
@@ -256,6 +278,8 @@ import {
 } from '../shared/workspaceChatPresentation';
 import {
   buildEvidenceCitationCards,
+  projectKnowledgeSearchHitToEvidence,
+  resolveWorkspaceAnswerEvidenceBinding,
   type EvidenceCitationCard,
 } from '../shared/workspaceEvidencePresentation';
 import {
@@ -268,6 +292,7 @@ import {
   adminResetPassword,
   applyOrgMembership,
   approveTaskReview,
+  answerClarification,
   changePassword,
   completeTaskWithReview,
   confirmTask,
@@ -291,6 +316,9 @@ import {
   freezeClient,
   unfreezeClient,
   deleteClientDocument,
+  listRecoverableClientDocuments,
+  restoreClientDocument,
+  type RecoverableClientDocument,
   createGoal,
   launchFeishuMeeting,
   createHandbook,
@@ -300,8 +328,6 @@ import {
   createTaskTag,
   createWorkspaceAnswerActionEvidenceRequest,
   createWorkspaceAnswerActionProposal,
-  createWorkspaceAnswerActionTask,
-  promoteWorkspaceAnswerToJudgment,
   createWeeklyReview,
   createWeeklyReviewDraft,
   deleteTask,
@@ -352,6 +378,7 @@ import {
   getOrgMembershipSummary,
   getFeishuUserBinding,
   getHealth,
+  getClarification,
   getHandbook,
   getHandbookSettings,
   getLocalInputMemory,
@@ -375,6 +402,7 @@ import {
   getSystemAdminSettings,
   getTaskTagSuggestions,
   getTaskBoard,
+  getTaskDetail,
   getTaskContextPreview,
   getTaskContextBrief,
   getTaskContextBriefsBatch,
@@ -404,6 +432,7 @@ import {
   login,
   localLogin,
   localRegister,
+  logSuggestionAction,
   ingestMeeting,
   logout,
   getProposals,
@@ -417,6 +446,7 @@ import {
   publishMeeting,
   refreshWeeklyOverview,
   approveProposal,
+  reviewStrategicThought,
   rejectTask,
   rebuildAndInstallFromRepo,
   rejectProposal,
@@ -443,6 +473,7 @@ import {
   getClientChatThread,
   deleteClientChatMessagePair,
   startClientMessage,
+  authorizeClientWorkingDocuments,
   listWritingSkills,
   createWritingSkill,
   updateWritingSkill,
@@ -469,6 +500,7 @@ import {
   syncOrgAiRuntime,
   updateClientDnaDocument,
   updateHandbookSettings,
+  updateOrgDepartmentPlan,
   updateOrgModelProfile,
   parseOrgIntroDocument,
   updateProfile,
@@ -486,7 +518,7 @@ import {
   upsertDna,
   vectorizeAnswer,
   cancelVectorizeAnswer,
-  getDocumentText,
+  getAuthorizedDocumentText,
   updateDocumentContent,
   exportAnswer,
   executeProposal,
@@ -512,7 +544,7 @@ import {
   retryKnowledgeParseFailures,
   getBotTaskPlanProgress,
 } from './lib/api';
-import type { PlanProgressRecord } from './lib/api';
+import type { ContextSourceSelectionMode, PlanProgressRecord, TaskAiParseResult } from './lib/api';
 import { getClientDnaPromptTemplate } from './lib/clientDnaPromptTemplates';
 import { reportClientError } from './lib/clientErrorReport';
 import { appPrompt } from './lib/appPrompt';
@@ -524,22 +556,30 @@ import EventLineReportPanel from './components/tasks/EventLineReportPanel';
 import type { ReportDraft } from './components/tasks/EventLineReportPanel';
 import AIReportGeneratorModal from './components/reports/AIReportGeneratorModal';
 import { TaskTemplateEditorModal } from './components/tasks/TaskTemplateEditorModal';
-import type { TemplateData } from './components/tasks/TaskTemplateEditorModal';
-import { SmartTaskParseModal } from './components/tasks/SmartTaskParseModal';
-import { AICommandModal } from './components/ai_command/AICommandModal';
+import type { TemplateData, TemplateTask } from './components/tasks/TaskTemplateEditorModal';
 import { AiDelegationsCard } from './components/ai_command/AiDelegationsCard';
 import { SmartFileImportModal } from './components/smart_file_import/SmartFileImportModal';
-import type { TaskAiParseResult } from './lib/api';
 import { SystemLogPanel } from './components/settings/SystemLogPanel';
 import { MaintenanceSyncPanel } from './components/settings/MaintenanceSyncPanel';
 import { TeamSyncPanel } from './components/settings/TeamSyncPanel';
 import { MobilePairingCard } from './components/settings/MobilePairingCard';
 import { resolveVerifiedMobilePairingInput } from '../shared/mobilePairingLink';
-import { CLOUD_API_URL_PREFIX, cloudApiHostValue, cloudApiUrlFromHost } from '../shared/cloudApiUrl';
+import { cloudApiHostValue, cloudApiUrlFromHost, hasInvalidCloudApiUrlInput } from '../shared/cloudApiUrl';
+import { mergeTaskDetailWithLatestSummary } from '../shared/taskDetailHydration';
 import { StrategicBrainView, type ThoughtTaskPayload, DuplicateDocumentsSection } from './components/strategic_accompaniment/StrategicBrainView';
-import { TopicsManagementView } from './components/topics/TopicsManagementView';
 import { IntelligenceStationView } from './components/intelligence/IntelligenceStationView';
 import { TaskCalendarView } from './components/tasks/TaskCalendarView';
+import { TaskDetailDrawer } from './components/tasks/TaskDetailDrawer';
+import type { TaskDetailTab } from './components/tasks/TaskDetailPresentation';
+import { TaskListToolbar, TaskProjectFilter } from './components/tasks/TaskListToolbar';
+import { TaskListGroup } from './components/tasks/TaskListCard';
+import { TaskBatchBar } from './components/tasks/TaskBatchBar';
+import type {
+  TaskListCardPresentation,
+  TaskListGroupPresentation,
+  TaskListProjectOption,
+  TaskListStatusCounts,
+} from './components/tasks/TaskListPresentation';
 import { DraggingTaskProvider, TaskRowLongPress } from './components/tasks/longPressDrag';
 import { AgentSimulationCalendarView } from './components/tasks/AgentSimulationCalendarView';
 import { AgentWeeklyPlanEditor } from './components/tasks/AgentWeeklyPlanEditor';
@@ -561,6 +601,9 @@ import { EntityListPanel } from './components/client_workspace/EntityListPanel';
 import { ClientFactListPanel } from './components/client_workspace/ClientFactListPanel';
 import { GlossaryPendingBadge } from './components/client_workspace/GlossaryPendingBadge';
 import { RichTextDocumentEditor } from './components/client_workspace/RichTextDocumentEditor';
+import { SmartTaskContextDiagnostics } from './components/tasks/SmartTaskContextDiagnostics';
+import { inspectSmartTaskDocument } from '../shared/smartTaskDocument';
+import type { DataCenterContextConsumerResult } from '../shared/dataCenterContextSnapshot';
 import { SystemStatusPanel } from './components/global/SystemStatusPanel';
 import { WorkStatusPanel } from './components/data_center/WorkStatusPanel';
 // C 审计 P0-3 修复 (2026-05-24): V3 Agent-Ready 最小前端入口
@@ -588,24 +631,49 @@ import { OrganizationSetupCenter } from './components/settings/OrganizationSetup
 import type { OrganizationSetupInputDraftState } from './components/settings/OrganizationSetupCenter';
 import { isLegacyOrganizationEmployee } from './lib/organizationEmployeeFilters';
 import { selectEventLinesForList } from './lib/eventLineVisibility';
+import { buildKnowledgeJobProgressView, summarizeWorkspaceDocuments } from './lib/workspaceDataTruth';
+import { openAuthoritativeDocumentById } from './lib/documentAuthorityOpen';
+import {
+  consumeDocqaLabUiActionBinding,
+  DOCQA_LAB_ELECTRON_OPEN_STAGE_IDS,
+} from './lib/docqaLabUiAction';
+import type { DocqaLabUiActionBinding } from './lib/docqaLabUiAction';
 import { filterSharedTasks, isPersonalOnlyTask } from '../shared/taskVisibility';
+import {
+  canApplyClientScopedResponse,
+  canApplyClientWorkspaceResponse,
+} from '../shared/clientWorkspaceLoadGuard';
 import {
   getTaskCalendarPlacement,
   getTaskDeadline,
   getTaskDisplayTime,
   getTaskExecutionDate,
+  getTaskRescheduleDurationMinutes,
   getTaskScheduleRange,
   formatDateInputValue,
   isTaskInCurrentReviewWeek,
   isTaskOverdue as isCanonicalTaskOverdue,
   isTaskToday as isCanonicalTaskToday,
 } from '../shared/taskTime';
+import {
+  TASK_PROJECT_FILTER_UNLINKED,
+  TASK_PROJECT_FILTER_UNMATCHED,
+  buildTaskListCardModel,
+  filterTasksByProjectSelection,
+  filterTasksForStatus,
+  groupTasksByTime,
+  type TaskListStatusFilter,
+  type TaskListTimeGroupKey,
+} from '../shared/taskListPresentation';
 
 const InternalCollabPreviewDialog = React.lazy(() => import('./components/collab/CollabDialogs').then((module) => ({ default: module.CollabPreviewDialog })));
 
 const InternalCollabSyncCard = React.lazy(() => import('./components/collab/CollabSyncCard').then((module) => ({ default: module.CollabSyncCard })));
 
 const SHOW_WORKSPACE_CHAT_DIAGNOSTICS = false;
+// Phase A remains presentation-only. Keep the legacy renderer available as a
+// temporary rollback path until the Task Domain Contract v1 is frozen.
+const USE_TASK_LIST_REDESIGN_PHASE_A = true;
 const normalizeDepartmentInviteInput = (value: string | null | undefined) => parseDepartmentInviteCode(value || '').trim();
 
 type TemplateFillStage = 'queued' | 'parsing' | 'retrieving' | 'writing' | 'completed' | 'failed';
@@ -660,7 +728,7 @@ type ActiveWorkingDocument = {
   path: string;
   importId?: string | null;
   jobId?: string | null;
-  status: 'queued' | 'processing' | 'ready' | 'partial_ready' | 'failed';
+  status: 'queued' | 'processing' | 'pending_authorization' | 'ready' | 'partial_ready' | 'failed';
   preview?: DocumentReadingPreview | null;
   lastError?: string | null;
   updatedAt: number;
@@ -928,8 +996,24 @@ function writeStoredRecentUsedDocuments(clientId: string, docs: RecentUsedDocume
 
 function normalizeWorkingDocumentStatus(value?: string | null): ActiveWorkingDocument['status'] {
   if (value === 'ready' || value === 'partial_ready' || value === 'failed') return value;
+  if (value === 'pending_authorization') return 'pending_authorization';
   if (value === 'queued') return 'queued';
   return 'processing';
+}
+
+function extractWorkingDocumentReceiptFromApiError(error: unknown): WorkingDocumentReceipt | null {
+  const detailPayload = error && typeof error === 'object' && 'detailPayload' in error
+    ? (error as { detailPayload?: unknown }).detailPayload
+    : null;
+  if (!detailPayload || typeof detailPayload !== 'object') return null;
+  const receipt = (detailPayload as { workingDocumentReceipt?: unknown }).workingDocumentReceipt;
+  if (!receipt || typeof receipt !== 'object') return null;
+  const candidate = receipt as Partial<WorkingDocumentReceipt>;
+  if (candidate.contractVersion !== 'working-document-receipt-v1') return null;
+  if (!Array.isArray(candidate.requestedIds) || !Array.isArray(candidate.acceptedIds) || !Array.isArray(candidate.rejectedItems)) {
+    return null;
+  }
+  return candidate as WorkingDocumentReceipt;
 }
 
 const TECHNICAL_FAILURE_MARKERS: readonly string[] = [
@@ -1408,6 +1492,11 @@ type StrategicTaskDraftRequest = {
   thoughtLine: string;
   suggestion: string;
   ceoComment?: string | null;
+  thoughtId?: string;
+  sources?: ThoughtTaskPayload['sources'];
+  evidenceCount?: number;
+  confidence?: number | null;
+  clientName?: string;
 };
 
 const TASK_TIME_PRESET_OPTIONS = ['09:00', '10:30', '14:00', '18:00', '20:00'] as const;
@@ -1719,6 +1808,7 @@ const REQUIRED_BACKEND_FEATURES = [
   'chat.general-answer',
   'chat.instant-send',
   'chat.async-status',
+  'task-projection-v1',
 ] as const;
 
 const DEFAULT_TASK_SETTINGS: TaskSettings = {
@@ -2021,6 +2111,25 @@ function normalizeUrlForComparison(rawUrl?: string | null) {
   return (rawUrl || '').trim().replace(/\/+$/, '');
 }
 
+function allowInsecurePublicCloudHttpForTests() {
+  return Boolean(
+    typeof window !== 'undefined'
+    && window.yiyuWorkbench?.allowInsecureCloudHttpForTests,
+  );
+}
+
+function configuredCloudApiUrlFromHost(rawUrl?: string | null) {
+  return cloudApiUrlFromHost(rawUrl, {
+    allowInsecurePublicHttpForTests: allowInsecurePublicCloudHttpForTests(),
+  });
+}
+
+function configuredCloudApiUrlInputIsInvalid(rawUrl?: string | null) {
+  return hasInvalidCloudApiUrlInput(rawUrl, {
+    allowInsecurePublicHttpForTests: allowInsecurePublicCloudHttpForTests(),
+  });
+}
+
 function isYiyuOfficialOrganizationId(id?: string | null) {
   return (id || '').trim() === YIYU_OFFICIAL_ORG_ID;
 }
@@ -2120,6 +2229,9 @@ function resolveWorkspaceRuntimeFromRecord(
     return { status: 'local_draft', message: '未连接组织，当前可先在本机草稿中使用。' };
   }
   const backendStatus = workspace.runtimeStatus;
+  if (backendStatus === 'ready' && !auth?.authenticated) {
+    return { status: 'needs_login', message: `${workspace.name} 的登录身份尚未完成验证，请重新登录后继续。` };
+  }
   if (backendStatus) {
     return {
       status: backendStatus,
@@ -2180,23 +2292,10 @@ function mergeDisplayMessages(existingMessages: DisplayChatMessage[], incomingMe
   }
   for (const item of incomingMessages) {
     const existing = messageMap.get(item.id);
-    messageMap.set(
-      item.id,
-      existing
-        ? {
-            ...existing,
-            ...item,
-            requestPrompt: item.requestPrompt ?? existing.requestPrompt,
-            retrievalSummary:
-              item.role === 'assistant'
-                ? {
-                    ...(existing.retrievalSummary || {}),
-                    ...(item.retrievalSummary || {}),
-                  }
-                : item.retrievalSummary,
-          }
-        : item,
-    );
+    const merged = mergeWorkspaceMessageProjection(existing, item);
+    messageMap.set(item.id, existing
+      ? { ...merged, requestPrompt: merged.requestPrompt ?? existing.requestPrompt }
+      : merged);
   }
   return Array.from(messageMap.values()).sort((left, right) => left.createdAt.localeCompare(right.createdAt));
 }
@@ -2567,6 +2666,92 @@ function StreamingAnswerDocument({ text, streaming }: { text: string; streaming:
   return <AnswerDocument text={displayed} />;
 }
 
+function WorkspaceAnswerEvidenceList({
+  messageId,
+  chips,
+  evidence,
+  onOpen,
+}: {
+  messageId: string | null | undefined;
+  chips: WorkspaceAnswerEvidenceChip[];
+  evidence: EvidenceItem[];
+  onOpen: (
+    documentId: string,
+    evidenceId: string,
+    answerMessageId: string,
+    citationId: string,
+    knowledgeDocumentId: string,
+    v2DocumentId: string,
+    title: string,
+  ) => void;
+}) {
+  if (chips.length === 0) return null;
+  return (
+    <details className="rounded-2xl border border-emerald-100 bg-white px-4 py-3">
+      <summary className="cursor-pointer list-none text-[11px] font-bold uppercase tracking-[0.16em] text-emerald-600">
+        关键依据
+      </summary>
+      <div className="mt-3 grid gap-2">
+        {chips.slice(0, 5).map((chip) => {
+          const binding = resolveWorkspaceAnswerEvidenceBinding(chip, evidence);
+          const stableCitationSuffix = messageId && chip.id ? `${messageId}-${chip.id}` : null;
+          return (
+            <div
+              key={`${messageId || 'unbound'}-chip-${chip.id || chip.title}`}
+              data-testid={stableCitationSuffix ? `workspace-citation-${stableCitationSuffix}` : undefined}
+              data-document-id={binding.documentId || undefined}
+              data-document-family-id={binding.documentFamilyId || undefined}
+              data-origin-type={binding.originType || undefined}
+              data-origin-id={binding.originId || undefined}
+              className="rounded-xl border border-emerald-100 bg-emerald-50/40 px-3 py-2"
+            >
+              <button
+                type="button"
+                data-testid={stableCitationSuffix ? `workspace-citation-open-${stableCitationSuffix}` : undefined}
+                disabled={Boolean(binding.disabledReason || !binding.canOpen || !messageId)}
+                aria-label={binding.disabledReason
+                  ? `${chip.title}：${binding.disabledReason}`
+                  : `${binding.openActionLabel}：${chip.title}`}
+                title={binding.disabledReason || `${binding.openActionLabel}：${chip.title}`}
+                className="w-full text-left disabled:cursor-not-allowed"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (!binding.canOpen || binding.disabledReason || !binding.documentId) return;
+                  if (!messageId || !binding.citationId || !binding.evidenceId
+                    || !binding.knowledgeDocumentId || !binding.v2DocumentId) return;
+                  onOpen(
+                    binding.documentId,
+                    binding.evidenceId,
+                    messageId,
+                    binding.citationId,
+                    binding.knowledgeDocumentId,
+                    binding.v2DocumentId,
+                    chip.title,
+                  );
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[12px] font-bold text-gray-800">{chip.title}</span>
+                  <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                    {chip.sourceKind || chip.sourceType}
+                  </span>
+                  <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-gray-600">
+                    {chip.qualityLabel}
+                  </span>
+                </div>
+                {chip.excerpt ? <p className="mt-2 text-[11px] leading-5 text-gray-700">{chip.excerpt}</p> : null}
+                {binding.disabledReason ? (
+                  <p className="mt-2 text-[11px] leading-5 text-rose-600">{binding.disabledReason}</p>
+                ) : null}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 // R4 P0-5 fix (B 5/23 16:46 钦定) · 4 个新 badge / card
 // 待澄清徽章 / 待审批徽章 / 文件身份 badge / 合同结构卡片
 
@@ -2756,15 +2941,187 @@ function ContractStructureCard({ contract }: {
 }
 
 function ProposedClarificationsList({ items }: {
-  items: Array<{ id?: string; question?: string }>
+  items: Array<{
+    id?: string;
+    question?: string;
+    candidateText?: string;
+    recordVersion?: number;
+  }>
 }) {
-  if (!items || items.length === 0) return null;
+  const [closedIds, setClosedIds] = useState<Set<string>>(() => new Set());
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [recordVersions, setRecordVersions] = useState<Record<string, number>>({});
+  const [statusErrors, setStatusErrors] = useState<Record<string, string>>({});
+  const [checkingIds, setCheckingIds] = useState<Set<string>>(() => new Set());
+
+  const checkStatus = async (id: string): Promise<void> => {
+    setCheckingIds((current) => new Set(current).add(id));
+    setStatusErrors((current) => ({ ...current, [id]: '' }));
+    try {
+      const record = await getClarification(id);
+      if (record.status !== 'pending') {
+        setClosedIds((current) => new Set([...current, id]));
+        return;
+      }
+      setRecordVersions((current) => ({ ...current, [id]: record.recordVersion }));
+    } catch (error) {
+      setStatusErrors((current) => ({
+        ...current,
+        [id]: error instanceof Error ? error.message : '状态核验失败，请重试。',
+      }));
+    } finally {
+      setCheckingIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    const ids = items.map((item) => item.id).filter((id): id is string => Boolean(id));
+    if (ids.length === 0) return () => { cancelled = true; };
+    setCheckingIds(new Set(ids));
+    void Promise.all(ids.map(async (id) => {
+      try {
+        const record = await getClarification(id);
+        return { id, record, error: '' };
+      } catch (error) {
+        return {
+          id,
+          record: null,
+          error: error instanceof Error ? error.message : '状态核验失败，请重试。',
+        };
+      }
+    })).then((results) => {
+      if (cancelled) return;
+      const closed = results
+        .filter((result) => result.record && result.record.status !== 'pending')
+        .map((result) => result.id);
+      if (closed.length > 0) {
+        setClosedIds((current) => new Set([...current, ...closed]));
+      }
+      setRecordVersions((current) => {
+        const next = { ...current };
+        for (const result of results) {
+          if (result.record?.status === 'pending') {
+            next[result.id] = result.record.recordVersion;
+          }
+        }
+        return next;
+      });
+      setStatusErrors((current) => {
+        const next = { ...current };
+        for (const result of results) next[result.id] = result.error;
+        return next;
+      });
+      setCheckingIds(new Set());
+    });
+    return () => { cancelled = true; };
+  }, [items]);
+
+  const visibleItems = items.filter((item) => !item.id || !closedIds.has(item.id));
+  if (visibleItems.length === 0) return null;
+
+  const resolveItem = async (
+    item: { id?: string; candidateText?: string; recordVersion?: number },
+    decision: 'confirm' | 'dismiss',
+  ) => {
+    const id = item.id || '';
+    if (!id) return;
+    const answer = (drafts[id] ?? item.candidateText ?? '').trim();
+    if (decision === 'confirm' && !answer) {
+      setErrors((current) => ({ ...current, [id]: '请先填写确认后要纳入的事实。' }));
+      return;
+    }
+    const expectedVersion = recordVersions[id] ?? item.recordVersion;
+    if (!expectedVersion) {
+      setErrors((current) => ({ ...current, [id]: '尚未取得可核验版本，请先重新核验。' }));
+      return;
+    }
+    setBusyIds((current) => new Set(current).add(id));
+    setErrors((current) => ({ ...current, [id]: '' }));
+    try {
+      await answerClarification(id, {
+        answer,
+        decision,
+        expectedVersion,
+      });
+      setClosedIds((current) => new Set([...current, id]));
+    } catch (error) {
+      setErrors((current) => ({
+        ...current,
+        [id]: error instanceof Error ? error.message : '处理失败，请稍后重试。',
+      }));
+    } finally {
+      setBusyIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
   return (
     <div className="mt-2 rounded-lg border border-amber-100 bg-amber-50/50 p-2 text-[11px]">
-      <div className="font-semibold text-amber-800 mb-1">⚠️ 待澄清问题 ({items.length})</div>
-      {items.slice(0, 5).map((c, i) => (
-        <div key={c.id || i} className="text-amber-700 mb-0.5">· {c.question}</div>
-      ))}
+      <div className="font-semibold text-amber-800 mb-1">⚠️ 待澄清问题 ({visibleItems.length})</div>
+      {visibleItems.slice(0, 5).map((c, i) => {
+        const id = c.id || '';
+        const busy = id ? busyIds.has(id) : false;
+        const checking = id ? checkingIds.has(id) : false;
+        const statusError = id ? statusErrors[id] : '';
+        const hasVersion = id ? Boolean(recordVersions[id] ?? c.recordVersion) : false;
+        return (
+        <div key={c.id || i} className="border-t border-amber-100 py-2 first:border-t-0">
+          <div className="text-amber-700 mb-1 whitespace-pre-wrap">· {c.question}</div>
+          {c.id ? (
+            <>
+              <textarea
+                className="w-full min-h-[54px] rounded-md border border-amber-200 bg-white px-2 py-1.5 text-[11px] text-slate-700 outline-none focus:border-amber-400"
+                value={drafts[c.id] ?? c.candidateText ?? ''}
+                onChange={(event) => setDrafts((current) => ({ ...current, [c.id!]: event.target.value }))}
+                placeholder="请填写确认后要纳入的准确事实"
+                disabled={busy}
+              />
+              {statusError ? (
+                <div className="mt-1 flex items-center gap-2 text-red-600">
+                  <span>状态核验失败：{statusError}</span>
+                  <button
+                    type="button"
+                    className="rounded border border-red-200 bg-white px-1.5 py-0.5 font-semibold disabled:opacity-50"
+                    disabled={checking}
+                    onClick={() => void checkStatus(c.id!)}
+                  >
+                    {checking ? '核验中…' : '重新核验'}
+                  </button>
+                </div>
+              ) : null}
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  className="rounded-md bg-amber-600 px-2 py-1 font-semibold text-white disabled:opacity-50"
+                  disabled={busy || checking || !hasVersion || Boolean(statusError)}
+                  onClick={() => void resolveItem(c, 'confirm')}
+                >
+                  {busy ? '处理中…' : checking ? '正在核验…' : '确认并纳入记忆'}
+                </button>
+                <button
+                  type="button"
+                  className="rounded-md border border-amber-200 bg-white px-2 py-1 text-amber-700 disabled:opacity-50"
+                  disabled={busy || checking || !hasVersion || Boolean(statusError)}
+                  onClick={() => void resolveItem(c, 'dismiss')}
+                >
+                  不纳入
+                </button>
+              </div>
+              {errors[c.id] ? <div className="mt-1 text-red-600">{errors[c.id]}</div> : null}
+            </>
+          ) : null}
+        </div>
+      )})}
     </div>
   );
 }
@@ -4132,6 +4489,7 @@ const Button = ({
   type = 'button',
   title,
   'aria-label': ariaLabel,
+  'data-testid': dataTestId,
 }: {
   children: React.ReactNode;
   primary?: boolean;
@@ -4141,6 +4499,7 @@ const Button = ({
   type?: 'button' | 'submit';
   title?: string;
   'aria-label'?: string;
+  'data-testid'?: string;
 }) => (
   <button
     type={type}
@@ -4148,6 +4507,7 @@ const Button = ({
     disabled={disabled}
     title={title}
     aria-label={ariaLabel}
+    data-testid={dataTestId}
     className={`px-4 py-2 rounded-xl text-[13px] font-semibold transition-all duration-200 flex items-center justify-center gap-2 active:scale-[0.98]
       ${
         primary
@@ -4472,7 +4832,7 @@ function sortTasksByFormalView(tasks: Task[], view: TaskViewDefinition) {
   return reverse ? sorted.reverse() : sorted;
 }
 
-type TaskListFilter = 'doing' | 'done' | 'overdue' | 'all';
+type TaskListFilter = TaskListStatusFilter;
 type TaskParticipationFilter = 'all' | 'personal' | 'collab';
 type TaskTimeSort = 'newest' | 'oldest';
 type TaskTimeRangeFilter = 'all' | 'last3days' | 'lastMonth' | 'lastHalfYear' | 'custom';
@@ -4499,10 +4859,10 @@ const TASK_EXECUTION_GROUP_ORDER: TaskExecutionGroupKey[] = ['today', 'overdue',
 const TASK_EXECUTION_ALWAYS_VISIBLE_GROUP_KEYS = new Set<TaskExecutionGroupKey>(['week']);
 
 const TASK_LIST_FILTER_OPTIONS: Array<{ value: TaskListFilter; label: string }> = [
-  { value: 'doing', label: '待推进' },
-  { value: 'done', label: '已完成' },
-  { value: 'overdue', label: '逾期' },
   { value: 'all', label: '全部' },
+  { value: 'active', label: '进行中' },
+  { value: 'overdue', label: '逾期' },
+  { value: 'completed', label: '已完成' },
 ];
 
 const TASK_PARTICIPATION_FILTER_OPTIONS: Array<{ value: TaskParticipationFilter; label: string }> = [
@@ -5503,6 +5863,7 @@ function taskIsCollaborative(task: Task) {
 }
 
 function taskWaitsForOthers(task: Task, userId: string | null | undefined) {
+  if (task.viewerSurfaces) return task.viewerSurfaces.inboxOutbound;
   if (!userId) return false;
   if (!taskIsPrimaryForUser(task, userId)) return false;
   return Number(task.collaborationSummary?.pending || 0) > 0;
@@ -5589,6 +5950,14 @@ function createTaskCompletionPatch(willBeDone: boolean, completedAt = new Date()
   };
 }
 
+function currentLocalDateIso(now = new Date()) {
+  return [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+  ].join('-');
+}
+
 function getTaskDueState(task: Task) {
   const executionDate = getTaskExecutionDate(task);
   const executionLabel = task.ddl || (executionDate ? formatTaskDueLabel(formatDateOnlyValue(executionDate)) : '待确认');
@@ -5600,6 +5969,14 @@ function getTaskDueState(task: Task) {
 }
 
 function taskCanToggleCompletion(task: Task, userId: string | null | undefined) {
+  // The server projects the viewer's effective task authority after resolving
+  // aliases, assignment state, and organization policy.  Prefer that explicit
+  // capability whenever it is present; comparing the local shell identity with
+  // owner_id can otherwise deny a legitimate actor whose canonical task actor
+  // is different (for example the local operator bridge).
+  if (Array.isArray(task.viewerCapabilities)) {
+    return task.viewerCapabilities.includes('updateProgress');
+  }
   if (!userId) return false;
   if (task.ownerId === userId) return true;
   // 兜底：自己建的任务也能完成。早期 bug 会把 owner_id 留空（应当默认成 creator），
@@ -6265,7 +6642,7 @@ function scoreWeeklyOverviewGroup(group: { id: string; rows: ReviewTaskRow[] }) 
   );
 }
 
-function buildWeeklyOverviewModel(rows: ReviewTaskRow[], scope: 'work' | 'personal'): WeeklyOverviewModel {
+function buildWeeklyOverviewModel(rows: ReviewTaskRow[], perspective: ReviewPerspectiveKey): WeeklyOverviewModel {
   const totalCount = rows.length;
   const completedCount = rows.filter(({ task }) => task.status === 'done').length;
   const pendingCount = totalCount - completedCount;
@@ -6295,9 +6672,13 @@ function buildWeeklyOverviewModel(rows: ReviewTaskRow[], scope: 'work' | 'person
   const mainlines = groups.slice(0, 6).map(({ score, ...line }) => line);
   const mainlineNames = joinWeeklyOverviewItems(mainlines.map((line) => line.title), 3);
   const incompleteNames = joinWeeklyOverviewItems(mainlines.filter((line) => line.pendingCount > 0).map((line) => line.title), 2);
-  const scopeLabel = scope === 'work' ? '组织重点' : '成长重点';
+  const scopeLabel: Record<ReviewPerspectiveKey, string> = {
+    organization: '组织重点',
+    department: '部门重点',
+    mine: '我的工作重点',
+  };
   const scopeText = mainlineNames
-    ? `本周${scopeLabel}集中在${mainlineNames}。`
+    ? `本周${scopeLabel[perspective]}集中在${mainlineNames}。`
     : '本周还没有形成可识别的重点主线。';
   const closureText = incompleteNames
     ? `仍有未完成任务集中在${incompleteNames}。`
@@ -6360,9 +6741,12 @@ function selectFolderBridge() {
   return window.yiyuWorkbench.selectFolder();
 }
 
-function selectFilesBridge() {
-  if (window.__YIYU_TEST_DIALOGS__?.selectFiles) return window.__YIYU_TEST_DIALOGS__.selectFiles();
-  return window.yiyuWorkbench.selectFiles();
+function selectFilesBridge(labUiAction?: DocqaLabUiActionBinding | null) {
+  // 一次性 LAB 点击绑定存在时，只允许进入 preload -> 主进程的签名夹具选择器。
+  // 页面级测试钩子能够返回任意路径，绝不能参与隔离实验的权威证据链。
+  if (labUiAction) return window.yiyuWorkbench.selectFiles(labUiAction);
+  if (window.__YIYU_TEST_DIALOGS__?.selectFiles) return window.__YIYU_TEST_DIALOGS__.selectFiles(labUiAction);
+  return window.yiyuWorkbench.selectFiles(labUiAction);
 }
 
 function inferClientTextDocumentTitle(content: string) {
@@ -6504,9 +6888,33 @@ function openPathBridge(targetPath: string) {
   return window.yiyuWorkbench.openPath(targetPath);
 }
 
+async function openPathWithReceiptBridge(request: ExactFileOpenRequest): Promise<ExactFileOpenReceipt> {
+  const labAction = consumeDocqaLabUiActionBinding(DOCQA_LAB_ELECTRON_OPEN_STAGE_IDS);
+  const boundRequest = labAction
+    ? { ...request, labUiActionId: labAction.uiActionId }
+    : request;
+  let receipt: ExactFileOpenReceipt;
+  if (window.__YIYU_TEST_DIALOGS__?.openPathWithReceipt) {
+    receipt = await window.__YIYU_TEST_DIALOGS__.openPathWithReceipt(boundRequest);
+  } else {
+    receipt = await window.yiyuWorkbench.openPathWithReceipt(boundRequest);
+  }
+  window.dispatchEvent(new CustomEvent('yiyu:exact-file-open-receipt', { detail: receipt }));
+  return receipt;
+}
+
 function revealInFinderBridge(targetPath: string) {
   if (window.__YIYU_TEST_DIALOGS__?.revealInFinder) return window.__YIYU_TEST_DIALOGS__.revealInFinder(targetPath);
   return window.yiyuWorkbench.revealInFinder(targetPath);
+}
+
+/** 数据中心正文只消费服务器在同一只读快照中裁决并捕获的机器正文信封。 */
+async function getAuthoritativeDocumentText(
+  clientId: string,
+  documentId: string,
+  purpose: Extract<DocumentAuthorityPurpose, 'document_edit'> = 'document_edit',
+) {
+  return getAuthorizedDocumentText(clientId, documentId, purpose);
 }
 
 function saveFileAsBridge(sourcePath: string, suggestedName?: string) {
@@ -6817,33 +7225,6 @@ function ClientEditorModal({
                   placeholder="简称 / 内部代号"
                   className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] text-gray-900 outline-none focus:border-[#5B7BFE] transition-colors"
                 />
-              </div>
-            </div>
-
-            {/* 颜色选择 */}
-            <div className="border-t border-gray-100 pt-5">
-              <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-gray-500 mb-3">
-                项目颜色 <span className="text-gray-300 normal-case tracking-normal ml-1">(同步到任务日历)</span>
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {TASK_COLOR_OPTIONS.map((color) => {
-                  const selected = draft.color === color;
-                  return (
-                    <button
-                      key={color}
-                      type="button"
-                      onClick={() => updateDraft({ color })}
-                      className={`relative h-8 w-8 rounded-full transition-all ${
-                        selected
-                          ? 'ring-2 ring-offset-2 ring-[#5B7BFE] scale-105'
-                          : 'ring-1 ring-gray-200 hover:ring-gray-400 hover:scale-105'
-                      }`}
-                      style={{ backgroundColor: color }}
-                      title={color}
-                      aria-label={`选择项目颜色 ${color}`}
-                    />
-                  );
-                })}
               </div>
             </div>
 
@@ -7511,6 +7892,30 @@ function buildTaskMutationOverlayPatch(payload: TaskOverlayMutationPayload): Par
   return patch;
 }
 
+function OrganizationPlanConnectionBoundary({ onConnect }: { onConnect: () => void }) {
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-3xl px-6 pb-20 pt-12">
+        <div className="rounded-[28px] border border-amber-200 bg-amber-50/70 px-7 py-8">
+          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-amber-700">ORGANIZATION REQUIRED</p>
+          <h2 className="mt-3 text-[22px] font-semibold tracking-tight text-gray-900">连接组织后查看组织计划</h2>
+          <p className="mt-3 max-w-2xl text-[13px] leading-7 text-gray-600">
+            组织计划属于组织工作空间数据。当前处于本机草稿，不能读取部门、负责人、计划项或挂接任务，
+            也不会用空白占位内容冒充组织现状。
+          </p>
+          <button
+            type="button"
+            onClick={onConnect}
+            className="mt-6 inline-flex items-center rounded-xl bg-[#5B7BFE] px-4 py-2.5 text-[12px] font-bold text-white transition-colors hover:bg-[#4a6ae8]"
+          >
+            连接组织
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const initialTodayState = getTodayCalendarState();
   const initialNavigationStateRef = useRef<InitialNavigationState | null>(null);
@@ -7524,7 +7929,53 @@ export default function App() {
     attachmentId: string;
     title: string;
     syncKnowledge: boolean;
+    pending: boolean;
+    onConfirmPending?: () => void;
   } | null>(null);
+  const attachmentDeleteDialogRef = useRef<HTMLDivElement | null>(null);
+  const attachmentDeleteCancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const attachmentDeleteTriggerRef = useRef<HTMLElement | null>(null);
+  const closeAttachmentDeleteConfirm = useCallback(() => {
+    setAttachmentDeleteConfirm(null);
+    window.setTimeout(() => attachmentDeleteTriggerRef.current?.focus(), 0);
+  }, []);
+  useEffect(() => {
+    if (!attachmentDeleteConfirm) return undefined;
+    const frame = window.requestAnimationFrame(() => attachmentDeleteCancelButtonRef.current?.focus());
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeAttachmentDeleteConfirm();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = attachmentDeleteDialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [attachmentDeleteConfirm, closeAttachmentDeleteConfirm]);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
     if (typeof window === 'undefined') return false;
     return window.localStorage.getItem('yiyu-sidebar-collapsed') === '1';
@@ -7559,12 +8010,30 @@ export default function App() {
     | { kind: 'generate-from-plan-item'; planItem: { id: string; title?: string; statement?: string }; scopeName: string }
     | null
   >(null);
+  const [planWorkshopTaskRefreshRevision, setPlanWorkshopTaskRefreshRevision] = useState(0);
   const taskViewportRef = useRef<HTMLDivElement | null>(null);
   const reviewViewportRef = useRef<HTMLDivElement | null>(null);
     const [taskSelectedDay, setTaskSelectedDay] = useState(initialTodayState.selectedDay);
     const [taskCalendarDisplayMode, setTaskCalendarDisplayMode] = useState<'month' | 'week'>('month');
     const [taskSelectedDate, setTaskSelectedDate] = useState(() => new Date(initialTodayState.calendarDate.getFullYear(), initialTodayState.calendarDate.getMonth(), initialTodayState.selectedDay));
   const [taskCalendarDate, setTaskCalendarDate] = useState(initialTodayState.calendarDate);
+  const taskCalendarNavigationSequenceRef = useRef(0);
+  const [taskCalendarNavigationRequest, setTaskCalendarNavigationRequest] = useState<CalendarNavigationRequest | null>(null);
+  const requestTaskCalendarNavigation = useCallback((
+    date: Date,
+    source: CalendarNavigationSource,
+    targetMode: CalendarDisplayMode,
+    behavior: ScrollBehavior = 'auto',
+  ) => {
+    taskCalendarNavigationSequenceRef.current += 1;
+    setTaskCalendarNavigationRequest({
+      requestId: taskCalendarNavigationSequenceRef.current,
+      targetDateKey: formatCalendarDateKey(date),
+      targetMode,
+      source,
+      behavior,
+    });
+  }, []);
   const [taskCalendarDetailOpen, setTaskCalendarDetailOpen] = useState(false);
   const [expandedTaskIds, setExpandedTaskIds] = useState<string[]>([]);
   const taskCalendarMonthLabel = `${taskCalendarDate.getFullYear()}-${String(taskCalendarDate.getMonth() + 1).padStart(2, '0')}`;
@@ -7579,9 +8048,22 @@ export default function App() {
     content: string;
     titleEdited: boolean;
     sourceDocumentId?: string;
+    sourceRevision?: string;
     enableDraftPersist?: boolean;
     recoveredFromDraft?: boolean;
+    smartTaskGenerationStatus?: 'generating' | 'ready' | 'failed';
+    smartTaskGenerationError?: string;
+    smartTaskGenerationRunId?: number;
+    smartTaskGenerationSourceMessageId?: string;
+    smartTaskOriginalContent?: string;
+    /** 仅接受正式 DCCS resolver 的只读消费结果；接口未冻结时必须保持 undefined。 */
+    smartTaskContextView?: DataCenterContextConsumerResult;
   } | null>(null);
+  const clientWorkspaceInlineEditorRef = useRef<MDXEditorMethods>(null);
+  const clientWorkspaceInlineEditorStateRef = useRef(clientWorkspaceInlineEditor);
+  clientWorkspaceInlineEditorStateRef.current = clientWorkspaceInlineEditor;
+  const smartTaskGenerationRunIdRef = useRef(0);
+  const smartTaskGenerationAbortRef = useRef<AbortController | null>(null);
   // P12：inline editor 全屏开关。fullscreen=true 时 fixed inset-0 z-[1000] 盖住整个 Electron window；
   // false 时 absolute inset-0 z-30 只盖中间主区（左侧栏 + 右工具栏可见）。
   const [isInlineEditorFullscreen, setIsInlineEditorFullscreen] = useState(false);
@@ -7751,9 +8233,114 @@ export default function App() {
       system_logs: false,
       about: false,
   });
+  const [settingsSectionLoadErrors, setSettingsSectionLoadErrors] = useState<
+    Partial<Record<SettingsSectionKey, string>>
+  >({});
   const [workspacesState, setWorkspacesState] = useState<SandboxWorkspacesResponse | null>(null);
   const [workspaceManagerOpen, setWorkspaceManagerOpen] = useState(false);
+  const workspaceManagerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const workspaceManagerDialogRef = useRef<HTMLDivElement | null>(null);
+  const workspaceManagerCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const closeWorkspaceManager = useCallback(() => {
+    setWorkspaceManagerOpen(false);
+    window.setTimeout(() => workspaceManagerTriggerRef.current?.focus(), 0);
+  }, []);
+  useEffect(() => {
+    if (!workspaceManagerOpen) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      workspaceManagerCloseButtonRef.current?.focus();
+    });
+    const handleWorkspaceManagerKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeWorkspaceManager();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = workspaceManagerDialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), '
+          + 'select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => !element.hasAttribute('hidden'));
+      if (!focusable.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleWorkspaceManagerKeyDown);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', handleWorkspaceManagerKeyDown);
+    };
+  }, [closeWorkspaceManager, workspaceManagerOpen]);
   const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
+  const feedbackTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const feedbackDialogRef = useRef<HTMLDivElement | null>(null);
+  const feedbackCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const closeFeedbackModal = useCallback(() => {
+    setIsFeedbackModalOpen(false);
+    window.setTimeout(() => feedbackTriggerRef.current?.focus(), 0);
+  }, []);
+  useEffect(() => {
+    if (!isFeedbackModalOpen) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      feedbackCloseButtonRef.current?.focus();
+    });
+    const handleFeedbackDialogKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeFeedbackModal();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = feedbackDialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), '
+          + 'select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => !element.hasAttribute('hidden'));
+      if (!focusable.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleFeedbackDialogKeyDown);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', handleFeedbackDialogKeyDown);
+    };
+  }, [closeFeedbackModal, isFeedbackModalOpen]);
   const [workspaceManagerBusy, setWorkspaceManagerBusy] = useState(false);
   const [businessWorkspaceResetKey, setBusinessWorkspaceResetKey] = useState(0);
   const [workspaceCreateOrgDraft, setWorkspaceCreateOrgDraft] = useState({ organizationName: '', cloudApiUrl: '' });
@@ -7761,6 +8348,7 @@ export default function App() {
   const [organizationSelection, setOrganizationSelection] = useState<{
     token: string;
     organizations: OrganizationCandidate[];
+    cloudApiUrl: string;
   } | null>(null);
   const activeWorkspaceRecord: SandboxWorkspaceRecord | null =
     workspacesState?.workspaces.find((item) => item.id === workspacesState.activeSandboxId) || null;
@@ -7917,7 +8505,18 @@ export default function App() {
   // 任务的客户 selector 使用这个 memo，避免把资料筐客户暴露给数据中心计算视图。
   // 增强:用户主动隐藏(isClientHidden)的项目也从这里过滤掉,实现"全局冷冻";
   //       但当前正在浏览的 currentClientId 即使被隐藏也保留(避免切换中上下文丢失)
-  const [currentClientId, setCurrentClientId] = useState<string>('');
+  const [currentClientId, setCurrentClientIdState] = useState<string>('');
+  const currentClientIdRef = useRef(currentClientId);
+  const clientWorkspaceRequestSeqRef = useRef(0);
+  const workspaceMessageProjectionRequestSeqRef = useRef(0);
+  const clientProposalRequestSeqRef = useRef(0);
+  const clientPageContextRequestSeqRef = useRef(0);
+  const clientProposalDraftsRequestSeqRef = useRef(0);
+  currentClientIdRef.current = currentClientId;
+  const setCurrentClientId = (nextClientId: string) => {
+    currentClientIdRef.current = nextClientId;
+    setCurrentClientIdState(nextClientId);
+  };
   const dataCenterClients = useMemo(() => {
     void hiddenClientsVersion;
     // 冷冻的项目对所有非工作台 view 不可见 — 战略陪伴/资讯/计划/任务下拉统统过滤
@@ -7995,9 +8594,13 @@ export default function App() {
           return {
             ...doc,
             title: preview.title || doc.title,
-            status: normalizeWorkingDocumentStatus(preview.parseStatus),
+            status: preview.activationState === 'committed'
+              ? normalizeWorkingDocumentStatus(preview.parseStatus)
+              : preview.activationState === 'pending'
+                ? 'processing'
+                : 'failed',
             preview,
-            lastError: preview.failureReason || null,
+            lastError: preview.failureReason || preview.activationReason || null,
             updatedAt: Date.now(),
           } satisfies ActiveWorkingDocument;
         } catch (error) {
@@ -8104,8 +8707,20 @@ export default function App() {
     }
   };
   const taskContextBriefPreloadRef = useRef<(taskItems: Task[], options?: { silent?: boolean }) => Promise<void>>(async () => undefined);
-  const openStrategicTaskDraftRef = useRef<(payload: StrategicTaskDraftRequest) => void>(() => undefined);
-  const promoteUnifiedTodoRef = useRef<(todo: import('./lib/api').UnifiedTodo) => void>(() => undefined);
+  // Strategic surfaces unmount when switching to the task tab.  Queue cross-tab
+  // launches in the parent so the newly mounted TasksView consumes them; calling
+  // a handler captured from the old TasksView would update an unmounted component.
+  const queuedStrategicTaskDraftRef = useRef<StrategicTaskDraftRequest | null>(null);
+  const pendingStrategicTaskDraftRef = useRef<StrategicTaskDraftRequest | null>(null);
+  const queuedUnifiedTodoPromotionRef = useRef<import('./lib/api').UnifiedTodo | null>(null);
+  const pendingUnifiedTodoPromotionRef = useRef<{
+    clientId: string;
+    sourceType: string;
+    sourceId: string;
+    suggestionFingerprint: string;
+    suggestionActor: string;
+    suggestionText: string;
+  } | null>(null);
   const [updatingTaskStatusIds, setUpdatingTaskStatusIds] = useState<string[]>([]);
   const [taskLists, setTaskLists] = useState<TaskList[]>([]);
   const [taskTags, setTaskTags] = useState<TaskTag[]>([]);
@@ -8220,6 +8835,11 @@ export default function App() {
   const workspaceTransitionStartedAtRef = useRef(Date.now());
   const loadEventLinesForWorkspaceRef = useRef<((options?: { resetFilter?: boolean; transition?: WorkspaceTransitionToken }) => Promise<void>) | null>(null);
   const currentSessionUser = authState.user || LOCAL_DRAFT_SESSION_USER;
+  // The local draft user exists only so the shell can render before identity
+  // setup. It is never a task actor and must not cross a mutation boundary.
+  const taskWriteSessionUser = isLocalDraftSessionUser(currentSessionUser)
+    ? null
+    : currentSessionUser;
   const hasRawAuthenticatedSession = Boolean(authState.authenticated && authState.user);
   const hasAuthenticatedSession = hasCompleteSessionIdentity(authState);
   const hasIncompleteAuthenticatedSession = hasRawAuthenticatedSession && !hasAuthenticatedSession;
@@ -8243,7 +8863,25 @@ export default function App() {
 
   // ── 迷你面板(桌面挂件)hooks:放顶层 hooks 区(任何早退 return 之前),复用现有 tasks state,不新开数据路径 ──
   const [miniMode, setMiniMode] = useState(false);
-  const miniData = useMemo(() => buildMiniData(tasks, new Date().toISOString().slice(0, 10)), [tasks]);
+  const miniTaskMutationPendingRef = useRef(new Set<string>());
+  const miniQuickAddPendingRef = useRef<string | null>(null);
+  const [miniTaskPendingIds, setMiniTaskPendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [miniTodayIso, setMiniTodayIso] = useState(() => currentLocalDateIso());
+  const miniData = useMemo(() => buildMiniData(tasks, miniTodayIso), [miniTodayIso, tasks]);
+  useEffect(() => {
+    if (!miniMode) return undefined;
+    const refreshLocalDate = () => setMiniTodayIso(currentLocalDateIso());
+    refreshLocalDate();
+    const timer = window.setInterval(refreshLocalDate, 60_000);
+    return () => window.clearInterval(timer);
+  }, [miniMode]);
+  useEffect(() => {
+    // 切空间时只清理前台互斥标记；旧请求仍由冻结 sandbox header 和
+    // updateTaskWithOverlay 的迟到响应门负责完成或拒绝，不能污染新空间。
+    miniTaskMutationPendingRef.current.clear();
+    miniQuickAddPendingRef.current = null;
+    setMiniTaskPendingIds(new Set());
+  }, [workspacesState?.activeSandboxId]);
   const enterMiniMode = useCallback(() => {
     setMiniMode(true);
     void window.yiyuWorkbench?.setMiniMode?.(true);
@@ -8257,48 +8895,106 @@ export default function App() {
       flash('info', workspaceRuntimeMessage || '工作空间正在切换或需要重新登录，暂时不能更新任务。');
       return;
     }
-    const target = tasks.find((x) => x.id === id);
-    if (!target) return;
-    const willDone = target.status !== 'done';
-    const completionPatch = createTaskCompletionPatch(willDone);
-    // 乐观更新 + 复用现有 updateTask 路径(同一端点),失败下次 board 刷新自愈
-    setTasks((prev) => prev.map((x) => (x.id === id ? { ...x, ...completionPatch } : x)));
-    try {
-      await updateTask(id, completionPatch);
-    } catch {
-      /* 忽略:board 下次刷新自愈 */
-    }
-  }, [tasks, workspaceRuntimeMessage, workspaceWritesBlocked]);
-  const handleMiniQuickAdd = useCallback(async (text: string) => {
-    if (workspaceWritesBlocked) {
-      flash('info', workspaceRuntimeMessage || '工作空间正在切换或需要重新登录，暂时不能新建任务。');
+    const sandboxId = currentTaskSandboxId();
+    if (!sandboxId) {
+      flash('error', '无法确认当前工作空间，已停止更新任务。');
       return;
     }
+    const pendingKey = `${sandboxId}:${id}`;
+    if (miniTaskMutationPendingRef.current.has(pendingKey)) return;
+    const target = tasks.find((x) => x.id === id);
+    if (!target) {
+      flash('error', '这条任务已失效或不在当前工作空间，请刷新后重试。');
+      return;
+    }
+    if (!target.viewerCapabilities?.includes('updateProgress')) {
+      flash('info', '当前身份不能更新这条任务。');
+      return;
+    }
+    const willDone = target.status !== 'done';
+    const completionPatch = createTaskCompletionPatch(willDone);
+    miniTaskMutationPendingRef.current.add(pendingKey);
+    setMiniTaskPendingIds(new Set(
+      [...miniTaskMutationPendingRef.current]
+        .filter((key) => key.startsWith(`${sandboxId}:`))
+        .map((key) => key.slice(sandboxId.length + 1)),
+    ));
+    try {
+      await updateTaskWithOverlay(target, completionPatch, { sandboxId });
+    } catch (error) {
+      flash('error', error instanceof Error ? error.message : '任务状态更新失败，已恢复原状态。');
+    } finally {
+      miniTaskMutationPendingRef.current.delete(pendingKey);
+      if (sandboxId === currentTaskSandboxId()) {
+        setMiniTaskPendingIds(new Set(
+          [...miniTaskMutationPendingRef.current]
+            .filter((key) => key.startsWith(`${sandboxId}:`))
+            .map((key) => key.slice(sandboxId.length + 1)),
+        ));
+      }
+    }
+  }, [tasks, workspaceRuntimeMessage, workspaceWritesBlocked]);
+  const handleMiniQuickAdd = useCallback(async (text: string): Promise<boolean> => {
+    if (workspaceWritesBlocked) {
+      flash('info', workspaceRuntimeMessage || '工作空间正在切换或需要重新登录，暂时不能新建任务。');
+      return false;
+    }
+    const sandboxId = currentTaskSandboxId();
+    if (!sandboxId) {
+      flash('error', '无法确认当前工作空间，已停止创建任务。');
+      return false;
+    }
+    if (miniQuickAddPendingRef.current) return false;
+    const operationId = createUiId('mini-task-create');
+    const operationKey = `${sandboxId}:${operationId}`;
+    miniQuickAddPendingRef.current = operationKey;
+    const dueDate = currentLocalDateIso();
     try {
       const created = await createTask({
         title: text,
         desc: '',
         priority: 'normal',
         listId: taskSettingsState?.defaultListId || taskLists[0]?.id || 'list-0',
-        ddl: '待确认',
-        ownerId: currentSessionUser?.id || null,
-        ownerName: currentSessionUser?.fullName || '',
+        dueDate,
+        deadlineAt: dueDate,
+        ddl: '今天',
+        ownerId: taskWriteSessionUser?.id || null,
+        ownerName: taskWriteSessionUser?.fullName || '',
         collaboratorIds: [],
         tagIds: [],
         sourceType: 'mini_panel_quick_add',
+      }, {
+        sandboxId,
+        idempotencyKey: operationKey,
       });
-      setTasks((prev) => [created, ...prev]);
-    } catch {
-      /* 忽略 */
+      if (sandboxId === currentTaskSandboxId()) {
+        setTasks((prev) => (
+          prev.some((task) => task.id === created.id)
+            ? prev.map((task) => (task.id === created.id ? { ...task, ...created } : task))
+            : [created, ...prev]
+        ));
+      }
+      return true;
+    } catch (error) {
+      flash('error', error instanceof Error ? error.message : '任务创建失败，输入内容已保留。');
+      return false;
+    } finally {
+      if (miniQuickAddPendingRef.current === operationKey) {
+        miniQuickAddPendingRef.current = null;
+      }
     }
-  }, [taskLists, taskSettingsState, currentSessionUser, workspaceRuntimeMessage, workspaceWritesBlocked]);
+  }, [taskLists, taskSettingsState, taskWriteSessionUser, workspaceRuntimeMessage, workspaceWritesBlocked]);
   // 点迷你面板里的任务 → 退出迷你 + 切到任务路由 + 复用现有 pendingPlanItemAction 脉冲弹出该任务编辑器
   const handleMiniOpenTask = useCallback((id: string) => {
     const task = tasks.find((t) => t.id === id);
+    if (!task) {
+      flash('error', '这条任务已删除、已撤权或不在当前工作空间。');
+      return;
+    }
     setMiniMode(false);
     void window.yiyuWorkbench?.setMiniMode?.(false);
     setActiveTab('tasks');
-    if (task) setPendingPlanItemAction({ kind: 'open-task', task });
+    setPendingPlanItemAction({ kind: 'open-task', task });
   }, [tasks]);
   const isCloudSession = authState.sessionMode === 'cloud';
   const isLocalSession = authState.sessionMode === 'local';
@@ -8376,6 +9072,65 @@ export default function App() {
       : '本机草稿';
   const canManagePublicTaskTaxonomy = currentSessionUser?.primaryRole === 'admin';
   const [cloudAuthModalOpen, setCloudAuthModalOpen] = useState(false);
+  const cloudAuthTriggerRef = useRef<HTMLElement | null>(null);
+  const cloudAuthDialogRef = useRef<HTMLDivElement | null>(null);
+  const cloudAuthCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const closeCloudAuthModal = useCallback(() => {
+    setCloudAuthModalOpen(false);
+    window.setTimeout(() => {
+      const trigger = cloudAuthTriggerRef.current;
+      if (trigger?.isConnected) {
+        trigger.focus();
+        return;
+      }
+      workspaceManagerTriggerRef.current?.focus();
+    }, 0);
+  }, []);
+  useEffect(() => {
+    if (!cloudAuthModalOpen) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      cloudAuthCloseButtonRef.current?.focus();
+    });
+    const handleCloudAuthKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeCloudAuthModal();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = cloudAuthDialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), '
+          + 'select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => !element.hasAttribute('hidden'));
+      if (!focusable.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleCloudAuthKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', handleCloudAuthKeyDown, true);
+    };
+  }, [closeCloudAuthModal, cloudAuthModalOpen]);
   const [cloudAuthAction, setCloudAuthAction] = useState<'login' | 'join' | 'create'>('join');
   const [cloudAuthForm, setCloudAuthForm] = useState({
     cloudApiUrl: '',
@@ -8431,13 +9186,19 @@ export default function App() {
   });
   const [rememberAiInputKey, setRememberAiInputKey] = useState(false);
   const [taskSettingsDraft, setTaskSettingsDraft] = useState<TaskSettings>(taskSettingsState || DEFAULT_TASK_SETTINGS);
+  const [isTaskSettingsDraftDirty, setIsTaskSettingsDraftDirty] = useState(false);
+  const taskSettingsRequestSequenceRef = useRef(0);
   const [tagManageDraft, setTagManageDraft] = useState({ name: '', scope: canManagePublicTaskTaxonomy ? 'org' as const : 'self' as const, color: TASK_COLOR_OPTIONS[0] });
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
   const [topicsDraft, setTopicsDraft] = useState(topicsSettingsState);
+  const [isTopicsSettingsDraftDirty, setIsTopicsSettingsDraftDirty] = useState(false);
+  const topicsSettingsRequestSequenceRef = useRef(0);
   const [handbookDraft, setHandbookDraft] = useState({
     ...handbookSettingsState,
     defaultTagsText: handbookSettingsState.defaultTags.join(', '),
   });
+  const [isHandbookSettingsDraftDirty, setIsHandbookSettingsDraftDirty] = useState(false);
+  const handbookSettingsRequestSequenceRef = useRef(0);
   const [systemAdminDraft, setSystemAdminDraft] = useState(systemAdminSettingsState);
   const [orgModelDraft, setOrgModelDraft] = useState(orgModelState);
   const [isSavingOrgModel, setIsSavingOrgModel] = useState(false);
@@ -8580,6 +9341,128 @@ export default function App() {
   };
   // 同步 flash 到 flashRef，让上方早期声明的 toggleFavoriteWorkspaceTool 能调用最新的 flash
   flashRef.current = flash;
+
+  const generateSmartTaskDocument = async (
+    currentClientId: string,
+    source: string,
+    sourceMessageId: string,
+  ) => {
+    smartTaskGenerationAbortRef.current?.abort();
+    smartTaskGenerationAbortRef.current = null;
+    const runId = ++smartTaskGenerationRunIdRef.current;
+    setClientWorkspaceInlineEditor((prev) =>
+      prev && prev.clientId === currentClientId
+        ? {
+            ...prev,
+            smartTaskGenerationStatus: 'generating',
+            smartTaskGenerationError: undefined,
+            smartTaskGenerationRunId: runId,
+            smartTaskGenerationSourceMessageId: sourceMessageId,
+            smartTaskOriginalContent: prev.smartTaskOriginalContent || source,
+          }
+        : prev,
+    );
+
+    const normalizedSource = source.trim();
+    if (Array.from(normalizedSource).length > 12_000) {
+      const message = '智能生成任务失败：当前回答超过 12000 字，请先精简内容后重试。';
+      if (runId !== smartTaskGenerationRunIdRef.current) return;
+      setClientWorkspaceInlineEditor((prev) =>
+        prev?.smartTaskGenerationRunId === runId
+          ? { ...prev, smartTaskGenerationStatus: 'failed', smartTaskGenerationError: message }
+          : prev,
+      );
+      flash('error', message);
+      return;
+    }
+
+    const abortController = new AbortController();
+    smartTaskGenerationAbortRef.current = abortController;
+
+    const taskFormatInstruction = [
+      '请严格依据这段原文整理为可编辑的任务文档，不得补写原文中没有的事实。',
+      '每条候选任务依次写明：任务标题、任务背景、负责人、协作者、开始日期、截止日期、优先级、客户、项目、事件线、部门计划、来源材料。',
+      '无法从原文确认的字段必须明确写“待确认”，不要猜测；只整理文档，不创建正式任务。',
+    ].join('\n');
+
+    try {
+      const result = await documentAiAction(currentClientId, {
+        action: 'task_format',
+        content: normalizedSource,
+        selectionText: normalizedSource,
+        userRequest: taskFormatInstruction,
+        creativityMode: 'strict',
+        activeSkillId: null,
+        contextSources: [{ type: 'selection_only' }],
+        workingDocumentIds: [],
+      }, { signal: abortController.signal });
+      if (runId !== smartTaskGenerationRunIdRef.current) return;
+      const activeEditor = clientWorkspaceInlineEditorStateRef.current;
+      if (
+        !activeEditor
+        || activeEditor.clientId !== currentClientId
+        || activeEditor.smartTaskGenerationRunId !== runId
+      ) return;
+      if (!result.content?.trim()) {
+        throw new Error('大模型没有返回可用内容');
+      }
+      const noTaskDocument = /^##\s*未识别到可执行任务\s*$/m.test(result.content);
+      if (!noTaskDocument) {
+        const inspection = inspectSmartTaskDocument(result.content, { requireTwelveFields: true });
+        const structuralIssues = inspection.issues.filter((issue) => (
+          issue.code === 'no_tasks'
+          || issue.code === 'missing_fields'
+          || issue.code === 'ambiguous_client_project'
+        ));
+        if (structuralIssues.length > 0) {
+          throw new Error(structuralIssues[0].message || '大模型返回的任务格式不完整');
+        }
+      }
+      clientWorkspaceInlineEditorRef.current?.setMarkdown(result.content);
+      setClientWorkspaceInlineEditor((prev) =>
+        prev?.smartTaskGenerationRunId === runId
+          ? {
+              ...prev,
+              content: result.content,
+              smartTaskGenerationStatus: 'ready',
+              smartTaskGenerationError: undefined,
+            }
+          : prev,
+      );
+      flash('success', '任务文档已生成，可以继续编辑');
+    } catch (error) {
+      if (runId !== smartTaskGenerationRunIdRef.current) return;
+      const activeEditor = clientWorkspaceInlineEditorStateRef.current;
+      if (
+        !activeEditor
+        || activeEditor.clientId !== currentClientId
+        || activeEditor.smartTaskGenerationRunId !== runId
+      ) return;
+      const detail = error instanceof Error && error.message ? error.message : '请稍后重试';
+      const message = `智能生成任务失败：${detail}`;
+      setClientWorkspaceInlineEditor((prev) =>
+        prev?.smartTaskGenerationRunId === runId
+          ? { ...prev, smartTaskGenerationStatus: 'failed', smartTaskGenerationError: message }
+          : prev,
+      );
+      flash('error', message);
+    } finally {
+      if (smartTaskGenerationAbortRef.current === abortController) {
+        smartTaskGenerationAbortRef.current = null;
+      }
+    }
+  };
+
+  const retrySmartTaskGeneration = () => {
+    const editor = clientWorkspaceInlineEditorStateRef.current;
+    if (!editor || editor.smartTaskGenerationStatus !== 'failed') return;
+    const source = editor.smartTaskOriginalContent || editor.content;
+    void generateSmartTaskDocument(
+      editor.clientId,
+      source,
+      editor.smartTaskGenerationSourceMessageId || 'smart-task-retry',
+    );
+  };
 
   const guardWorkspaceWrite = (actionLabel = '继续操作') => {
     if (!workspaceRuntimeBlocksWrites(workspaceRuntimeStatusRef.current)) return true;
@@ -8768,6 +9651,9 @@ export default function App() {
     action: 'login' | 'join' | 'create' = 'join',
     seed: { cloudApiUrl?: string; inviteCode?: string; organizationName?: string } = {},
   ) => {
+    cloudAuthTriggerRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     const rememberedCloudAccount =
       (localInputMemoryState.cloudAuth.lastEmail
         ? localInputMemoryState.cloudAuth.accounts.find((account) => account.email === localInputMemoryState.cloudAuth.lastEmail)
@@ -8928,6 +9814,9 @@ export default function App() {
       system_logs: false,
       about: false,
     });
+    smartTaskGenerationRunIdRef.current += 1;
+    smartTaskGenerationAbortRef.current?.abort();
+    smartTaskGenerationAbortRef.current = null;
     setClientWorkspaceInlineEditor(null);
     setWorkspaceSelectedMeetingId('');
     setWorkspaceMeetingTranscript('');
@@ -9082,7 +9971,7 @@ export default function App() {
     }
   };
 
-  const workspaceActionCloudUrl = (value: string) => cloudApiUrlFromHost(value);
+  const workspaceActionCloudUrl = (value: string) => configuredCloudApiUrlFromHost(value);
 
   const activeWorkspaceMatchesCloudUrl = (cloudApiUrl: string) => {
     if (!cloudApiUrl || !activeWorkspaceRecord?.cloudConnected) return false;
@@ -9123,7 +10012,7 @@ export default function App() {
       const response = await selectOrganization({
         organizationSelectionToken: organizationSelection.token,
         organizationId,
-        cloudApiUrl: cloudApiUrlFromHost(cloudAuthForm.cloudApiUrl),
+        cloudApiUrl: organizationSelection.cloudApiUrl,
       });
       setAuthState(response);
       setOrganizationSelection(null);
@@ -9145,7 +10034,7 @@ export default function App() {
       setCloudAuthInviteStatus({ code: '', loading: false, valid: null, message: '' });
       return undefined;
     }
-    const typedCloudUrl = cloudApiUrlFromHost(cloudAuthForm.cloudApiUrl);
+    const typedCloudUrl = configuredCloudApiUrlFromHost(cloudAuthForm.cloudApiUrl);
     if (!typedCloudUrl) {
       setCloudAuthInviteStatus({
         code,
@@ -9216,19 +10105,34 @@ export default function App() {
   }, [localInputMemoryState.aiSettings.apiKey, localInputMemoryState.aiSettings.rememberApiKey]);
 
   useEffect(() => {
-    setTaskSettingsDraft(effectiveTaskSettings);
-  }, [effectiveTaskSettings]);
+    if (!isTaskSettingsDraftDirty) {
+      setTaskSettingsDraft(effectiveTaskSettings);
+    }
+  }, [effectiveTaskSettings, isTaskSettingsDraftDirty]);
 
   useEffect(() => {
-    setTopicsDraft(topicsSettingsState);
-  }, [topicsSettingsState]);
+    setIsTaskSettingsDraftDirty(false);
+  }, [workspacesState?.activeSandboxId]);
 
   useEffect(() => {
-    setHandbookDraft({
-      ...handbookSettingsState,
-      defaultTagsText: handbookSettingsState.defaultTags.join(', '),
-    });
-  }, [handbookSettingsState]);
+    if (!isTopicsSettingsDraftDirty) {
+      setTopicsDraft(topicsSettingsState);
+    }
+  }, [isTopicsSettingsDraftDirty, topicsSettingsState]);
+
+  useEffect(() => {
+    if (!isHandbookSettingsDraftDirty) {
+      setHandbookDraft({
+        ...handbookSettingsState,
+        defaultTagsText: handbookSettingsState.defaultTags.join(', '),
+      });
+    }
+  }, [handbookSettingsState, isHandbookSettingsDraftDirty]);
+
+  useEffect(() => {
+    setIsTopicsSettingsDraftDirty(false);
+    setIsHandbookSettingsDraftDirty(false);
+  }, [workspacesState?.activeSandboxId]);
 
   useEffect(() => {
     setSystemAdminDraft(systemAdminSettingsState);
@@ -9391,6 +10295,19 @@ export default function App() {
     });
     try {
       const records = await getEventLines();
+      if (!shouldApplyWorkspaceLoad(options?.transition, sandboxAtStart)) {
+        console.info('[event-lines] load discarded', {
+          sandboxId: sandboxAtStart,
+          requestId,
+          reason: 'workspace-changed',
+        });
+        updateEventLineWorkspaceState(sandboxAtStart, (current) => (
+          current.requestId === requestId
+            ? { ...current, status: 'idle', error: null }
+            : current
+        ));
+        return;
+      }
       updateEventLineWorkspaceState(sandboxAtStart, (current) => {
         if (current.requestId !== requestId) {
           console.info('[event-lines] load discarded', {
@@ -9417,6 +10334,14 @@ export default function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : '事件线加载失败';
       console.warn('[event-lines] load failed', { sandboxId: sandboxAtStart, requestId, error });
+      if (!shouldApplyWorkspaceLoad(options?.transition, sandboxAtStart)) {
+        updateEventLineWorkspaceState(sandboxAtStart, (current) => (
+          current.requestId === requestId
+            ? { ...current, status: 'idle', error: null }
+            : current
+        ));
+        return;
+      }
       updateEventLineWorkspaceState(sandboxAtStart, (current) => {
         if (current.requestId !== requestId) return current;
         return {
@@ -10162,8 +11087,14 @@ export default function App() {
 
   async function loadTaskSettingsBlock(options?: { transition?: WorkspaceTransitionToken }) {
     const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
+    const requestSequence = ++taskSettingsRequestSequenceRef.current;
     const response = await getTaskSettings();
-    if (shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)) setTaskSettingsState(response);
+    if (
+      requestSequence === taskSettingsRequestSequenceRef.current
+      && shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)
+    ) {
+      setTaskSettingsState(response);
+    }
     return response;
   }
 
@@ -10183,15 +11114,27 @@ export default function App() {
 
   async function loadTopicsSettingsBlock(options?: { transition?: WorkspaceTransitionToken }) {
     const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
+    const requestSequence = ++topicsSettingsRequestSequenceRef.current;
     const response = await getTopicsSettings();
-    if (shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)) setTopicsSettingsState(response);
+    if (
+      requestSequence === topicsSettingsRequestSequenceRef.current
+      && shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)
+    ) {
+      setTopicsSettingsState(response);
+    }
     return response;
   }
 
   async function loadHandbookSettingsBlock(options?: { transition?: WorkspaceTransitionToken }) {
     const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
+    const requestSequence = ++handbookSettingsRequestSequenceRef.current;
     const response = await getHandbookSettings();
-    if (shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)) setHandbookSettingsState(response);
+    if (
+      requestSequence === handbookSettingsRequestSequenceRef.current
+      && shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)
+    ) {
+      setHandbookSettingsState(response);
+    }
     return response;
   }
 
@@ -10232,36 +11175,47 @@ export default function App() {
   async function loadSettingsSectionBlock(section: SettingsSectionKey, force = false) {
     const startedSandboxId = currentActiveSandboxId();
     if (!force && settingsSectionLoaded[section]) return;
-    switch (section) {
-      case 'overview':
-        await Promise.all([loadSpeechModelSettingsBlock(), loadObjectStorageSettingsBlock()]);
-        break;
-      case 'tasks':
-        await loadTaskSettingsBlock();
-        break;
-      case 'client_workspace':
-        await loadClientWorkspaceSettingsBlock();
-        break;
-      case 'topics':
-        await loadTopicsSettingsBlock();
-        break;
-      case 'handbook':
-        await loadHandbookSettingsBlock();
-        break;
-      case 'system_admin':
-      case 'org_overview':
-      case 'org_departments':
-      case 'org_people':
-      case 'org_rules':
-        if (currentSessionUser?.primaryRole !== 'admin' && canClaimOrgAdmin) {
-          await loadOrgAdminClaimStatusBlock(true);
-        } else {
-          await loadSystemAdminSettingsBlock(authState.sessionMode === 'cloud');
-        }
-        break;
-    }
-    if (shouldApplyWorkspaceLoad(null, startedSandboxId)) {
-      setSettingsSectionLoaded((prev) => ({ ...prev, [section]: true }));
+    setSettingsSectionLoadErrors((previous) => ({ ...previous, [section]: '' }));
+    try {
+      switch (section) {
+        case 'overview':
+          await Promise.all([loadSpeechModelSettingsBlock(), loadObjectStorageSettingsBlock()]);
+          break;
+        case 'tasks':
+          await loadTaskSettingsBlock();
+          break;
+        case 'client_workspace':
+          await loadClientWorkspaceSettingsBlock();
+          break;
+        case 'topics':
+          await loadTopicsSettingsBlock();
+          break;
+        case 'handbook':
+          await loadHandbookSettingsBlock();
+          break;
+        case 'system_admin':
+        case 'org_overview':
+        case 'org_departments':
+        case 'org_people':
+        case 'org_rules':
+          if (currentSessionUser?.primaryRole !== 'admin' && canClaimOrgAdmin) {
+            await loadOrgAdminClaimStatusBlock(true);
+          } else {
+            await loadSystemAdminSettingsBlock(authState.sessionMode === 'cloud');
+          }
+          break;
+      }
+      if (shouldApplyWorkspaceLoad(null, startedSandboxId)) {
+        setSettingsSectionLoaded((prev) => ({ ...prev, [section]: true }));
+      }
+    } catch (error) {
+      if (shouldApplyWorkspaceLoad(null, startedSandboxId)) {
+        setSettingsSectionLoadErrors((previous) => ({
+          ...previous,
+          [section]: error instanceof Error ? error.message : '系统设置加载失败',
+        }));
+      }
+      throw error;
     }
   }
 
@@ -10507,22 +11461,22 @@ export default function App() {
     if (targetClientId) {
       // 防御:值相同时跳过 setState,避免触发监听 currentClientId 的 effect 链多次重跑
       if (currentClientId !== targetClientId) {
+        currentClientIdRef.current = targetClientId;
         setCurrentClientId(targetClientId);
       }
       console.info(`[bootstrap] loadClientBlock selecting client=${targetClientId}`);
       try {
-        setWorkspace(await getClientWorkspace(targetClientId));
-        void loadClientPageContextBlock(targetClientId, options);
-        void loadWorkspacePersistedProposalDraftsBlock(targetClientId, options);
-        void loadProposalBlock(targetClientId, options);
+        await refreshWorkspace(targetClientId, options);
       } catch (error) {
         console.error('[bootstrap] loadClientBlock workspace fetch failed', error);
+        if (currentClientIdRef.current !== targetClientId) return;
         setWorkspace(null);
         setWorkspacePageContext(null);
         flash('error', error instanceof Error ? error.message : '项目工作区加载失败');
       }
     } else {
       console.warn('[bootstrap] loadClientBlock found no selectable client');
+      currentClientIdRef.current = '';
       setCurrentClientId('');
       setWorkspace(null);
       setWorkspacePageContext(null);
@@ -10729,14 +11683,31 @@ export default function App() {
 
   async function loadProposalBlock(clientId?: string, options?: { transition?: WorkspaceTransitionToken }) {
     const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
-    const proposalItems = await getProposals(clientId ? { clientId } : undefined);
-    if (shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)) setProposals(proposalItems);
+    const requestedClientId = clientId || currentClientIdRef.current;
+    const requestId = ++clientProposalRequestSeqRef.current;
+    const proposalItems = await getProposals(requestedClientId ? { clientId: requestedClientId } : undefined);
+    const canApply = canApplyClientScopedResponse({
+      requestId,
+      latestRequestId: clientProposalRequestSeqRef.current,
+      requestedClientId,
+      currentClientId: currentClientIdRef.current,
+    });
+    if (canApply && shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)) setProposals(proposalItems);
     return proposalItems;
   }
 
   async function loadClientPageContextBlock(clientId: string, options?: { transition?: WorkspaceTransitionToken }) {
     const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
-    const canApply = () => shouldApplyWorkspaceLoad(options?.transition, startedSandboxId);
+    const requestId = ++clientPageContextRequestSeqRef.current;
+    const canApply = () => (
+      canApplyClientScopedResponse({
+        requestId,
+        latestRequestId: clientPageContextRequestSeqRef.current,
+        requestedClientId: clientId,
+        currentClientId: currentClientIdRef.current,
+      })
+      && shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)
+    );
     try {
       const pageContext = await getClientPageContext(clientId, { page: 'client_workspace', includeRawEvidence: true });
       if (canApply()) {
@@ -10755,7 +11726,16 @@ export default function App() {
 
   async function loadWorkspacePersistedProposalDraftsBlock(clientId: string, options?: { transition?: WorkspaceTransitionToken }) {
     const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
-    const canApply = () => shouldApplyWorkspaceLoad(options?.transition, startedSandboxId);
+    const requestId = ++clientProposalDraftsRequestSeqRef.current;
+    const canApply = () => (
+      canApplyClientScopedResponse({
+        requestId,
+        latestRequestId: clientProposalDraftsRequestSeqRef.current,
+        requestedClientId: clientId,
+        currentClientId: currentClientIdRef.current,
+      })
+      && shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)
+    );
     if (canApply()) setWorkspacePersistedProposalDraftsLoading(true);
     try {
       const drafts = await getDataCenterProposalDrafts({
@@ -10925,7 +11905,7 @@ export default function App() {
         resetBusinessWorkspaceTransientState();
         markLoadingPhase(runtime.message);
         setSettingsSectionLoaded({
-          overview: true,
+          overview: false,
           account: false,
           tasks: true,
           client_workspace: false,
@@ -10994,6 +11974,8 @@ export default function App() {
         if (!shouldApplyWorkspaceLoad(transitionToken)) return;
         markWorkspaceRuntime('switching', `正在同步 ${loadedActiveWorkspace?.name || '当前组织'} 的成员、部门和清单…`);
         const backgroundLoaders: Array<{ name: string; run: () => Promise<unknown> }> = [
+          { name: 'speech-model-settings', run: () => loadSpeechModelSettingsBlock({ transition: transitionToken }) },
+          { name: 'object-storage-settings', run: () => loadObjectStorageSettingsBlock({ transition: transitionToken }) },
           { name: 'task-settings', run: () => loadTaskSettingsBlock({ transition: transitionToken }) },
           { name: 'activity-logs', run: () => loadLogsBlock({ transition: transitionToken }) },
           { name: 'task-board', run: () => loadTaskBlock({ transition: transitionToken }) },
@@ -11131,6 +12113,21 @@ export default function App() {
         }
       } else {
         markLoadingPhase('正在切换到登录态…');
+        // 未登录不等于“没有本地业务数据”。只有后端明确确认当前就是默认本机草稿
+        // 时，才恢复该空间的客户、文件/聊天工作区、任务与事件线；任何组织空间或
+        // 身份不完整状态都继续 fail-closed，绝不能借本地草稿分支读取组织数据。
+        const canHydrateLocalDraft =
+          runtime.status === 'local_draft'
+          && !nextAuth.authenticated
+          && nextAuth.sessionMode === 'local'
+          && loadedWorkspaces?.activeSandboxId === 'sbx_local_default'
+          && loadedWorkspaces.localDraftSummary?.active === true;
+        if (!canHydrateLocalDraft) {
+          const message = '本机草稿身份或工作空间边界无法确认，已停止读取业务数据。';
+          markWorkspaceRuntime('identity_error', message);
+          markLoadingPhase(message);
+          return;
+        }
         setClients([]);
         setWorkspace(null);
         setTasks([]);
@@ -11165,6 +12162,28 @@ export default function App() {
         setFeishuMemberAuthorizationLoaded(false);
         setFeishuAuthorizationBusyAction('idle');
         setFeishuAuthorizationFlowState(null);
+        markLoadingPhase('正在恢复本机草稿中的客户、任务和事件线…');
+        const localDraftBusinessLoads = await Promise.allSettled([
+          loadSpeechModelSettingsBlock({ transition: transitionToken }),
+          loadObjectStorageSettingsBlock({ transition: transitionToken }),
+          loadTaskSettingsBlock({ transition: transitionToken }),
+          loadTaskBlock({ transition: transitionToken }),
+          (async () => {
+            const loader = loadEventLinesForWorkspaceRef.current;
+            if (!loader) throw new Error('事件线加载器尚未就绪');
+            await loader({ transition: transitionToken, resetFilter: true });
+          })(),
+        ]);
+        if (!shouldApplyWorkspaceLoad(transitionToken)) return;
+        markLoadingPhase('正在恢复本机草稿客户工作区…');
+        await loadClientBlock(nextClientId, { transition: transitionToken });
+        if (!shouldApplyWorkspaceLoad(transitionToken)) return;
+        const failedLocalDraftBlocks = localDraftBusinessLoads
+          .map((result, index) => result.status === 'rejected' ? ['语音设置', '对象存储设置', '任务设置', '任务', '事件线'][index] : null)
+          .filter((item): item is string => Boolean(item));
+        if (failedLocalDraftBlocks.length > 0) {
+          flash('error', `本机草稿部分模块加载失败：${failedLocalDraftBlocks.join('、')}`);
+        }
         setSettingsSectionLoaded({
           overview: true,
           account: false,
@@ -11221,6 +12240,9 @@ export default function App() {
     if (/Cloud backend unavailable|circuit breaker/i.test(message)) {
       return '暂时连不上组织云。请检查云地址和网络，稍后重试；登录、加入和创建组织不会被这次失败永久锁住。';
     }
+    if (/not a valid email address|value_error[^]*email|email[^]*not valid/i.test(message)) {
+      return '请填写有效邮箱（例如 name@example.com）。';
+    }
     return message || '提交失败';
   };
 
@@ -11228,7 +12250,7 @@ export default function App() {
     setCloudAuthSubmitting(true);
     setCloudAuthMessage('');
     try {
-      const cloudApiUrl = cloudApiUrlFromHost(cloudAuthForm.cloudApiUrl);
+      const cloudApiUrl = configuredCloudApiUrlFromHost(cloudAuthForm.cloudApiUrl);
       if (!cloudApiUrl) {
         throw new Error('请填写组织云端地址。');
       }
@@ -11247,6 +12269,7 @@ export default function App() {
           setOrganizationSelection({
             token: response.organizationSelectionToken || '',
             organizations: response.organizations || [],
+            cloudApiUrl,
           });
           setCloudAuthMessage(response.message || '请选择要进入的组织工作空间。');
           return;
@@ -11298,6 +12321,7 @@ export default function App() {
           setOrganizationSelection({
             token: response.organizationSelectionToken || '',
             organizations: response.organizations || [],
+            cloudApiUrl,
           });
           setCloudAuthMessage(response.message || '请选择要进入的组织工作空间。');
           return;
@@ -11325,6 +12349,7 @@ export default function App() {
           setOrganizationSelection({
             token: response.organizationSelectionToken || '',
             organizations: response.organizations || [],
+            cloudApiUrl,
           });
           setCloudAuthMessage(response.message || '请选择要进入的组织工作空间。');
           return;
@@ -11464,51 +12489,30 @@ export default function App() {
     };
   }, []);
 
-  // S4.5: workspace 结构变化的启发式判断, 替代 JSON.stringify 几百 KB 对象的深比较 (Electron 卡顿元凶).
-  // 策略: 比 26 个核心 list length + 几个 scalar + nested 关键字段.
-  // Trade-off: 接受少数 false negative (e.g. 改 doc 内容但 count 一致 → UI 不刷新),
-  // 因为产品里改内容通常涉及 count/version 变化, 这种情况极罕见.
-  function isWorkspaceStructurallyUnchanged(prev: any, next: any): boolean {
-    if (prev === next) return true;
-    if (!prev || !next) return false;
-    if (prev.client?.id !== next.client?.id) return false;
-    const LIST_KEYS = [
-      'folders', 'documents', 'documentCards', 'imports', 'knowledgeJobs',
-      'recentReclassEvents', 'memoryCards', 'threads', 'recentMessages',
-      'analysisRuns', 'meetings', 'goals', 'dnaModules', 'projectModules',
-      'projectFlows', 'dnaTerms', 'relatedTasks', 'latestJudgments',
-      'latestTopics', 'latestConflicts', 'latestOpenQuestions', 'latestRunLogs',
-    ];
-    for (const key of LIST_KEYS) {
-      const a = prev[key];
-      const b = next[key];
-      const al = Array.isArray(a) ? a.length : 0;
-      const bl = Array.isArray(b) ? b.length : 0;
-      if (al !== bl) return false;
-    }
-    if (prev.surrogateCount !== next.surrogateCount) return false;
-    if (prev.memoryDocCount !== next.memoryDocCount) return false;
-    if (prev.knowledgeStatus?.lastIndexedAt !== next.knowledgeStatus?.lastIndexedAt) return false;
-    if (prev.knowledgeStatus?.totalDocs !== next.knowledgeStatus?.totalDocs) return false;
-    if (prev.knowledgeStatus?.pendingDocs !== next.knowledgeStatus?.pendingDocs) return false;
-    // 关键 nested ID 字段
-    if (prev.notebookSummary?.updatedAt !== next.notebookSummary?.updatedAt) return false;
-    if (prev.latestContextPack?.id !== next.latestContextPack?.id) return false;
-    if (prev.judgmentBundle?.updatedAt !== next.judgmentBundle?.updatedAt) return false;
-    return true;
-  }
-
-  async function refreshWorkspace(clientId?: string) {
+  async function refreshWorkspace(clientId?: string, options?: { transition?: WorkspaceTransitionToken }) {
     const targetClientId = clientId ?? currentClientId;
     if (!targetClientId) return;
-    const startedSandboxId = currentActiveSandboxId();
+    const requestId = ++clientWorkspaceRequestSeqRef.current;
+    const messageProjectionRequestSequence = ++workspaceMessageProjectionRequestSeqRef.current;
+    const startedSandboxId = options?.transition?.sandboxId || currentActiveSandboxId();
     const nextWorkspace = await getClientWorkspace(targetClientId);
-    if (!shouldApplyWorkspaceLoad(null, startedSandboxId)) return;
+    if (!shouldApplyWorkspaceLoad(options?.transition, startedSandboxId)) return;
+    if (!canApplyClientWorkspaceResponse({
+      requestId,
+      latestRequestId: clientWorkspaceRequestSeqRef.current,
+      requestedClientId: targetClientId,
+      currentClientId: currentClientIdRef.current,
+      responseClientId: nextWorkspace.client?.id || '',
+    })) return;
+    const sequencedWorkspace = {
+      ...nextWorkspace,
+      recentMessages: sequenceWorkspaceMessages(nextWorkspace.recentMessages || [], messageProjectionRequestSequence),
+    };
     setWorkspace((prev) => {
-      if (!prev) return nextWorkspace;
+      if (!prev) return sequencedWorkspace;
       // S4.5 fix: 用关键字段集启发式比较, 不再 JSON.stringify 30+ 字段几百 KB 的对象 — Electron 卡顿元凶
-      if (isWorkspaceStructurallyUnchanged(prev, nextWorkspace)) return prev;
-      return nextWorkspace;
+      if (isWorkspaceProjectionStructurallyUnchanged(prev, sequencedWorkspace)) return prev;
+      return sequencedWorkspace;
     });
     void loadClientPageContextBlock(targetClientId);
     void loadWorkspacePersistedProposalDraftsBlock(targetClientId);
@@ -11535,12 +12539,18 @@ export default function App() {
         ) ||
         (!prevStatus && !nextStatus);
       const prevJobs = prev.knowledgeJobs || [];
+      const prevLatestJob = prevJobs[0] as any;
+      const nextLatestJob = nextJobs[0] as any;
       const jobsUnchanged =
         prevJobs.length === nextJobs.length &&
         (prevJobs.length === 0 ||
-          ((prevJobs[0] as any)?.id === (nextJobs[0] as any)?.id &&
+          (prevLatestJob?.id === nextLatestJob?.id &&
            (prevJobs[prevJobs.length - 1] as any)?.id === (nextJobs[nextJobs.length - 1] as any)?.id &&
-           (prevJobs[0] as any)?.status === (nextJobs[0] as any)?.status));
+           prevLatestJob?.status === nextLatestJob?.status &&
+           prevLatestJob?.totalItems === nextLatestJob?.totalItems &&
+           prevLatestJob?.processedItems === nextLatestJob?.processedItems &&
+           prevLatestJob?.updatedAt === nextLatestJob?.updatedAt &&
+           prevLatestJob?.lastEventMessage === nextLatestJob?.lastEventMessage));
       if (statusUnchanged && jobsUnchanged) return prev;
       return {
         ...prev,
@@ -11581,8 +12591,10 @@ export default function App() {
   };
 
   const workspaceKnowledgeActiveRef = useRef(false);
-  workspaceKnowledgeActiveRef.current =
-    ((workspace?.knowledgeStatus?.pendingJobs || 0) + (workspace?.knowledgeStatus?.runningJobs || 0)) > 0;
+  const workspaceKnowledgeActive =
+    ((workspace?.knowledgeStatus?.pendingJobs || 0) + (workspace?.knowledgeStatus?.runningJobs || 0)) > 0
+    || Boolean(workspace?.knowledgeJobs?.some((job) => job.status === 'queued' || job.status === 'running'));
+  workspaceKnowledgeActiveRef.current = workspaceKnowledgeActive;
 
   useEffect(() => {
     const targetClientId = currentClientId;
@@ -11603,7 +12615,10 @@ export default function App() {
         if (cancelled) return;
         applyWorkspaceKnowledgeProgress(progress, startedSandboxId);
         const nextStatus = progress.knowledgeStatus;
-        const nextActiveJobs = (nextStatus?.pendingJobs || 0) + (nextStatus?.runningJobs || 0);
+        const nextActiveJobs = Math.max(
+          (nextStatus?.pendingJobs || 0) + (nextStatus?.runningJobs || 0),
+          (progress.knowledgeJobs || []).filter((job) => job.status === 'queued' || job.status === 'running').length,
+        );
         if (nextActiveJobs === 0 && !finalRefreshQueued && Date.now() >= importProgressHoldUntilRef.current) {
           finalRefreshQueued = true;
           setIsImportSubmitting(false);
@@ -11628,6 +12643,7 @@ export default function App() {
   }, [
     currentClientId,
     isImportSubmitting,
+    workspaceKnowledgeActive,
   ]);
 
   useEffect(() => {
@@ -11640,15 +12656,28 @@ export default function App() {
     }
   }, [taskViewMode]);
 
+  const previousTaskNavigationStateRef = useRef<{ activeTab: NavKey | null; taskViewMode: TaskViewMode | null }>({
+    activeTab: null,
+    taskViewMode: null,
+  });
   useEffect(() => {
-    if (activeTab !== 'tasks') return;
-    const viewport = taskViewportRef.current;
-    if (!viewport) return;
-    const reset = () => viewport.scrollTo({ top: 0, behavior: 'auto' });
-    reset();
-    const raf = window.requestAnimationFrame(reset);
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeTab, taskViewMode]);
+    const previous = previousTaskNavigationStateRef.current;
+    previousTaskNavigationStateRef.current = { activeTab, taskViewMode };
+    if (activeTab !== 'tasks' || taskViewMode !== 'calendar') return;
+    if (previous.activeTab !== 'tasks') {
+      const todayState = getTodayCalendarState();
+      const today = new Date(todayState.calendarDate.getFullYear(), todayState.calendarDate.getMonth(), todayState.selectedDay);
+      setTaskCalendarDisplayMode('month');
+      setTaskCalendarDate(todayState.calendarDate);
+      setTaskSelectedDay(todayState.selectedDay);
+      setTaskSelectedDate(today);
+      requestTaskCalendarNavigation(today, 'entry', 'month', 'auto');
+      return;
+    }
+    if (previous.taskViewMode !== 'calendar') {
+      requestTaskCalendarNavigation(taskSelectedDate, 'modeSwitch', taskCalendarDisplayMode, 'auto');
+    }
+  }, [activeTab, requestTaskCalendarNavigation, taskCalendarDisplayMode, taskSelectedDate, taskViewMode]);
 
   useEffect(() => {
     if (activeTab !== 'tasks' || !hasAuthenticatedSession || currentSessionUser?.primaryRole !== 'admin') return;
@@ -11660,11 +12689,25 @@ export default function App() {
   }, [activeTab, hasAuthenticatedSession, currentSessionUser?.primaryRole, taskCalendarMonthLabel]);
 
   useEffect(() => {
-    if (activeTab !== 'settings' || !hasAuthenticatedSession) return;
+    if (activeTab !== 'settings') return;
     void loadSettingsSectionBlock(settingsSection).catch((error) => {
       flash('error', error instanceof Error ? error.message : '系统设置加载失败');
     });
   }, [activeTab, settingsSection, hasAuthenticatedSession]);
+
+  useEffect(() => {
+    if (activeTab !== 'growth_handbook') return;
+    void loadHandbookSettingsBlock().catch((error) => {
+      flash('error', error instanceof Error ? error.message : '成长手册规则加载失败');
+    });
+  }, [activeTab, workspacesState?.activeSandboxId]);
+
+  useEffect(() => {
+    if (activeTab !== 'topics_management') return;
+    void loadTopicsSettingsBlock().catch((error) => {
+      flash('error', error instanceof Error ? error.message : '资讯情报站规则加载失败');
+    });
+  }, [activeTab, workspacesState?.activeSandboxId]);
 
   useEffect(() => {
     if (!hasAuthenticatedSession || !isCloudSession) return;
@@ -11846,26 +12889,37 @@ export default function App() {
     if (!workspaceManagerOpen) return null;
     const workspaces = workspacesState?.workspaces || [];
     return (
-      <div className="fixed inset-0 z-[88] flex items-center justify-center bg-slate-950/35 px-4">
-        <div className="w-full max-w-[860px] max-h-[88vh] overflow-y-auto rounded-[30px] border border-gray-100 bg-white shadow-[0_24px_90px_rgba(15,23,42,0.18)]">
+      <div
+        className="fixed inset-0 z-[88] flex items-center justify-center bg-slate-950/35 px-4"
+        onClick={closeWorkspaceManager}
+      >
+        <div
+          ref={workspaceManagerDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label="工作空间管理"
+          className="w-full max-w-[680px] max-h-[88vh] overflow-y-auto rounded-[24px] border border-gray-100 bg-white shadow-[0_24px_90px_rgba(15,23,42,0.18)]"
+          onClick={(event) => event.stopPropagation()}
+        >
           <div className="flex items-start justify-between gap-4 border-b border-gray-100 px-7 py-6">
             <div>
               <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#5B7BFE]">WORKSPACE · 工作空间</p>
               <h2 className="mt-2 text-[24px] font-bold text-gray-900">工作空间管理</h2>
               <p className="mt-2 text-[13px] leading-6 text-gray-500">
-                工作空间只代表组织。未连接组织时，软件会暂存为本机草稿；加入或创建组织后，草稿会迁入当前组织空间。
+                在已经加入的组织之间切换。登录、加入或创建组织请使用左下角的对应入口。
               </p>
             </div>
             <button
               type="button"
-              onClick={() => setWorkspaceManagerOpen(false)}
+              ref={workspaceManagerCloseButtonRef}
+              onClick={closeWorkspaceManager}
               className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-gray-200 bg-white text-gray-500 hover:text-gray-900"
               aria-label="关闭"
             >
               <X size={18} />
             </button>
           </div>
-          <div className="grid gap-5 px-7 py-6 lg:grid-cols-[1.25fr_0.9fr]">
+          <div className="space-y-3 px-7 py-6">
             <div className="space-y-3">
               {workspaces.map((workspace) => {
                 const active = workspace.id === workspacesState?.activeSandboxId;
@@ -11898,7 +12952,7 @@ export default function App() {
               })}
               {workspaces.length === 0 && (
                 <div className="rounded-2xl border border-dashed border-gray-200 px-4 py-8 text-center text-[13px] text-gray-500">
-                  暂无组织工作空间。你仍可先在本机草稿中使用，加入或创建组织后再同步归档。
+                  暂无已加入的组织。请关闭此窗口，并从左下角登录、加入或创建组织。
                 </div>
               )}
               {localDraftSummary?.hasData && (
@@ -11908,90 +12962,6 @@ export default function App() {
                     : `本机草稿中还有 ${localDraftSummary.tasks} 条任务、${localDraftSummary.clients} 个客户；连接组织后会自动迁入当前组织。`}
                 </div>
               )}
-            </div>
-            <div className="space-y-4 rounded-2xl border border-gray-100 bg-white px-4 py-4">
-              <div>
-                <p className="text-[13px] font-semibold text-gray-900">组织工作空间操作</p>
-              </div>
-              <div className="rounded-2xl border border-gray-100 bg-gray-50/70 px-4 py-4 space-y-3">
-                <div>
-                  <p className="text-[13px] font-semibold text-gray-900">登录已有组织</p>
-                  <p className="mt-1 text-[12px] leading-5 text-gray-500">
-                    换电脑、重装或退出登录后，用组织云地址和已有账号密码进入；不需要邀请码。
-                  </p>
-                </div>
-                <Button
-                  className="w-full"
-                  disabled={workspaceManagerBusy}
-                  onClick={() => {
-                    setWorkspaceManagerOpen(false);
-                    openCloudAuthModal('login', { cloudApiUrl: activeWorkspaceRecord?.cloudApiUrl || settingsState?.cloudApiUrl || '' });
-                  }}
-                >
-                  登录已有组织
-                </Button>
-              </div>
-              <div className="rounded-2xl border border-gray-100 bg-gray-50/70 px-4 py-4 space-y-3">
-                <div>
-                  <p className="text-[13px] font-semibold text-gray-900">加入另一个组织</p>
-                  <p className="mt-1 text-[12px] leading-5 text-gray-500">
-                    需要填写对方组织的云端服务地址和邀请码；提交成功后会直接进入该组织，不需要重启。
-                  </p>
-                </div>
-                <label className="block text-[12px] font-semibold text-gray-600">
-                  组织 / 部门邀请码
-                  <input
-                    value={workspaceJoinOrgDraft.inviteCode}
-                    onChange={(event) => setWorkspaceJoinOrgDraft((prev) => ({ ...prev, inviteCode: event.target.value }))}
-                    className="mt-1.5 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-[13px] outline-none focus:border-[#5B7BFE]"
-                    placeholder="邀请码"
-                  />
-                </label>
-                <label className="block text-[12px] font-semibold text-gray-600">
-                  云端服务地址
-                  <input
-                    value={workspaceJoinOrgDraft.cloudApiUrl}
-                    onChange={(event) => setWorkspaceJoinOrgDraft((prev) => ({ ...prev, cloudApiUrl: event.target.value }))}
-                    className="mt-1.5 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-[13px] outline-none focus:border-[#5B7BFE]"
-                    placeholder="例如 118.145.244.188 或 cloud.example.com"
-                  />
-                </label>
-                <Button className="w-full" disabled={workspaceManagerBusy} onClick={() => void handleJoinOrganizationWorkspace()}>
-                  加入组织
-                </Button>
-              </div>
-              <div className="rounded-2xl border border-gray-100 bg-gray-50/70 px-4 py-4 space-y-3">
-                <div>
-                  <p className="text-[13px] font-semibold text-gray-900">创建或接管组织</p>
-                  <p className="mt-1 text-[12px] leading-5 text-gray-500">
-                    用于初始化一个新组织，或接管尚无管理员的组织云端。若云端已有管理员，成员需改用邀请码加入。
-                  </p>
-                </div>
-                <label className="block text-[12px] font-semibold text-gray-600">
-                  组织名称
-                  <input
-                    value={workspaceCreateOrgDraft.organizationName}
-                    onChange={(event) => setWorkspaceCreateOrgDraft((prev) => ({ ...prev, organizationName: event.target.value }))}
-                    className="mt-1.5 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-[13px] outline-none focus:border-[#5B7BFE]"
-                    placeholder="创建新组织时填写；接管空云端时可留空"
-                  />
-                </label>
-                <label className="block text-[12px] font-semibold text-gray-600">
-                  云端服务地址
-                  <input
-                    value={workspaceCreateOrgDraft.cloudApiUrl}
-                    onChange={(event) => setWorkspaceCreateOrgDraft((prev) => ({ ...prev, cloudApiUrl: event.target.value }))}
-                    className="mt-1.5 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-[13px] outline-none focus:border-[#5B7BFE]"
-                    placeholder="例如 118.145.244.188 或 cloud.example.com"
-                  />
-                </label>
-                <Button className="w-full" disabled={workspaceManagerBusy} onClick={() => void handleCreateOrganizationWorkspace()}>
-                  创建或接管组织
-                </Button>
-                <p className="text-[11px] leading-5 text-amber-700">
-                  判断规则：云端已有管理员会拒绝接管；请联系管理员生成组织或部门邀请码，再从「加入另一个组织」进入。
-                </p>
-              </div>
             </div>
           </div>
         </div>
@@ -12003,12 +12973,12 @@ export default function App() {
     if (!cloudAuthModalOpen) return null;
     const rememberedAccounts = localInputMemoryState.cloudAuth.accounts;
     const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cloudAuthForm.email);
-    const cloudApiUrlValid = Boolean(cloudApiUrlFromHost(cloudAuthForm.cloudApiUrl));
+    const cloudApiUrlValid = Boolean(configuredCloudApiUrlFromHost(cloudAuthForm.cloudApiUrl));
     const sanitizedCloudAuthFullName = sanitizePersonNameInput(cloudAuthForm.fullName);
     const joiningWithCurrentCloudSessionInModal =
       cloudAuthAction === 'join'
       && isCloudSession
-      && activeWorkspaceMatchesCloudUrl(cloudApiUrlFromHost(cloudAuthForm.cloudApiUrl));
+      && activeWorkspaceMatchesCloudUrl(configuredCloudApiUrlFromHost(cloudAuthForm.cloudApiUrl));
     const loginValid =
       cloudApiUrlValid
       && Boolean(cloudAuthForm.identifier.trim())
@@ -12042,8 +13012,18 @@ export default function App() {
       </label>
     );
     return (
-      <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/35 px-4">
-        <div className="w-full max-w-[720px] max-h-[88vh] overflow-y-auto rounded-[32px] border border-gray-100 bg-white shadow-[0_24px_90px_rgba(15,23,42,0.18)]">
+      <div
+        className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/35 px-4"
+        onClick={closeCloudAuthModal}
+      >
+        <div
+          ref={cloudAuthDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={actionTitle}
+          className="w-full max-w-[720px] max-h-[88vh] overflow-y-auto rounded-[32px] border border-gray-100 bg-white shadow-[0_24px_90px_rgba(15,23,42,0.18)]"
+          onClick={(event) => event.stopPropagation()}
+        >
           <div className="flex items-start justify-between gap-4 border-b border-gray-100 px-8 py-6">
             <div>
               <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#5B7BFE]">连接组织</p>
@@ -12054,7 +13034,8 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => setCloudAuthModalOpen(false)}
+              ref={cloudAuthCloseButtonRef}
+              onClick={closeCloudAuthModal}
               className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-gray-200 bg-white text-gray-500 hover:text-gray-900"
               aria-label="关闭"
             >
@@ -12152,7 +13133,13 @@ export default function App() {
               {labeledField('云端服务地址', (
                 <input
                   value={cloudAuthForm.cloudApiUrl}
-                  onChange={(event) => setCloudAuthForm((prev) => ({ ...prev, cloudApiUrl: event.target.value }))}
+                  onChange={(event) => {
+                    setCloudAuthForm((prev) => ({ ...prev, cloudApiUrl: event.target.value }));
+                    if (organizationSelection) {
+                      setOrganizationSelection(null);
+                      setCloudAuthMessage('云端地址已更改，请重新登录后再选择组织。');
+                    }
+                  }}
                   placeholder="例如 118.145.244.188 或 cloud.example.com"
                   className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-4 py-3 text-[14px] outline-none"
                 />
@@ -12220,14 +13207,14 @@ export default function App() {
                           className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-4 py-3 text-[14px] outline-none"
                         />
                       ))}
-                      {labeledField('手机号', (
+                      {labeledField('手机号（必填）', (
                         <input
                           value={cloudAuthForm.phone}
                           onChange={(event) => setCloudAuthForm((prev) => ({ ...prev, phone: event.target.value }))}
-                          placeholder="建议填写飞书账号绑定手机号"
+                          placeholder="填写手机号，建议与飞书账号绑定手机号一致"
                           className="w-full bg-gray-50 border border-gray-200 rounded-2xl px-4 py-3 text-[14px] outline-none"
                         />
-                      ))}
+                      ), '用于手机号登录、身份唯一性校验和飞书成员匹配。')}
                       {labeledField('邮箱', (
                         <input
                           value={cloudAuthForm.email}
@@ -12296,7 +13283,7 @@ export default function App() {
             )}
 
             <div className="flex justify-end gap-3">
-              <Button onClick={() => setCloudAuthModalOpen(false)}>取消</Button>
+              <Button onClick={closeCloudAuthModal}>取消</Button>
               <Button
                 primary
                 onClick={() => void handleCloudAuthSubmit()}
@@ -12312,18 +13299,22 @@ export default function App() {
     );
     };
 
-	  const handleSavePlanFromWorkshop = async (plan: OrgDepartmentPlanSettings) => {
-	    const existingIndex = orgModelDraft.departmentPlans.findIndex(
-	      (p) => p.departmentId === plan.departmentId && (p.weekLabel || '').trim() === (plan.weekLabel || '').trim(),
-	    );
-	    const nextPlans = existingIndex >= 0
-	      ? orgModelDraft.departmentPlans.map((p, i) => (i === existingIndex ? plan : p))
-	      : [...orgModelDraft.departmentPlans, plan];
-	    const nextDraft: OrgModelSettings = { ...orgModelDraft, departmentPlans: nextPlans };
-	    setOrgModelDraft(nextDraft);
+	  const handleSavePlanFromWorkshop = async (
+      plan: OrgDepartmentPlanSettings,
+      expectedUpdatedAt?: string | null,
+    ) => {
 	    setIsSavingOrgModel(true);
 	    try {
-	      const next = await updateOrgModelProfile(nextDraft);
+        const savedPlan = await updateOrgDepartmentPlan(plan, { expectedUpdatedAt });
+        const existingIndex = orgModelDraft.departmentPlans.findIndex((item) => item.id === savedPlan.id);
+        const nextPlans = existingIndex >= 0
+          ? orgModelDraft.departmentPlans.map((item, index) => (index === existingIndex ? savedPlan : item))
+          : [...orgModelDraft.departmentPlans, savedPlan];
+        const next: OrgModelSettings = {
+          ...orgModelDraft,
+          departmentPlans: nextPlans,
+          updatedAt: savedPlan.updatedAt,
+        };
 	      setOrgModelState(next);
 	      setOrgModelDraft(next);
 	      setIsOrgModelDraftDirty(false);
@@ -12338,6 +13329,7 @@ export default function App() {
 
 	  const tasksViewBridgeRef = useRef<Record<string, unknown>>({});
 	  tasksViewBridgeRef.current = {
+    activeTaskSandboxId: workspacesState?.activeSandboxId || 'local',
     activeTab,
     activeTaskLists,
     activeTaskTags,
@@ -12404,6 +13396,7 @@ export default function App() {
     setTaskSelectedDate,
     setTaskSelectedDay,
     setTaskViewMode,
+    requestTaskCalendarNavigation,
     settingsState,
     taskRecordingError,
     setTaskRecordingError,
@@ -12412,6 +13405,7 @@ export default function App() {
     taskEvidenceTask,
     taskCalendarDate,
     taskCalendarDisplayMode,
+    taskCalendarNavigationRequest,
     isTaskEvidenceLoading,
     taskLists,
     taskSelectedDate,
@@ -12425,9 +13419,12 @@ export default function App() {
     workspaceSelectedMeetingId,
     pendingPlanItemAction,
     setPendingPlanItemAction,
+    planWorkshopTaskRefreshRevision,
+    setPlanWorkshopTaskRefreshRevision,
 		  };
 
   type TasksViewBridgeState = {
+    activeTaskSandboxId: string;
     activeTab: typeof activeTab;
     activeTaskLists: typeof activeTaskLists;
     activeTaskTags: typeof activeTaskTags;
@@ -12494,6 +13491,7 @@ export default function App() {
     setTaskSelectedDate: typeof setTaskSelectedDate;
     setTaskSelectedDay: typeof setTaskSelectedDay;
     setTaskViewMode: typeof setTaskViewMode;
+    requestTaskCalendarNavigation: typeof requestTaskCalendarNavigation;
     settingsState: typeof settingsState;
     taskRecordingError: typeof taskRecordingError;
     setTaskRecordingError: typeof setTaskRecordingError;
@@ -12502,6 +13500,7 @@ export default function App() {
     taskEvidenceTask: typeof taskEvidenceTask;
     taskCalendarDate: typeof taskCalendarDate;
     taskCalendarDisplayMode: typeof taskCalendarDisplayMode;
+    taskCalendarNavigationRequest: typeof taskCalendarNavigationRequest;
     isTaskEvidenceLoading: typeof isTaskEvidenceLoading;
     taskLists: typeof taskLists;
     taskSelectedDate: typeof taskSelectedDate;
@@ -12515,10 +13514,13 @@ export default function App() {
     workspaceSelectedMeetingId: typeof workspaceSelectedMeetingId;
     pendingPlanItemAction: typeof pendingPlanItemAction;
     setPendingPlanItemAction: typeof setPendingPlanItemAction;
+    planWorkshopTaskRefreshRevision: typeof planWorkshopTaskRefreshRevision;
+    setPlanWorkshopTaskRefreshRevision: typeof setPlanWorkshopTaskRefreshRevision;
   };
 
 	  const TasksView = useMemo(() => function TasksView() {
     const {
+      activeTaskSandboxId,
       activeTab,
       activeTaskLists,
       activeTaskTags,
@@ -12585,6 +13587,7 @@ export default function App() {
       setTaskSelectedDate,
       setTaskSelectedDay,
       setTaskViewMode,
+      requestTaskCalendarNavigation,
       settingsState,
       taskRecordingError,
       setTaskRecordingError,
@@ -12593,6 +13596,7 @@ export default function App() {
       taskEvidenceTask,
       taskCalendarDate,
       taskCalendarDisplayMode,
+      taskCalendarNavigationRequest,
       isTaskEvidenceLoading,
       taskLists,
       taskSelectedDate,
@@ -12606,14 +13610,23 @@ export default function App() {
       workspaceSelectedMeetingId,
       pendingPlanItemAction,
       setPendingPlanItemAction,
+      planWorkshopTaskRefreshRevision,
+      setPlanWorkshopTaskRefreshRevision,
     } = tasksViewBridgeRef.current as TasksViewBridgeState;
+    // TasksView is intentionally memoized once so its local editor state survives
+    // parent renders.  Session identity must therefore come from the live bridge,
+    // not from the outer render that created this component.  Otherwise an app
+    // booted as local draft keeps a null task actor even after cloud login.
+    const taskWriteSessionUser = isLocalDraftSessionUser(currentSessionUser)
+      ? null
+      : currentSessionUser;
     const buildDefaultCollaborators = (): MentionCandidate[] => {
-      if (!effectiveTaskSettings.autoAssignSelf || !currentSessionUser) return [];
+      if (!effectiveTaskSettings.autoAssignSelf || !taskWriteSessionUser) return [];
       return [{
-        id: currentSessionUser.id,
-        fullName: currentSessionUser.fullName,
-        email: currentSessionUser.email,
-        primaryRole: currentSessionUser.primaryRole,
+        id: taskWriteSessionUser.id,
+        fullName: taskWriteSessionUser.fullName,
+        email: taskWriteSessionUser.email,
+        primaryRole: taskWriteSessionUser.primaryRole,
         isSelf: true,
       }];
     };
@@ -12623,6 +13636,20 @@ export default function App() {
     const [taskListTimeRangeFilter, setTaskListTimeRangeFilter] = useState<TaskTimeRangeFilter>('all');
     const [taskListCustomStartDate, setTaskListCustomStartDate] = useState('');
     const [taskListCustomEndDate, setTaskListCustomEndDate] = useState('');
+    const [selectedTaskProjectFilter, setSelectedTaskProjectFilter] = useState<{ sandboxId: string; ids: string[] }>({
+      sandboxId: activeTaskSandboxId,
+      ids: [],
+    });
+    const selectedTaskProjectIds = selectedTaskProjectFilter.sandboxId === activeTaskSandboxId
+      ? selectedTaskProjectFilter.ids
+      : [];
+    const setSelectedTaskProjectIds = (nextValue: React.SetStateAction<string[]>) => {
+      setSelectedTaskProjectFilter((previous) => {
+        const previousIds = previous.sandboxId === activeTaskSandboxId ? previous.ids : [];
+        const ids = typeof nextValue === 'function' ? nextValue(previousIds) : nextValue;
+        return { sandboxId: activeTaskSandboxId, ids };
+      });
+    };
     const [selectedListTaskIds, setSelectedListTaskIds] = useState<string[]>([]);
     // 多选模式：默认关，关闭时任务卡上的勾选方框不渲染，避免跟「完成」圆圈视觉打架
     const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
@@ -12631,9 +13658,11 @@ export default function App() {
       setSelectedListTaskIds([]);
     };
     const [collapsedTaskGroups, setCollapsedTaskGroups] = useState<Partial<Record<TaskExecutionGroupKey, boolean>>>({ done: true });
+    const [collapsedTaskListTimeGroups, setCollapsedTaskListTimeGroups] = useState<Partial<Record<TaskListTimeGroupKey, boolean>>>({});
     const [isBatchBusy, setIsBatchBusy] = useState(false);
     const [hideCompletedInList, setHideCompletedInList] = useState(false);
     const [batchDueDate, setBatchDueDate] = useState('');
+    const batchDueDateInputRef = useRef<HTMLInputElement>(null);
     const [batchEventLineId, setBatchEventLineId] = useState('');
     const [inboxTimeSort, setInboxTimeSort] = useState<TaskTimeSort>('newest');
     const [inboxTimeRangeFilter, setInboxTimeRangeFilter] = useState<TaskTimeRangeFilter>('all');
@@ -12642,6 +13671,26 @@ export default function App() {
     const [taskSearchQuery, setTaskSearchQuery] = useState('');
     const [isTaskModalOpen, setIsTaskModalOpen] = useState(false);
     const [isSmartParseModalOpen, setIsSmartParseModalOpen] = useState(false);
+    const [aiCommandLaunchContext, setAiCommandLaunchContext] = useState<{
+      sandboxId: string;
+      clientId: string;
+      eventLineId: string;
+      workingDocumentIds: string[];
+      sourceSelectionMode: ContextSourceSelectionMode;
+    } | null>(null);
+    useEffect(() => {
+      if (!isSmartParseModalOpen || !aiCommandLaunchContext) return;
+      if (aiCommandLaunchContext.sandboxId === activeTaskSandboxId) return;
+      setIsSmartParseModalOpen(false);
+      setAiCommandLaunchContext(null);
+    }, [activeTaskSandboxId, aiCommandLaunchContext, isSmartParseModalOpen]);
+    const [taskDetailTaskId, setTaskDetailTaskId] = useState<string | null>(null);
+    const [hydratedTaskDetail, setHydratedTaskDetail] = useState<Task | null>(null);
+    const [taskDetailTab, setTaskDetailTab] = useState<TaskDetailTab>('overview');
+    const taskDetailRequestSequenceRef = useRef(0);
+    const taskEditorRequestSequenceRef = useRef(0);
+    const latestTasksRef = useRef(tasks);
+    latestTasksRef.current = tasks;
     const [isDuePickerOpen, setIsDuePickerOpen] = useState(false);
     const [duePickerTab, setDuePickerTab] = useState<'date' | 'time'>('date');
     const [duePickerMonth, setDuePickerMonth] = useState(() => getTodayCalendarState().calendarDate);
@@ -12705,6 +13754,57 @@ export default function App() {
       eventLineId?: string | null;
       closeEditor?: boolean;
     } | null>(null);
+    const [isDeletingTaskRecord, setIsDeletingTaskRecord] = useState(false);
+    const taskDeleteConfirmDialogRef = useRef<HTMLDivElement | null>(null);
+    const taskDeleteCancelButtonRef = useRef<HTMLButtonElement | null>(null);
+    const taskDeleteTriggerRef = useRef<HTMLElement | null>(null);
+    const closeTaskDeleteConfirm = useCallback(() => {
+      if (isDeletingTaskRecord) return;
+      setPendingTaskDelete(null);
+      window.setTimeout(() => taskDeleteTriggerRef.current?.focus(), 0);
+    }, [isDeletingTaskRecord]);
+    useEffect(() => {
+      if (!pendingTaskDelete) return undefined;
+      const frame = window.requestAnimationFrame(() => {
+        taskDeleteCancelButtonRef.current?.focus();
+      });
+      const handleTaskDeleteConfirmKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeTaskDeleteConfirm();
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        const dialog = taskDeleteConfirmDialogRef.current;
+        if (!dialog) return;
+        const focusable = Array.from(
+          dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+        ).filter((element) => !element.hasAttribute('hidden'));
+        if (!focusable.length) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+      document.addEventListener('keydown', handleTaskDeleteConfirmKeyDown, true);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        document.removeEventListener('keydown', handleTaskDeleteConfirmKeyDown, true);
+      };
+    }, [closeTaskDeleteConfirm, pendingTaskDelete]);
     const [isSavingTask, setIsSavingTask] = useState(false);
     const isTaskModalOpenRef = useRef(false);
     const [tagDraft, setTagDraft] = useState({ name: '', scope: defaultTagScope, color: TASK_COLOR_OPTIONS[0] });
@@ -12749,6 +13849,51 @@ export default function App() {
       | { mode: 'bulk'; targets: EventLine[] }
       | null
     >(null);
+    const eventLineConfirmDialogRef = useRef<HTMLDivElement | null>(null);
+    const eventLineConfirmCancelButtonRef = useRef<HTMLButtonElement | null>(null);
+    const eventLineConfirmTriggerRef = useRef<HTMLElement | null>(null);
+    const closeEventLineConfirm = useCallback(() => {
+      if (isDeletingEventLine) return;
+      setEventLineConfirm(null);
+      window.setTimeout(() => eventLineConfirmTriggerRef.current?.focus(), 0);
+    }, [isDeletingEventLine]);
+    useEffect(() => {
+      if (!eventLineConfirm) return undefined;
+      const frame = window.requestAnimationFrame(() => eventLineConfirmCancelButtonRef.current?.focus());
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeEventLineConfirm();
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        const dialog = eventLineConfirmDialogRef.current;
+        if (!dialog) return;
+        const focusable = Array.from(
+          dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+        );
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+      document.addEventListener('keydown', handleKeyDown, true);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        document.removeEventListener('keydown', handleKeyDown, true);
+      };
+    }, [eventLineConfirm, closeEventLineConfirm]);
     // 合并事件线弹窗：step=select 选源；step=confirm 看影响摘要并最终确认
     const [eventLineMergeDialog, setEventLineMergeDialog] = useState<
       | {
@@ -12775,6 +13920,15 @@ export default function App() {
     const [templateEditorInitialData, setTemplateEditorInitialData] = useState<TemplateData | null>(null);
     const [isTemplateListOpen, setIsTemplateListOpen] = useState(false);
     const [templateListEditingModuleId, setTemplateListEditingModuleId] = useState<string | null>(null);
+    const templateListDialogRef = useRef<HTMLDivElement | null>(null);
+    const templateListCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+    const templateListTriggerRef = useRef<HTMLButtonElement | null>(null);
+    const templateListRestoreFocusRef = useRef(true);
+    const [pendingTemplateChainDraft, setPendingTemplateChainDraft] = useState<{
+      selectedStepId: string;
+      selectedStepDurationDays: number;
+      tasks: TemplateTask[];
+    } | null>(null);
     const [taskContextPreview, setTaskContextPreview] = useState<TaskContextPreview | null>(null);
     const [isTaskContextPreviewLoading, setIsTaskContextPreviewLoading] = useState(false);
     const [taskSmartBriefs, setTaskSmartBriefs] = useState<Record<string, TaskSmartBrief>>({});
@@ -12786,6 +13940,7 @@ export default function App() {
     const [isRejectModalOpen, setIsRejectModalOpen] = useState(false);
     const [rejectingTaskIds, setRejectingTaskIds] = useState<string[]>([]);
     const [rejectReason, setRejectReason] = useState('');
+    const [isRejectingTasks, setIsRejectingTasks] = useState(false);
     const [expandedReviewGroupId, setExpandedReviewGroupId] = useState<string | null>(null);
     const [isGeneratingGlobal, setIsGeneratingGlobal] = useState(false);
     const [savingReviewGroupId, setSavingReviewGroupId] = useState<string | null>(null);
@@ -12793,10 +13948,60 @@ export default function App() {
     const [reviewStatusChangingGroupId, setReviewStatusChangingGroupId] = useState<string | null>(null);
 
     useEffect(() => {
+      if (!isTemplateListOpen) return undefined;
+      templateListRestoreFocusRef.current = true;
+      const frame = window.requestAnimationFrame(() => templateListCloseButtonRef.current?.focus());
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          setIsTemplateListOpen(false);
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        const dialog = templateListDialogRef.current;
+        if (!dialog) return;
+        const focusable = Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((element) => element.offsetParent !== null);
+        if (!focusable.length) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+      document.addEventListener('keydown', handleKeyDown, true);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        document.removeEventListener('keydown', handleKeyDown, true);
+        if (templateListRestoreFocusRef.current) {
+          window.setTimeout(() => templateListTriggerRef.current?.focus(), 0);
+        }
+      };
+    }, [isTemplateListOpen]);
+
+    useEffect(() => {
       isTaskModalOpenRef.current = isTaskModalOpen;
     }, [isTaskModalOpen]);
 
     const resetTaskModalTransientState = () => {
+      pendingUnifiedTodoPromotionRef.current = null;
+      pendingStrategicTaskDraftRef.current = null;
       setIsDuePickerOpen(false);
       setDuePickerTab('date');
       setIsMentionMenuOpen(false);
@@ -12810,6 +14015,7 @@ export default function App() {
       setIsSavingTask(false);
       setPendingTaskArchiveText('');
       setPendingTaskAttachments([]);
+      setPendingTemplateChainDraft(null);
       setPendingSmartBriefDraftSource(null);
       setIsTaskEventLineCreateOpen(false);
       setTaskEventLineCreateDraft(buildTaskEventLineCreateDraft());
@@ -12823,8 +14029,10 @@ export default function App() {
       setTaskRecordingError(null);
     };
     const [hidePersonalTasks, setHidePersonalTasks] = useState(false);
+    // 内容域（工作 / 个人成长）和查看视角（本人 / 部门 / 组织）是两条独立轴。
+    // 个人成长只允许本人视角；不能为了简化界面把整条个人记忆链剪掉。
     const [reviewScope, setReviewScope] = useState<'work' | 'personal'>(effectiveTaskSettings.defaultReviewScope);
-    const [activeReviewTab, setActiveReviewTab] = useState<'overview' | 'events' | 'signals'>('events');
+    const [activeReviewTab, setActiveReviewTab] = useState<'overview' | 'events'>('events');
     const defaultReviewPerspective = useMemo(
       () => resolveDefaultReviewPerspectiveForUser(currentSessionUser),
       [currentSessionUser?.departmentId, currentSessionUser?.id, currentSessionUser?.isDepartmentLead, currentSessionUser?.primaryRole],
@@ -12835,32 +14043,19 @@ export default function App() {
     );
     const [reviewPerspective, setReviewPerspective] = useState<ReviewPerspectiveKey>(() => defaultReviewPerspective);
     const [reviewDepartmentId, setReviewDepartmentId] = useState<string>(() => defaultReviewDepartmentId || '');
-    const [reviewDeptDropdownOpen, setReviewDeptDropdownOpen] = useState(false);
-    const [reviewDeptDropdownAnchor, setReviewDeptDropdownAnchor] = useState<{ top: number; left: number } | null>(null);
-    const reviewDeptDropdownRef = useRef<HTMLDivElement>(null);
-    useEffect(() => {
-      if (!reviewDeptDropdownOpen) return;
-      const onDocClick = (e: MouseEvent) => {
-        const target = e.target as HTMLElement | null;
-        // Don't close when clicking the trigger button (it has its own toggle behavior).
-        if (target && target.closest('[data-dept-trigger="1"]')) return;
-        if (!reviewDeptDropdownRef.current) return;
-        if (!reviewDeptDropdownRef.current.contains(e.target as Node)) {
-          setReviewDeptDropdownOpen(false);
-        }
-      };
-      document.addEventListener('mousedown', onDocClick);
-      return () => document.removeEventListener('mousedown', onDocClick);
-    }, [reviewDeptDropdownOpen]);
     const [reviewForm, setReviewForm] = useState<ReviewFormState>(createEmptyReviewForm());
     const [isReviewWeekSwitching, setIsReviewWeekSwitching] = useState(false);
     const reviewRequestDepartmentId = reviewPerspective === 'department' ? reviewDepartmentId || null : null;
+    // “事件复盘”没有组织/部门视角。它始终读取本人负责或已接受协作的任务，
+    // 同时保留本周概览上次选择的管理范围，来回切换标签时互不污染。
+    const reviewDataPerspective: ReviewPerspectiveKey = activeReviewTab === 'events' ? 'mine' : reviewPerspective;
+    const reviewDataDepartmentId = reviewDataPerspective === 'department' ? reviewRequestDepartmentId : null;
     const loadSelectedReviewBlock = (weekLabel?: string | null, options?: { skipAi?: boolean }) => loadReviewBlock(
       resolveSelectedReviewWeekLabel(weekLabel),
       {
         skipAi: options?.skipAi ?? true,
-        perspective: reviewPerspective,
-        departmentId: reviewRequestDepartmentId,
+        perspective: reviewDataPerspective,
+        departmentId: reviewDataDepartmentId,
       },
     );
     const clearWeeklyOverviewRefreshPoll = () => {
@@ -12900,7 +14095,7 @@ export default function App() {
       const targetWeek = resolveSelectedReviewWeekLabel(weekLabel);
       const requestKey = `${targetWeek}:${reviewPerspective}:${reviewRequestDepartmentId || ''}:${options?.force ? 'force' : 'cache'}`;
       if (options?.dedupe !== false && !options?.force && weeklyOverviewRefreshRequestRef.current === requestKey) {
-        return;
+        return null;
       }
       weeklyOverviewRefreshRequestRef.current = requestKey;
       try {
@@ -12916,8 +14111,10 @@ export default function App() {
         } else if (status.status === 'succeeded' && options?.reloadOnDone !== false) {
           await loadSelectedReviewBlock(targetWeek, { skipAi: true });
         }
+        return status;
       } catch (error) {
         console.warn('[weekly-overview] refresh request failed', error);
+        return null;
       }
     };
     useEffect(() => {
@@ -12959,8 +14156,10 @@ export default function App() {
         setReviewScope('work');
       }
       void loadSelectedReviewBlock(selectedReviewWeekLabel, { skipAi: true });
-      void triggerWeeklyOverviewRefresh(selectedReviewWeekLabel, { reloadOnDone: true });
-    }, [activeTab, taskViewMode, reviewPerspective, reviewDepartmentId]);
+      if (activeReviewTab === 'overview') {
+        void triggerWeeklyOverviewRefresh(selectedReviewWeekLabel, { reloadOnDone: true });
+      }
+    }, [activeTab, taskViewMode, activeReviewTab, reviewPerspective, reviewDepartmentId, reviewScope]);
     const syncReviewDirtyTaskIds = (next: Set<string>) => {
       reviewDirtyTaskIdsRef.current = next;
       setReviewDirtyTaskIds(Array.from(next));
@@ -13150,10 +14349,19 @@ export default function App() {
     ]);
 
     useEffect(() => {
-      const shouldClearEventLines = !hasRawAuthenticatedSession
-        || authState.sessionMode !== 'cloud'
-        || isLocalDraftSessionUser(authState.user);
-      if (!shouldClearEventLines) return;
+      // Local mode is an authoritative backend workspace with its own operator
+      // identity.  Clearing its event-line cache merely because there is no
+      // cloud login races the initial GET and makes valid local/archived lines
+      // disappear until a manual refresh.  Only a cloud-mode session whose
+      // cloud identity is missing or has fallen back to the draft placeholder
+      // must be purged.
+      const shouldClearEventLines = authState.sessionMode === 'cloud'
+        && (!hasRawAuthenticatedSession || isLocalDraftSessionUser(authState.user));
+      // Workspace switching temporarily clears/replaces authState while the
+      // target session is being verified.  Treating that transient state as a
+      // logout races the target workspace loader and can erase freshly loaded
+      // event lines after the switch has already succeeded.
+      if (!shouldClearEventLines || loading || workspaceRuntimeBusy) return;
       console.info('[event-lines] clear current workspace cache', {
         sandboxId: eventLineWorkspaceKey,
         sessionMode: authState.sessionMode,
@@ -13163,7 +14371,15 @@ export default function App() {
         ...EMPTY_EVENT_LINE_WORKSPACE_STATE,
       });
       setEventLineProjectFilterId('__all__');
-    }, [authState.sessionMode, authState.user, eventLineWorkspaceKey, hasRawAuthenticatedSession, updateEventLineWorkspaceState]);
+    }, [
+      authState.sessionMode,
+      authState.user,
+      eventLineWorkspaceKey,
+      hasRawAuthenticatedSession,
+      loading,
+      updateEventLineWorkspaceState,
+      workspaceRuntimeBusy,
+    ]);
 
     // 自定义下拉菜单：点击外部关闭
     useEffect(() => {
@@ -13204,7 +14420,8 @@ export default function App() {
         taskInferFingerprintRef.current = '';
         return;
       }
-      const nextPriority = !editingTask.priorityTouched
+      const hasPriorityInferenceInput = Boolean(editingTask.title.trim() || editingTask.desc.trim());
+      const nextPriority = !editingTask.priorityTouched && hasPriorityInferenceInput
         ? inferTaskPriority({
             title: editingTask.title,
             desc: editingTask.desc,
@@ -13436,8 +14653,10 @@ export default function App() {
     }, [latestReview, selectedReviewWeekLabel, reviewForm.weekLabel, workReviewItems, personalReviewItems]);
 
     useEffect(() => {
-      setReviewScope(effectiveTaskSettings.defaultReviewScope);
-    }, [effectiveTaskSettings.defaultReviewScope]);
+      setReviewScope(
+        reviewPerspectiveRequiresWorkScope ? 'work' : effectiveTaskSettings.defaultReviewScope,
+      );
+    }, [effectiveTaskSettings.defaultReviewScope, reviewPerspectiveRequiresWorkScope]);
 
     useEffect(() => {
       if (!isTaskModalOpen) {
@@ -13502,12 +14721,21 @@ export default function App() {
       return true;
     };
 
-    const inboundPendingTasks = tasks.filter((task) => task.status === 'inbox' && !transitioningInboxTaskIds.includes(task.id));
+    const inboundPendingTasks = tasks.filter(
+      (task) => (
+        task.viewerSurfaces
+          ? task.viewerSurfaces.inboxInbound
+          : task.status === 'inbox' && task.viewerInboxStatus !== 'returned'
+      ) && !transitioningInboxTaskIds.includes(task.id),
+    );
     const outboundPendingTasks = tasks.filter(
       (task) => task.status !== 'rejected'
-        && task.status !== 'inbox'
         && !transitioningInboxTaskIds.includes(task.id)
-        && taskWaitsForOthers(task, currentSessionUser?.id),
+        && (
+          task.viewerSurfaces
+            ? task.viewerSurfaces.inboxOutbound
+            : task.status !== 'inbox' && taskWaitsForOthers(task, currentSessionUser?.id)
+        ),
     );
     const inboundNotificationTasks = useMemo(
       () => sortTasksByTimeDirection(
@@ -13531,9 +14759,15 @@ export default function App() {
     );
     const filteredOutboundPendingTasks = useMemo(
       () => sortTasksByTimeDirection(
-        outboundPendingTasks.filter((task) =>
-          taskMatchesTimeRange(task, inboxTimeRangeFilter, inboxCustomStartDate, inboxCustomEndDate)
-        ),
+        outboundPendingTasks.filter((task) => {
+          const ownerStillPending = task.collaborators.some(
+            (item) => (
+              item.isOwner || Boolean(task.ownerId && item.userId === task.ownerId)
+            ) && item.inboxStatus === 'pending',
+          );
+          return ownerStillPending
+            && taskMatchesTimeRange(task, inboxTimeRangeFilter, inboxCustomStartDate, inboxCustomEndDate);
+        }),
         inboxTimeSort,
       ),
       [inboxCustomEndDate, inboxCustomStartDate, inboxTimeRangeFilter, inboxTimeSort, outboundPendingTasks],
@@ -13578,16 +14812,126 @@ export default function App() {
       }
       return null;
     }, [drillTaskViewOverride]);
-    const baseListTasks = tasks.filter((task) => task.status !== 'rejected' && task.status !== 'inbox');
+    const baseListTasks = useMemo(
+      () => tasks.filter((task) => (
+        task.status !== 'rejected'
+        && task.status !== 'inbox'
+        && canDisplayTaskOnSurface(task, 'taskList')
+      )),
+      [tasks],
+    );
+    const baseCalendarTasks = useMemo(() => tasks.filter((task) => {
+      if (task.status === 'rejected') return false;
+      if (!canDisplayTaskOnSurface(task, 'calendar')) return false;
+      if (hidePersonalTasks && task.scopeMode === 'PERSONAL_ONLY') return false;
+      return true;
+    }), [hidePersonalTasks, tasks]);
+    const availableTaskProjects = useMemo(
+      () => dataCenterClients.map((client) => ({ id: client.id, name: client.name })),
+      [dataCenterClients],
+    );
+    const availableTaskProjectIds = useMemo(
+      () => availableTaskProjects.map((project) => project.id),
+      [availableTaskProjects],
+    );
+    const taskProjectNameById = useMemo(
+      () => new Map(availableTaskProjects.map((project) => [project.id, project.name])),
+      [availableTaskProjects],
+    );
+    const availableTaskEventLines = useMemo(
+      () => eventLines
+        .filter((eventLine) => eventLine.status !== 'archived')
+        .map((eventLine) => ({
+          id: eventLine.id,
+          name: eventLine.name,
+          status: eventLine.status,
+          isAvailable: true,
+        })),
+      [eventLines],
+    );
+    const taskEventLineNameById = useMemo(
+      () => new Map(availableTaskEventLines.map((eventLine) => [eventLine.id, eventLine.name])),
+      [availableTaskEventLines],
+    );
+    const taskDetailTask = useMemo(() => {
+      if (!taskDetailTaskId || hydratedTaskDetail?.id !== taskDetailTaskId) return null;
+      const latestSummary = tasks.find((task) => task.id === taskDetailTaskId);
+      if (!latestSummary) return null;
+      return mergeTaskDetailWithLatestSummary(hydratedTaskDetail, latestSummary);
+    }, [hydratedTaskDetail, taskDetailTaskId, tasks]);
+    const taskDetailCanRead = Boolean(taskDetailTask?.viewerCapabilities?.includes('readDetail'));
+    const taskDetailCanEdit = Boolean(taskDetailTask?.viewerCapabilities?.includes('edit'));
+    const taskDetailEventLine = useMemo(() => {
+      const eventLineId = (taskDetailTask?.eventLineId || '').trim();
+      if (!eventLineId) return null;
+      const match = availableTaskEventLines.find((eventLine) => eventLine.id === eventLineId);
+      return match?.name.trim() ? { id: match.id, label: match.name.trim() } : null;
+    }, [availableTaskEventLines, taskDetailTask?.eventLineId]);
+    const openTaskDetail = (task?: Task) => {
+      if (!task) return;
+      if (!task.viewerCapabilities?.includes('readDetail')) {
+        flash('info', '当前账号暂无查看这条任务详情的权限。');
+        return;
+      }
+      taskEditorRequestSequenceRef.current += 1;
+      setIsTaskModalOpen(false);
+      const requestSequence = ++taskDetailRequestSequenceRef.current;
+      setTaskDetailTaskId(task.id);
+      setHydratedTaskDetail(null);
+      setTaskDetailTab('overview');
+      void getTaskDetail(task.id)
+        .then((detail) => {
+          if (requestSequence !== taskDetailRequestSequenceRef.current) return;
+          const latestSummary = latestTasksRef.current.find((item) => item.id === task.id);
+          if (!latestSummary || !detail.viewerCapabilities?.includes('readDetail')) {
+            setTaskDetailTaskId(null);
+            setHydratedTaskDetail(null);
+            flash('info', '这条任务已不可查看，详情窗口已关闭。');
+            return;
+          }
+          setHydratedTaskDetail(detail);
+        })
+        .catch((error) => {
+          if (requestSequence !== taskDetailRequestSequenceRef.current) return;
+          setTaskDetailTaskId(null);
+          setHydratedTaskDetail(null);
+          flash('error', error instanceof Error ? error.message : '任务详情加载失败，请稍后再试。');
+        });
+    };
+    const projectFilteredBaseListTasks = useMemo(
+      () => filterTasksByProjectSelection(baseListTasks, selectedTaskProjectIds, availableTaskProjectIds),
+      [availableTaskProjectIds, baseListTasks, selectedTaskProjectIds],
+    );
+    const taskProjectFilterOptions = useMemo<TaskListProjectOption[]>(() => {
+      const surfaceTasks = taskViewMode === 'calendar' ? baseCalendarTasks : baseListTasks;
+      const options = availableTaskProjects.map((project) => ({
+        id: project.id,
+        label: project.name,
+        count: surfaceTasks.filter((task) => (task.projectContext?.clientId || task.clientId || '').trim() === project.id).length,
+      }));
+      const availableIds = new Set(availableTaskProjectIds);
+      const unlinkedCount = surfaceTasks.filter((task) => !(task.projectContext?.clientId || task.clientId || '').trim()).length;
+      const unmatchedCount = surfaceTasks.filter((task) => {
+        const projectId = (task.projectContext?.clientId || task.clientId || '').trim();
+        return Boolean(projectId) && !availableIds.has(projectId);
+      }).length;
+      if (unlinkedCount > 0) {
+        options.push({ id: TASK_PROJECT_FILTER_UNLINKED, label: '未关联项目', count: unlinkedCount });
+      }
+      if (unmatchedCount > 0) {
+        options.push({ id: TASK_PROJECT_FILTER_UNMATCHED, label: '历史／未匹配项目', count: unmatchedCount });
+      }
+      return options;
+    }, [availableTaskProjectIds, availableTaskProjects, baseCalendarTasks, baseListTasks, taskViewMode]);
     const participationFilteredTasks = baseListTasks.filter((task) => taskMatchesParticipationFilter(task, taskParticipationFilter));
-    const taskBucketCounts = useMemo(
+    const taskBucketCounts = useMemo<TaskListStatusCounts>(
       () => ({
-        doing: participationFilteredTasks.filter((task) => task.status !== 'done').length,
-        done: participationFilteredTasks.filter((task) => task.status === 'done').length,
-        overdue: participationFilteredTasks.filter((task) => isTaskOverdue(task)).length,
-        all: participationFilteredTasks.length,
+        all: projectFilteredBaseListTasks.length,
+        active: filterTasksForStatus(projectFilteredBaseListTasks, { status: 'active' }).length,
+        overdue: filterTasksForStatus(projectFilteredBaseListTasks, { status: 'overdue' }).length,
+        completed: filterTasksForStatus(projectFilteredBaseListTasks, { status: 'completed' }).length,
       }),
-      [participationFilteredTasks],
+      [projectFilteredBaseListTasks],
     );
     const taskParticipationCounts = useMemo(
       () => ({
@@ -13597,13 +14941,12 @@ export default function App() {
       }),
       [baseListTasks],
     );
-    const rawListTasks = sortTasksForListView(
-      participationFilteredTasks.filter((task) => {
-        if (taskListFilter === 'done') return task.status === 'done';
-        if (taskListFilter === 'overdue') return isTaskOverdue(task);
-        if (taskListFilter === 'all') return true;
-        return task.status !== 'done';
-      }).filter((task) => taskMatchesTimeRange(task, taskListTimeRangeFilter, taskListCustomStartDate, taskListCustomEndDate)),
+    const rawListTasks = useMemo(
+      () => sortTasksForListView(filterTasksForStatus(projectFilteredBaseListTasks, {
+        status: taskListFilter,
+        hideCompleted: hideCompletedInList,
+      })),
+      [hideCompletedInList, projectFilteredBaseListTasks, taskListFilter],
     );
     const listTasks = useMemo(() => {
       let filtered = rawListTasks;
@@ -13618,23 +14961,73 @@ export default function App() {
         filtered = filtered.filter((task) =>
           task.title.toLowerCase().includes(q)
           || (task.desc || '').toLowerCase().includes(q)
-          || (task.clientName || '').toLowerCase().includes(q)
+          || (taskProjectNameById.get((task.projectContext?.clientId || task.clientId || '').trim()) || '').toLowerCase().includes(q)
           || (task.eventLineName || '').toLowerCase().includes(q)
           || (task.ownerName || '').toLowerCase().includes(q)
           || (task.note || '').toLowerCase().includes(q)
         );
       }
       return filtered;
-    }, [activeFormalTaskView, rawListTasks, taskSearchQuery]);
-    const visibleListTasks = useMemo(
-      () => (hideCompletedInList ? listTasks.filter((task) => task.status !== 'done') : listTasks),
-      [hideCompletedInList, listTasks],
-    );
-    const includeCompletedInDateGroups = taskListFilter === 'all' && !hideCompletedInList;
+    }, [activeFormalTaskView, rawListTasks, taskProjectNameById, taskSearchQuery]);
+    const visibleListTasks = listTasks;
     const executionTaskGroups = useMemo(
-      () => buildExecutionTaskGroups(visibleListTasks, currentSessionUser?.id, { includeCompletedInDateGroups }),
-      [currentSessionUser?.id, includeCompletedInDateGroups, visibleListTasks],
+      () => buildExecutionTaskGroups(visibleListTasks, currentSessionUser?.id, {
+        includeCompletedInDateGroups: taskListFilter === 'all' && !hideCompletedInList,
+      }),
+      [currentSessionUser?.id, hideCompletedInList, taskListFilter, visibleListTasks],
     );
+    const taskListPresentationGroups = useMemo<TaskListGroupPresentation[]>(() => {
+      const hints: Record<TaskListTimeGroupKey, string> = {
+        earlier: '本周以前的任务',
+        thisWeek: '本周计划或本周完成的任务',
+        later: '下周及之后',
+        undated: '尚未设置执行日期',
+      };
+      const now = new Date();
+      return groupTasksByTime(visibleListTasks, now).map((group) => ({
+        id: group.key,
+        label: group.label,
+        hint: hints[group.key],
+        tasks: group.tasks.map((task): TaskListCardPresentation => {
+          const card = buildTaskListCardModel(task, now, availableTaskProjects, availableTaskEventLines);
+          const eventLineName = card.eventLine?.id
+            ? taskEventLineNameById.get(card.eventLine.id) || null
+            : null;
+          const scheduleLabel = card.time
+            ? [card.time.dateLabel, card.time.timeLabel].filter(Boolean).join(' · ')
+            : '';
+          return {
+            id: card.id,
+            title: card.title,
+            completed: card.completion === 'completed',
+            priority: card.priority,
+            isOverdue: card.isOverdue,
+            schedule: card.time ? {
+              label: scheduleLabel,
+              dateTime: card.time.timeLabel
+                ? `${card.time.dateLabel}T${card.time.timeLabel.split('-')[0]}`
+                : card.time.dateLabel,
+              ariaLabel: `${card.time.kind === 'scheduled' ? '任务时间' : '截止时间'} ${scheduleLabel}`,
+            } : null,
+            owner: card.owner ? {
+              id: card.owner.id || `owner-${card.id}`,
+              label: card.owner.name,
+            } : null,
+            collaborators: card.collaborators.map((person, index) => ({
+              id: person.id || `collaborator-${card.id}-${index}`,
+              label: person.name,
+            })),
+            project: card.project ? { id: card.project.id || '', label: card.project.name } : null,
+            eventLine: card.eventLine && eventLineName
+              ? { id: card.eventLine.id || '', label: eventLineName }
+              : null,
+            canReadDetail: card.canReadDetail,
+            canToggleCompletion: taskCanToggleCompletion(task, currentSessionUser?.id),
+            completionPending: updatingTaskStatusIds.includes(task.id),
+          };
+        }),
+      }));
+    }, [availableTaskEventLines, availableTaskProjects, currentSessionUser?.id, taskEventLineNameById, updatingTaskStatusIds, visibleListTasks]);
     const selectedListTasks = useMemo(() => {
       const selectedIds = new Set(selectedListTaskIds);
       return listTasks.filter((task) => selectedIds.has(task.id));
@@ -13642,14 +15035,24 @@ export default function App() {
     const visibleListTaskIds = useMemo(() => new Set(visibleListTasks.map((task) => task.id)), [visibleListTasks]);
     const isAllVisibleListTasksSelected = visibleListTasks.length > 0 && visibleListTasks.every((task) => selectedListTaskIds.includes(task.id));
     useEffect(() => {
-      // visibleListTaskIds 的上游(rawListTasks)未 memo,每次渲染都是新引用,本 effect 每渲染必跑;
-      // 无剔除时必须返回同一 prev 引用让 React bail,否则 setState 新数组会自触发重渲染死循环。
+      // 筛选切换后只保留仍可见的选择；无剔除时返回原引用，避免无意义重渲染。
       setSelectedListTaskIds((prev) => {
         if (prev.length === 0) return prev;
         const next = prev.filter((id) => visibleListTaskIds.has(id));
         return next.length === prev.length ? prev : next;
       });
     }, [visibleListTaskIds]);
+    useEffect(() => {
+      if (taskListFilter === 'all' || !hideCompletedInList) return;
+      setHideCompletedInList(false);
+    }, [hideCompletedInList, taskListFilter]);
+    useEffect(() => {
+      const availableFilterIds = new Set(taskProjectFilterOptions.map((option) => option.id));
+      setSelectedTaskProjectIds((previous) => {
+        const next = previous.filter((id) => availableFilterIds.has(id));
+        return next.length === previous.length ? previous : next;
+      });
+    }, [taskProjectFilterOptions]);
     useEffect(() => {
       const availableIds = new Set(actionableInboxTasks.map((task) => task.id));
       setSelectedInboxIds((prev) => {
@@ -13676,18 +15079,17 @@ export default function App() {
         cancelled = true;
       };
     }, [listTasks, loadProjectStructureForClient, projectStructureCache, taskViewMode, workspace?.client.id]);
-    const baseCalendarTasks = tasks.filter((task) => {
-      if (task.status === 'rejected') return false;
-      if (hidePersonalTasks && task.scopeMode === 'PERSONAL_ONLY') return false;
-      return true;
-    });
+    const projectFilteredCalendarTasks = useMemo(
+      () => filterTasksByProjectSelection(baseCalendarTasks, selectedTaskProjectIds, availableTaskProjectIds),
+      [availableTaskProjectIds, baseCalendarTasks, selectedTaskProjectIds],
+    );
     const calendarTasks = useMemo(() => {
-      if (!activeFormalTaskView) return baseCalendarTasks;
+      if (!activeFormalTaskView) return projectFilteredCalendarTasks;
       return sortTasksByFormalView(
-        baseCalendarTasks.filter((task) => taskMatchesFormalView(task, activeFormalTaskView)),
+        projectFilteredCalendarTasks.filter((task) => taskMatchesFormalView(task, activeFormalTaskView)),
         activeFormalTaskView,
       );
-    }, [activeFormalTaskView, baseCalendarTasks]);
+    }, [activeFormalTaskView, projectFilteredCalendarTasks]);
     const isAllSelected = actionableInboxTasks.length > 0 && selectedInboxIds.length === actionableInboxTasks.length;
 
     const tasksById = new Map(tasks.map((task) => [task.id, task]));
@@ -13714,6 +15116,8 @@ export default function App() {
     const workReviewRows = buildReviewRows(workReviewItems);
     const personalReviewRows = buildReviewRows(personalReviewItems);
     const activeReviewRows = reviewScope === 'work' ? workReviewRows : personalReviewRows;
+    const completedReviewCount = activeReviewRows.filter((row) => Boolean(row.reviewedAt)).length;
+    const pendingReviewCount = Math.max(0, activeReviewRows.length - completedReviewCount);
     const workReviewGroups = buildReviewGroups(workReviewRows);
     const personalReviewGroups = buildReviewGroups(personalReviewRows);
     const activeReviewGroups = reviewScope === 'work' ? workReviewGroups : personalReviewGroups;
@@ -13721,15 +15125,19 @@ export default function App() {
       ? buildReviewEventCardViews(reviewDashboard?.weeklyEventReviewCards, activeReviewRows)
       : [];
     const shouldUseEventReviewCards = reviewScope === 'work' && activeEventReviewCards.length > 0;
-    const fallbackWeeklyOverview = buildWeeklyOverviewModel(activeReviewRows, reviewScope);
+    const fallbackWeeklyOverview = buildWeeklyOverviewModel(activeReviewRows, reviewDataPerspective);
     const activeWeeklyOverview = reviewScope === 'work'
       ? buildWeeklyOverviewModelFromBackendCards(reviewDashboard?.weeklyMainlineCards, fallbackWeeklyOverview)
       : fallbackWeeklyOverview;
     const weeklyOverviewIsAi = reviewDashboard?.weeklyMainlineCards?.generatedBy === 'ai'
       && (reviewDashboard.weeklyMainlineCards.mainlines?.length || 0) > 0;
-    const weeklyOverviewIsRefreshing = weeklyOverviewRefreshStatus?.status === 'running';
-    const weeklyOverviewMaterialPackEmpty = weeklyOverviewRefreshStatus?.status === 'failed'
-      && weeklyOverviewRefreshStatus.failureReason === 'material_pack_empty';
+    const effectiveWeeklyOverviewRefreshStatus = weeklyOverviewRefreshStatus
+      ?? reviewDashboard?.weeklyOverviewGenerationStatus
+      ?? null;
+    const weeklyOverviewIsRefreshing = effectiveWeeklyOverviewRefreshStatus?.status === 'running';
+    const weeklyOverviewHasFailed = effectiveWeeklyOverviewRefreshStatus?.status === 'failed';
+    const weeklyOverviewMaterialPackEmpty = weeklyOverviewHasFailed
+      && effectiveWeeklyOverviewRefreshStatus.failureReason === 'material_pack_empty';
     useEffect(() => {
       if (!expandedReviewGroupId) return;
       const activeReviewModuleIds = shouldUseEventReviewCards
@@ -13757,13 +15165,6 @@ export default function App() {
     const taskClientOptions = taskClientOptionsPool
       .map((client) => ({ id: client.id, name: client.name, label: client.name, alias: client.alias }))
       .sort((left, right) => left.label.localeCompare(right.label, 'zh-CN'));
-    const clientColorById = useMemo(
-      () =>
-        Object.fromEntries(
-          clients.map((client) => [client.id, (client.color || '').trim() || '#5B7BFE']),
-        ),
-      [clients],
-    );
     const selectedTaskClientLabel = taskClientOptions.find((item) => item.id === editingTask.clientId)?.label || '';
     const applyClientInferenceToDraft = (title: string, desc: string, prev: TaskEditorState) => {
       if (prev.clientTouched || prev.scopeMode === 'PERSONAL_ONLY') return null;
@@ -13800,14 +15201,15 @@ export default function App() {
     // 每渲染空跑并 setEditingTask → Maximum update depth。memo 化稳定引用从源头断循环。
     const activeProjectStructure = useMemo(
       () =>
-        effectiveTaskClientId && effectiveTaskClientId === workspace?.client.id
-          ? {
-              modules: workspace?.projectModules || [],
-              flows: workspace?.projectFlows || [],
-            }
-          : (effectiveTaskClientId
-            ? projectStructureCache[effectiveTaskClientId] || { modules: [], flows: [] }
-            : { modules: [], flows: [] }),
+        effectiveTaskClientId
+          ? projectStructureCache[effectiveTaskClientId]
+            || (effectiveTaskClientId === workspace?.client.id
+              ? {
+                  modules: workspace?.projectModules || [],
+                  flows: workspace?.projectFlows || [],
+                }
+              : { modules: [], flows: [] })
+          : { modules: [], flows: [] },
       [effectiveTaskClientId, workspace, projectStructureCache],
     );
     const taskProjectModuleOptions = activeProjectStructure.modules;
@@ -13915,7 +15317,8 @@ export default function App() {
         id: `pending-${file.name}-${file.size}-${file.lastModified}-${index}`,
         title: file.name,
         pending: true,
-        path: '',
+        clientId: '',
+        documentId: '',
         pendingIndex: index,
       })),
       [pendingTaskAttachments],
@@ -13926,7 +15329,8 @@ export default function App() {
           id: attachment.id,
           title: attachment.title,
           pending: false,
-          path: attachment.path || '',
+          clientId: attachment.clientId || '',
+          documentId: attachment.documentId || '',
           pendingIndex: -1,
         }))),
         ...pendingTaskAttachmentChips,
@@ -13934,35 +15338,51 @@ export default function App() {
       [editingTaskRecord?.attachments, pendingTaskAttachmentChips],
     );
 
-    const handleDeleteAttachmentChip = async (chip: { id: string; title: string; pending: boolean; pendingIndex: number }) => {
+    const handleDeleteAttachmentChip = (
+      chip: { id: string; title: string; pending: boolean; pendingIndex: number },
+      trigger: HTMLElement,
+    ) => {
       if (!guardWorkspaceWrite('删除任务附件')) return;
-      const confirmed = window.confirm(`确认删除附件「${chip.title}」？`);
-      if (!confirmed) return;
-      if (chip.pending) {
-        setPendingTaskAttachments((prev) => prev.filter((_, idx) => idx !== chip.pendingIndex));
-        return;
-      }
-      if (!editingTask.id) return;
-      try {
-        await deleteTaskAttachment(editingTask.id, chip.id, true);
-        await loadTaskBlock();
-        flash('success', `已删除附件「${chip.title}」`);
-      } catch (error) {
-        flash('error', error instanceof Error ? error.message : '删除附件失败');
-      }
+      if (!chip.pending && !editingTask.id) return;
+      attachmentDeleteTriggerRef.current = trigger;
+      setAttachmentDeleteConfirm({
+        taskId: editingTask.id || '',
+        attachmentId: chip.id,
+        title: chip.title,
+        syncKnowledge: !chip.pending,
+        pending: chip.pending,
+        onConfirmPending: chip.pending
+          ? () => setPendingTaskAttachments((prev) => prev.filter((_, idx) => idx !== chip.pendingIndex))
+          : undefined,
+      });
     };
 
-    const handleOpenAttachmentChip = (chip: { title: string; pending: boolean; path: string }) => {
+    const handleOpenAttachmentChip = async (chip: { title: string; pending: boolean; clientId: string; documentId: string }) => {
       if (chip.pending) {
         flash('info', '附件保存后才能打开');
         return;
       }
-      if (!chip.path) {
-        flash('error', '附件没有本地路径，无法打开');
+      const attachmentClientId = String(chip.clientId || currentClientId || '').trim();
+      if (!attachmentClientId || !chip.documentId) {
+        flash('error', '附件缺少客户或文档稳定编号，已禁止按旧路径打开');
         return;
       }
-      void openPathBridge(chip.path).then((opened) => {
-        if (!opened) flash('error', '附件不存在或当前无法打开');
+      try {
+        await openAuthoritativeDocumentById({
+          clientId: attachmentClientId,
+          documentId: chip.documentId,
+          purpose: 'original_open',
+        });
+      } catch (error) {
+        flash('error', error instanceof Error ? error.message : '附件权威状态核验失败，已阻止打开');
+      }
+    };
+    const handleOpenTaskDetailAttachment = (attachment: TaskAttachmentRecord) => {
+      handleOpenAttachmentChip({
+        title: attachment.title,
+        pending: false,
+        clientId: attachment.clientId || '',
+        documentId: attachment.documentId || '',
       });
     };
     const selectedEventLineSummary = sortedEventLines.find((item) => item.id === editingTask.eventLineId) || null;
@@ -14386,9 +15806,11 @@ export default function App() {
           currentBlocker: taskEventLineCreateDraft.currentBlocker.trim() || null,
           nextStep: taskEventLineCreateDraft.nextStep.trim() || null,
           recentDecision: taskEventLineCreateDraft.recentDecision.trim() || null,
-          ownerId: currentSessionUser?.id || null,
+          ownerId: taskWriteSessionUser?.id || null,
           primaryClientId: editingTask.clientId || null,
-          participantIds: editingTask.collaborators.map((item) => item.id),
+          participantIds: editingTask.collaborators
+            .filter((item) => item.id !== LOCAL_DRAFT_SESSION_USER.id)
+            .map((item) => item.id),
         });
         setEventLines((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
         setEditingTask((prev) => ({
@@ -14409,7 +15831,7 @@ export default function App() {
 
     const handleEditEventLineFromTask = () => {
       if (!selectedEventLineSummary) return;
-      void openEventLineDetail(selectedEventLineSummary.id);
+      void openEventLineDetail(selectedEventLineSummary.id, { clarify: true });
     };
 
     const handleCloseEventLine = async (targetEventLine: EventLine) => {
@@ -14453,6 +15875,9 @@ export default function App() {
     const handleDeleteEventLine = (targetEventLine: EventLine) => {
       if (!guardWorkspaceWrite('删除事件线')) return;
       if (isDeletingEventLine) return;
+      eventLineConfirmTriggerRef.current = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
       setEventLineConfirm({ mode: 'single', target: targetEventLine });
     };
 
@@ -14548,6 +15973,9 @@ export default function App() {
         flash('info', '当前筛选范围内没有可清理的空事件线。');
         return;
       }
+      eventLineConfirmTriggerRef.current = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
       setEventLineConfirm({ mode: 'bulk', targets });
     };
 
@@ -14819,7 +16247,7 @@ export default function App() {
       return {
         ...(existingTask || {
           status: 'doing' as const,
-          creatorId: currentSessionUser?.id || null,
+          creatorId: taskWriteSessionUser?.id || null,
           creatorName: currentOperatorName,
           sourceType: 'manual',
           sourceId: null,
@@ -15070,6 +16498,13 @@ export default function App() {
       const smartBriefSourceSnapshot = pendingSmartBriefDraftSource
         ? { ...pendingSmartBriefDraftSource }
         : null;
+      const templateChainSnapshot = pendingTemplateChainDraft
+        ? {
+            selectedStepId: pendingTemplateChainDraft.selectedStepId,
+            selectedStepDurationDays: pendingTemplateChainDraft.selectedStepDurationDays,
+            tasks: pendingTemplateChainDraft.tasks.map((item) => ({ ...item })),
+          }
+        : null;
       if (archiveTextSnapshot && editingTask.scopeMode === 'PERSONAL_ONLY') {
         flash('error', '个人日程不会同步到客户工作台，请切回协作任务后再归档文字。');
         return;
@@ -15118,8 +16553,18 @@ export default function App() {
         }
         return resolveDefaultListId('org') || editingTask.listId;
       })();
-      const ownerId = ownerCollaborator?.id || currentSessionUser?.id || null;
-      const ownerName = ownerCollaborator?.fullName || currentOperatorName;
+      const writableCollaborators = editingTask.collaborators.filter(
+        (item) => item.id !== LOCAL_DRAFT_SESSION_USER.id,
+      );
+      const writableOwner = writableCollaborators[0] || null;
+      const ownerId = writableOwner?.id || taskWriteSessionUser?.id || null;
+      const ownerName = writableOwner?.fullName || taskWriteSessionUser?.fullName || currentOperatorName;
+      const unifiedTodoPromotionSnapshot = editingTask.id
+        ? null
+        : pendingUnifiedTodoPromotionRef.current;
+      const strategicTaskDraftSnapshot = editingTask.id
+        ? null
+        : pendingStrategicTaskDraftRef.current;
       const payload: TaskMutationPayload = {
         scopeMode: editingTask.scopeMode,
         title: editingTask.title.trim(),
@@ -15139,13 +16584,18 @@ export default function App() {
         ddl: resolvedDdl,
         ownerId,
         ownerName,
-        collaboratorIds: editingTask.collaborators.map((item) => item.id),
+        collaboratorIds: writableCollaborators.map((item) => item.id),
         tagIds: [...editingTask.tagIds],
+        sourceType: unifiedTodoPromotionSnapshot?.sourceType
+          || (strategicTaskDraftSnapshot?.thoughtId ? 'strategic_thought' : 'manual'),
+        sourceId: unifiedTodoPromotionSnapshot?.sourceId
+          || strategicTaskDraftSnapshot?.thoughtId
+          || null,
       };
       const draftSnapshot: TaskEditorState = {
         ...editingTask,
         tagIds: [...editingTask.tagIds],
-        collaborators: editingTask.collaborators.map((item: MentionCandidate) => ({ ...item })),
+        collaborators: writableCollaborators.map((item: MentionCandidate) => ({ ...item })),
       };
       const existingTaskSnapshot = editingTask.id ? tasks.find((item: Task) => item.id === editingTask.id) || null : null;
       const resolvedList = activeTaskLists.find((item: TaskList) => item.id === resolvedListId)
@@ -15199,12 +16649,115 @@ export default function App() {
             ? await updateTaskWithOverlay(existingTaskSnapshot, payload, { sandboxId: saveSandboxId })
             : draftSnapshot.id
               ? await updateTask(draftSnapshot.id, payload, { sandboxId: saveSandboxId })
-              : await createTask(payload, { sandboxId: saveSandboxId });
+              : await createTask(payload, {
+                sandboxId: saveSandboxId,
+                idempotencyKey: unifiedTodoPromotionSnapshot
+                  ? `unified-todo:${unifiedTodoPromotionSnapshot.clientId}:${unifiedTodoPromotionSnapshot.sourceType}:${unifiedTodoPromotionSnapshot.sourceId}`
+                  : strategicTaskDraftSnapshot?.thoughtId
+                    ? `strategic-thought:${strategicTaskDraftSnapshot.clientId || 'workspace'}:${strategicTaskDraftSnapshot.thoughtId}`
+                    : null,
+              });
+          let templateChainCreatedCount = 0;
+          let templateChainError: unknown = null;
+          let suggestionHistoryError: unknown = null;
+          let strategicThoughtReceiptError: unknown = null;
+          if (!draftSnapshot.id && unifiedTodoPromotionSnapshot?.suggestionFingerprint) {
+            try {
+              const receipt = await logSuggestionAction(
+                unifiedTodoPromotionSnapshot.clientId,
+                {
+                  fingerprint: unifiedTodoPromotionSnapshot.suggestionFingerprint,
+                  action: 'promoted',
+                  actor: unifiedTodoPromotionSnapshot.suggestionActor,
+                  suggestionText: unifiedTodoPromotionSnapshot.suggestionText,
+                  sourceDocTitle: '下一步要做什么',
+                  sourceDocId: unifiedTodoPromotionSnapshot.sourceId,
+                },
+              );
+              if (receipt.action !== 'promoted') {
+                throw new Error(`推荐当前终态为 ${receipt.action}`);
+              }
+            } catch (error) {
+              suggestionHistoryError = error;
+              console.warn('[next-step-promotion] task saved but history receipt failed', error);
+            }
+          }
+          if (!draftSnapshot.id && strategicTaskDraftSnapshot?.thoughtId) {
+            try {
+              await reviewStrategicThought(strategicTaskDraftSnapshot.thoughtId, {
+                action: 'mark_task_created',
+                taskId: savedTask.id,
+                note: `已转为任务：${savedTask.title || draftSnapshot.title}`,
+                createJudgment: false,
+              });
+            } catch (error) {
+              strategicThoughtReceiptError = error;
+              console.warn('[strategic-thought-promotion] task saved but review receipt failed', error);
+            }
+          }
           const saveWorkspaceStillVisible = !saveSandboxId || saveSandboxId === currentTaskSandboxId();
           upsertLocalTask(savedTask, draftSnapshot.id ? draftSnapshot.id : optimisticTaskId, {
             sandboxId: saveSandboxId,
             updateVisibleState: saveWorkspaceStillVisible,
           });
+
+          if (templateChainSnapshot?.tasks.length) {
+            const parsedBaseDate = parseTaskDateValue(draftSnapshot.dueDate);
+            const baseDate = parsedBaseDate || new Date();
+            let previousEndDate = new Date(baseDate);
+            previousEndDate.setDate(
+              previousEndDate.getDate() + Math.ceil(templateChainSnapshot.selectedStepDurationDays) - 1,
+            );
+            for (const nextStep of templateChainSnapshot.tasks) {
+              const delayDays = nextStep.daysAfterPrevious ?? nextStep.relativeDays ?? 0;
+              const durationDays = nextStep.durationDays
+                ?? (nextStep.durationMinutes ? nextStep.durationMinutes / 480 : 1);
+              const startDate = new Date(previousEndDate);
+              startDate.setDate(startDate.getDate() + delayDays);
+              const dueDate = formatDateInputValue(startDate);
+              const assigneeName = nextStep.ownerName || ownerName;
+              const assigneeId = assigneeName === taskWriteSessionUser?.fullName
+                ? taskWriteSessionUser.id
+                : ownerId;
+              try {
+                await createTask({
+                  scopeMode: draftSnapshot.scopeMode,
+                  title: nextStep.title,
+                  desc: nextStep.description || '',
+                  priority: nextStep.priority || 'normal',
+                  listId: resolvedListId,
+                  deadlineAt: dueDate,
+                  scheduledStartAt: null,
+                  scheduledEndAt: null,
+                  dueDate,
+                  startDate: null,
+                  durationMinutes: Math.max(30, Math.round(durationDays * 480)),
+                  clientId: isEditingTaskPersonal ? null : (savedTask.clientId || draftSnapshot.clientId || null),
+                  eventLineId: isEditingTaskPersonal ? null : (savedTask.eventLineId || draftSnapshot.eventLineId || null),
+                  projectModuleId: isEditingTaskPersonal ? null : (draftSnapshot.projectModuleId || null),
+                  projectFlowId: null,
+                  ddl: dueDate.replace(/-/g, '/'),
+                  ownerId: assigneeId,
+                  ownerName: assigneeName,
+                  collaboratorIds: assigneeId ? [assigneeId] : [],
+                  tagIds: [],
+                  sourceType: 'manual',
+                  sourceId: null,
+                }, {
+                  sandboxId: saveSandboxId,
+                  idempotencyKey: `task-template-chain:${savedTask.id}:${nextStep.id}`,
+                });
+                templateChainCreatedCount += 1;
+              } catch (error) {
+                templateChainError = error;
+                break;
+              }
+              const endDate = new Date(startDate);
+              endDate.setDate(endDate.getDate() + Math.ceil(durationDays) - 1);
+              previousEndDate = endDate;
+            }
+          }
+
           if (!saveWorkspaceStillVisible) {
             return;
           }
@@ -15239,11 +16792,13 @@ export default function App() {
                   departmentPlanItemId: draftSnapshot.planLinkPlanItemId,
                   focusItemId: null,
                 });
+                setPlanWorkshopTaskRefreshRevision((revision) => revision + 1);
               } else if (draftSnapshot.planLinkSource === 'none') {
                 await patchTaskPlanLink(savedTask.id, {
                   departmentPlanItemId: null,
                   focusItemId: null,
                 });
+                setPlanWorkshopTaskRefreshRevision((revision) => revision + 1);
               }
             } catch (error) {
               // 之前是 console.warn 静默吞错——cloud_backend 挂了时用户看到任务成功保存，
@@ -15337,23 +16892,49 @@ export default function App() {
 
           if (saveWorkspaceStillVisible) {
             void loadTaskBlock();
+            // 周复盘是从后端按“当前周 + 本人 + 当前沙箱”重新投影的权威视图。
+            // 任务保存成功后不能只更新任务列表，否则已经打开过的成长复盘会继续显示旧缓存。
+            if (reviewDashboard !== null || taskViewMode === 'review') {
+              void loadSelectedReviewBlock(selectedReviewWeekLabel, { skipAi: true });
+            }
           }
           if ((savedTask?.eventLineId || draftSnapshot.eventLineId) && activeEventLine?.eventLine.id === (savedTask?.eventLineId || draftSnapshot.eventLineId)) {
             void openEventLineDetail(savedTask?.eventLineId || draftSnapshot.eventLineId);
           }
-          flash(
-            'success',
-            archiveTextSnapshot || pendingTaskAttachmentsSnapshot.length
-              ? `任务已保存，${
-                [
-                  archiveTextSnapshot ? '文字' : '',
-                  pendingTaskAttachmentsSnapshot.length ? `${pendingTaskAttachmentsSnapshot.length} 个附件` : '',
-                ].filter(Boolean).join('和')
-              }已归档到客户工作台。`
-              : draftSnapshot.id
-                ? '任务已更新'
-                : '任务已创建',
-          );
+          const sourceReceiptError = suggestionHistoryError || strategicThoughtReceiptError;
+          if (templateChainError) {
+            flash(
+              'error',
+              `主任务已保存，已创建 ${templateChainCreatedCount} 个后续步骤，但模板链未完整创建：${
+                templateChainError instanceof Error ? templateChainError.message : '请重新打开主任务后重试'
+              }。已完成步骤使用稳定幂等键，不会因重试而重复。`,
+            );
+          } else if (sourceReceiptError) {
+            flash(
+              'error',
+              `任务已创建，但来源回执未保存：${
+                sourceReceiptError instanceof Error
+                  ? sourceReceiptError.message
+                  : '请刷新后确认'
+              }。任务本身不会重复创建。`,
+            );
+          } else {
+            flash(
+              'success',
+              archiveTextSnapshot || pendingTaskAttachmentsSnapshot.length
+                ? `任务已保存，${
+                  [
+                    archiveTextSnapshot ? '文字' : '',
+                    pendingTaskAttachmentsSnapshot.length ? `${pendingTaskAttachmentsSnapshot.length} 个附件` : '',
+                  ].filter(Boolean).join('和')
+                }已归档到客户工作台。`
+                : draftSnapshot.id
+                  ? '任务已更新'
+                  : templateChainCreatedCount
+                    ? `任务已创建，并从模板创建 ${templateChainCreatedCount} 个后续任务`
+                    : '任务已创建',
+            );
+          }
         } catch (error) {
           // Local-first: backend saves to local DB first, so failures are rare.
           // If create fails, remove the optimistic draft so it cannot be edited as a real task.
@@ -15369,6 +16950,7 @@ export default function App() {
               setEditingTask(draftSnapshot);
               setPendingTaskArchiveText(archiveTextSnapshot);
               setPendingTaskAttachments(pendingTaskAttachmentsSnapshot);
+              setPendingTemplateChainDraft(templateChainSnapshot);
               setPendingSmartBriefDraftSource(smartBriefSourceSnapshot);
               setIsTaskModalOpen(true);
             }
@@ -15386,6 +16968,7 @@ export default function App() {
               setEditingTask(draftSnapshot);
               setPendingTaskArchiveText(archiveTextSnapshot);
               setPendingTaskAttachments(pendingTaskAttachmentsSnapshot);
+              setPendingTemplateChainDraft(templateChainSnapshot);
               setPendingSmartBriefDraftSource(smartBriefSourceSnapshot);
               setIsTaskModalOpen(true);
             }
@@ -15404,7 +16987,17 @@ export default function App() {
 	      task: { id: string; title: string; clientId?: string | null; eventLineId?: string | null },
 	      options?: { closeEditor?: boolean },
 	    ) => {
-	      void handleDeleteTaskRecord(task, options);
+	      if (isDeletingTaskRecord) return;
+	      taskDeleteTriggerRef.current = document.activeElement instanceof HTMLElement
+	        ? document.activeElement
+	        : null;
+	      setPendingTaskDelete({
+	        id: task.id,
+	        title: task.title,
+	        clientId: task.clientId || null,
+	        eventLineId: task.eventLineId || null,
+	        closeEditor: options?.closeEditor,
+	      });
 	    };
 
 	    const handleDeleteTaskRecord = async (
@@ -15412,38 +17005,41 @@ export default function App() {
 	      options?: { closeEditor?: boolean },
 	    ) => {
 	      if (!guardWorkspaceWrite('删除任务')) return;
-	      if (options?.closeEditor || editingTask.id === task.id) {
-	        closeTaskModal('delete-started');
-	        resetTaskDraft();
-	      }
+	      if (isDeletingTaskRecord) return;
 	      const deletedId = task.id;
-	      // P0 fix: 快照前一份, 删除失败时回滚 UI (之前 catch{} 吞错, 用户看不到任何反馈)
-	      const previousTaskSnapshot = tasks.find((t) => t.id === deletedId);
-	      setTasks((prev) => prev.filter((t) => t.id !== deletedId));
-	      flash('success', '任务已删除');
-	      void (async () => {
-	        try {
-	          await deleteTask(deletedId);
-	          await new Promise((resolve) => window.setTimeout(resolve, 2000));
-	          await loadTaskBlock();
-	          setTasks((prev) => prev.filter((t) => t.id !== deletedId));
-	          void loadSelectedReviewBlock();
-	          void refreshWorkspace(task.clientId || undefined);
-	          if (task.eventLineId && activeEventLine?.eventLine.id === task.eventLineId) void openEventLineDetail(task.eventLineId);
-	        } catch (err) {
-	          // P0 fix: 删除失败 → 回滚 UI + 显式提示, 防止"幽灵复活" (刷新后任务又回来)
-	          if (previousTaskSnapshot) {
-	            setTasks((prev) => (prev.some((t) => t.id === deletedId) ? prev : [...prev, previousTaskSnapshot]));
-	          }
-	          flash('error', `删除失败: ${err instanceof Error ? err.message : String(err)}, 任务已恢复显示`);
+	      setIsDeletingTaskRecord(true);
+	      try {
+	        const result = await deleteTask(deletedId);
+	        if (!result.deleted) {
+	          throw new Error('服务器未确认任务删除');
 	        }
-	      })();
+	        if (options?.closeEditor || editingTask.id === task.id) {
+	          closeTaskModal('delete-confirmed');
+	          resetTaskDraft();
+	        }
+	        setTasks((prev) => prev.filter((item) => item.id !== deletedId));
+	        setPendingTaskDelete(null);
+	        flash('success', '任务已删除');
+	        await loadTaskBlock().catch((error) => {
+	          console.warn('[task-delete] refresh failed after confirmed deletion', error);
+	        });
+	        setTasks((prev) => prev.filter((item) => item.id !== deletedId));
+	        void loadSelectedReviewBlock();
+	        void refreshWorkspace(task.clientId || undefined);
+	        if (task.eventLineId && activeEventLine?.eventLine.id === task.eventLineId) void openEventLineDetail(task.eventLineId);
+	      } catch (err) {
+	        // Keep both the confirmation and any editor draft open until the
+	        // server has durably acknowledged deletion.  A failed DELETE must
+	        // never flash success or temporarily remove the task.
+	        flash('error', `删除失败：${err instanceof Error ? err.message : String(err)}。任务仍保留，可直接重试。`);
+	      } finally {
+	        setIsDeletingTaskRecord(false);
+	      }
 	    };
 
 	    const confirmDeleteTaskRecord = async () => {
-	      if (!pendingTaskDelete) return;
+	      if (!pendingTaskDelete || isDeletingTaskRecord) return;
 	      const payload = pendingTaskDelete;
-	      setPendingTaskDelete(null);
 	      await handleDeleteTaskRecord(
 	        {
 	          id: payload.id,
@@ -15478,12 +17074,15 @@ export default function App() {
           structuredNote,
         }];
       });
+      // Cloud dashboards expose task-note rollups through legacy free-note
+      // fields. They are derived display text, not editable user input.
+      const reuseLegacyReviewNotes = taskEntries.length === 0;
       return {
         weekLabel: reviewForm.weekLabel || currentWeekLabel(),
         taskEntries,
-        workFreeNote: draftOverride?.workFreeNote ?? latestReview?.workFreeNote ?? '',
-        personalGrowthNote: draftOverride?.personalGrowthNote ?? latestReview?.personalGrowthNote ?? '',
-        personalPrivateNote: draftOverride?.personalPrivateNote ?? latestReview?.personalPrivateNote ?? '',
+        workFreeNote: draftOverride?.workFreeNote ?? (reuseLegacyReviewNotes ? latestReview?.workFreeNote ?? '' : ''),
+        personalGrowthNote: draftOverride?.personalGrowthNote ?? (reuseLegacyReviewNotes ? latestReview?.personalGrowthNote ?? '' : ''),
+        personalPrivateNote: draftOverride?.personalPrivateNote ?? (reuseLegacyReviewNotes ? latestReview?.personalPrivateNote ?? '' : ''),
       };
     };
 
@@ -15500,12 +17099,13 @@ export default function App() {
         }];
       });
 
+      const reuseLegacyReviewNotes = taskEntries.length === 0;
       return {
         weekLabel: reviewForm.weekLabel || currentWeekLabel(),
         taskEntries,
-        workFreeNote: latestReview?.workFreeNote ?? '',
-        personalGrowthNote: latestReview?.personalGrowthNote ?? '',
-        personalPrivateNote: latestReview?.personalPrivateNote ?? '',
+        workFreeNote: reuseLegacyReviewNotes ? latestReview?.workFreeNote ?? '' : '',
+        personalGrowthNote: reuseLegacyReviewNotes ? latestReview?.personalGrowthNote ?? '' : '',
+        personalPrivateNote: reuseLegacyReviewNotes ? latestReview?.personalPrivateNote ?? '' : '',
       };
     };
 
@@ -15616,8 +17216,8 @@ export default function App() {
           clientId: primaryClientId || organizationClientId || null,
           eventLineId: primaryEventLineId,
           ddl: '待确认',
-          ownerId: currentSessionUser?.id || null,
-          ownerName: currentSessionUser?.fullName || '',
+          ownerId: taskWriteSessionUser?.id || null,
+          ownerName: taskWriteSessionUser?.fullName || '',
           collaboratorIds: [],
           tagIds: [],
           sourceType: 'review_action',
@@ -15762,39 +17362,121 @@ export default function App() {
       setPendingTaskArchiveText('');
     };
 
-    // 智能新建任务回调:SmartTaskParseModal 解析完后,把 AI 抽出的字段灌进 editingTask
-    // 然后关掉 smart modal 并打开常规 TaskEditorModal,让用户审查/微调后保存
+    const openTaskAICommand = () => {
+      const selectedClientIds = selectedTaskProjectIds.filter((id) => availableTaskProjectIds.includes(id));
+      const selectedClientId = selectedClientIds.length === 1 ? selectedClientIds[0] : '';
+      const eventLineFilterClientId = taskViewMode === 'event_lines'
+        && eventLineProjectFilterId !== '__all__'
+        && availableTaskProjectIds.includes(eventLineProjectFilterId)
+        ? eventLineProjectFilterId
+        : '';
+      const eventLineId = activeEventLine?.eventLine.id || '';
+      const clientId = activeEventLine?.eventLine.primaryClientId
+        || selectedClientId
+        || eventLineFilterClientId
+        || currentClientId
+        || organizationClientId
+        || '';
+      const workingDocumentIds = clientId && clientId === currentClientId
+        ? activeWorkingDocuments
+          .filter((item) => item.status === 'ready' || item.status === 'partial_ready')
+          .map((item) => item.documentId)
+        : [];
+      setAiCommandLaunchContext({
+        sandboxId: activeTaskSandboxId,
+        clientId,
+        eventLineId,
+        workingDocumentIds,
+        sourceSelectionMode: workingDocumentIds.length > 0 ? 'preferred' : 'automatic',
+      });
+      setIsSmartParseModalOpen(true);
+    };
+
+    const closeTaskAICommand = () => {
+      setIsSmartParseModalOpen(false);
+      setAiCommandLaunchContext(null);
+    };
+
     const handleSmartParseResult = (result: TaskAiParseResult, originalText: string) => {
+      const launchContext = aiCommandLaunchContext;
       const aiDueDate = result.dueDate || undefined;
       const aiDueTime = result.dueTime || '';
-      resetTaskDraft(aiDueDate);
-      setEditingTask((prev) => ({
-        ...prev,
-        title: result.title || prev.title,
+      const anchoredEventLineId = launchContext?.eventLineId || '';
+      const contextClientId = launchContext?.clientId || '';
+      const resolvedClientId = anchoredEventLineId
+        ? contextClientId
+        : (result.clientId || contextClientId);
+      const selectedEventLine = anchoredEventLineId
+        ? eventLines.find((item) => item.id === anchoredEventLineId)
+        : null;
+      resetTaskDraft(aiDueDate, { durationMinutes: result.durationMinutes ?? 60 });
+      setEditingTask((previous) => ({
+        ...previous,
+        title: result.title || previous.title,
         desc: result.desc || originalText.slice(0, 600),
-        priority: result.priority || prev.priority,
+        priority: result.priority || previous.priority,
         priorityTouched: true,
-        priorityReason: 'AI 从粘贴文本中识别',
-        dueTime: aiDueTime || prev.dueTime,
-        clientId: result.clientId || prev.clientId,
-        clientTouched: Boolean(result.clientId),
-        clientConfidence: result.clientId ? 'manual' : prev.clientConfidence,
-        clientReason: result.clientId && result.clientName
-          ? `AI 从「${result.rawLlmGuessClientName || result.clientName}」匹配到「${result.clientName}」`
-          : prev.clientReason,
+        priorityReason: 'AI 从指令中识别',
+        dueTime: aiDueTime || previous.dueTime,
+        clientId: resolvedClientId || previous.clientId,
+        clientTouched: Boolean(resolvedClientId),
+        clientConfidence: resolvedClientId ? 'manual' : previous.clientConfidence,
+        clientReason: anchoredEventLineId && selectedEventLine
+          ? `沿用事件线「${selectedEventLine.name}」的客户归属`
+          : (result.clientId && result.clientName
+            ? `AI 从「${result.rawLlmGuessClientName || result.clientName}」匹配到「${result.clientName}」`
+            : (contextClientId ? '沿用打开 AI 指令时的当前客户' : previous.clientReason)),
+        eventLineId: anchoredEventLineId || previous.eventLineId,
+        eventLineTouched: Boolean(anchoredEventLineId),
+        eventLineReason: selectedEventLine
+          ? `沿用打开 AI 指令时的事件线「${selectedEventLine.name}」`
+          : previous.eventLineReason,
       }));
-      setIsSmartParseModalOpen(false);
+      closeTaskAICommand();
       setIsTaskModalOpen(true);
     };
 
-	    const openTaskEditor = (task?: Task, dueDate?: string, options?: { durationMinutes?: number }) => {
+	    const openTaskEditor = (
+        task?: Task,
+        dueDate?: string,
+        options?: { durationMinutes?: number; detailHydrated?: boolean },
+      ) => {
+	      pendingUnifiedTodoPromotionRef.current = null;
+	      taskDetailRequestSequenceRef.current += 1;
+	      setTaskDetailTaskId(null);
+	      setHydratedTaskDetail(null);
 	      if (!task) {
+	        taskEditorRequestSequenceRef.current += 1;
 	        resetTaskDraft(dueDate, options);
         setIsTaskModalOpen(true);
         return;
       }
       if (isLocalDraftTaskId(task.id)) {
         flash('info', '任务正在后台保存，稍等一下就会稳定出现在列表里。');
+        return;
+      }
+      if (!options?.detailHydrated) {
+        const requestSequence = ++taskEditorRequestSequenceRef.current;
+        setIsTaskModalOpen(false);
+        void getTaskDetail(task.id)
+          .then((detail) => {
+            if (requestSequence !== taskEditorRequestSequenceRef.current) return;
+            const latestSummary = latestTasksRef.current.find((item) => item.id === task.id);
+            if (!latestSummary) {
+              flash('info', '这条任务已不在当前工作空间，编辑窗口未打开。');
+              return;
+            }
+            openTaskEditor(
+              mergeTaskDetailWithLatestSummary(detail, latestSummary),
+              dueDate,
+              { ...options, detailHydrated: true },
+            );
+          })
+          .catch((error) => {
+            if (requestSequence !== taskEditorRequestSequenceRef.current) return;
+            setIsTaskModalOpen(false);
+            flash('error', error instanceof Error ? error.message : '任务详情加载失败，编辑窗口未打开。');
+          });
         return;
       }
       const resolvedDueDate = task.scheduledStartAt || task.deadlineAt || task.dueDate || dueDate || formatDateInputValue(new Date());
@@ -15894,6 +17576,14 @@ export default function App() {
 	        shadow: true,
 	      }).catch(() => undefined);
 	    };
+
+    const handleEditTaskFromDetail = () => {
+      if (!taskDetailTask || !taskDetailCanEdit) return;
+      taskDetailRequestSequenceRef.current += 1;
+      setTaskDetailTaskId(null);
+      setHydratedTaskDetail(null);
+      openTaskEditor(taskDetailTask, undefined, { detailHydrated: true });
+    };
 
     // 「组织计划」面板里点"生成任务"会调到这里：拿计划项当模板预填新建任务表单，
     // planLinkSource='manager' + planLinkTouched=true 让保存逻辑走 patchTaskPlanLink。
@@ -16011,6 +17701,7 @@ export default function App() {
 	        }
 	        setTaskViewMode('list');
 	        resetTaskDraft(payload.dueDate || undefined);
+	        pendingStrategicTaskDraftRef.current = payload;
 	        setEditingTask((prev) => ({
 	          ...prev,
 	          // 转为任务必须带标题:否则 handleSaveTask 的空标题闸会把保存弹回、窗口"跳不出"。
@@ -16027,7 +17718,6 @@ export default function App() {
 	        }));
 	        setIsTaskModalOpen(true);
 	      };
-	      openStrategicTaskDraftRef.current = openDraftFromStrategic;
 	      const promoteHandler = (todo: import('./lib/api').UnifiedTodo) => {
 	        const dueDateOnly = /^\d{4}-\d{2}-\d{2}/.test(todo.due_date) ? todo.due_date.slice(0, 10) : '';
 	        const priority: 'low' | 'normal' | 'high' =
@@ -16042,6 +17732,14 @@ export default function App() {
 	        const fallbackDesc = descLines.join('\n');
 	        const initialDesc = (todo.description && todo.description.trim()) || fallbackDesc;
 	        openTaskEditor(undefined, dueDateOnly || undefined);
+	        pendingUnifiedTodoPromotionRef.current = {
+	          clientId: currentClientId,
+	          sourceType: todo.source === 'event_line' ? 'event_line_next_step' : todo.source,
+	          sourceId: todo.raw_id,
+	          suggestionFingerprint: todo.suggestionFingerprint || todo.raw_id,
+	          suggestionActor: todo.suggestionActor || todo.owner,
+	          suggestionText: todo.suggestionText || todo.title,
+	        };
 	        setEditingTask((prev) => ({
 	          ...prev,
 	          title: todo.title || prev.title,
@@ -16051,17 +17749,23 @@ export default function App() {
 	          priorityTouched: true,
 	          priorityReason: `从战略陪伴待办带入 (${todo.severity === 'high' ? '紧急' : todo.severity === 'low' ? '常规' : '关注'})`,
 	          desc: prev.desc || initialDesc,
+	          eventLineId: todo.source === 'event_line' ? todo.raw_id : prev.eventLineId,
+	          eventLineTouched: todo.source === 'event_line' || prev.eventLineTouched,
+	          eventLineReason: todo.source === 'event_line'
+	            ? '从战略陪伴的事件线下一步带入，保留原始事件线来源。'
+	            : prev.eventLineReason,
 	        }));
 	      };
-	      promoteUnifiedTodoRef.current = promoteHandler;
-	      return () => {
-	        if (openStrategicTaskDraftRef.current === openDraftFromStrategic) {
-	          openStrategicTaskDraftRef.current = () => undefined;
-	        }
-	        if (promoteUnifiedTodoRef.current === promoteHandler) {
-	          promoteUnifiedTodoRef.current = () => undefined;
-	        }
-	      };
+	      const queuedDraft = queuedStrategicTaskDraftRef.current;
+	      if (queuedDraft) {
+	        queuedStrategicTaskDraftRef.current = null;
+	        openDraftFromStrategic(queuedDraft);
+	      }
+	      const queuedTodo = queuedUnifiedTodoPromotionRef.current;
+	      if (queuedTodo) {
+	        queuedUnifiedTodoPromotionRef.current = null;
+	        promoteHandler(queuedTodo);
+	      }
 	    });
 
 	    useEffect(() => {
@@ -16196,16 +17900,20 @@ export default function App() {
 
     const handleCalendarShift = (monthDelta: number) => {
       const nextState = shiftCalendarMonth(taskCalendarDate, taskSelectedDate.getDate(), monthDelta);
+      const nextDate = new Date(nextState.calendarDate.getFullYear(), nextState.calendarDate.getMonth(), nextState.selectedDay);
       setTaskCalendarDate(nextState.calendarDate);
       setTaskSelectedDay(nextState.selectedDay);
-      setTaskSelectedDate(new Date(nextState.calendarDate.getFullYear(), nextState.calendarDate.getMonth(), nextState.selectedDay));
+      setTaskSelectedDate(nextDate);
+      requestTaskCalendarNavigation(nextDate, 'monthArrow', taskCalendarDisplayMode, 'auto');
     };
 
     const handleCalendarToday = () => {
       const todayState = getTodayCalendarState();
       setTaskCalendarDate(todayState.calendarDate);
       setTaskSelectedDay(todayState.selectedDay);
-      setTaskSelectedDate(new Date(todayState.calendarDate.getFullYear(), todayState.calendarDate.getMonth(), todayState.selectedDay));
+      const today = new Date(todayState.calendarDate.getFullYear(), todayState.calendarDate.getMonth(), todayState.selectedDay);
+      setTaskSelectedDate(today);
+      requestTaskCalendarNavigation(today, 'today', taskCalendarDisplayMode, 'smooth');
     };
 
     const handleCalendarDateSelect = (date: Date) => {
@@ -16219,8 +17927,14 @@ export default function App() {
       setTaskSelectedDate(date);
     };
 
-    const handleAlignTaskCalendarDate = (date: Date) => {
+    const handleAlignTaskCalendarDate = (date: Date, source: CalendarNavigationSource = 'adjacentDay') => {
       setTaskCalendarDate(new Date(date.getFullYear(), date.getMonth(), 1));
+      requestTaskCalendarNavigation(date, source, taskCalendarDisplayMode, source === 'datePicker' ? 'smooth' : 'auto');
+    };
+
+    const handleTaskCalendarDisplayMode = (mode: CalendarDisplayMode) => {
+      setTaskCalendarDisplayMode(mode);
+      requestTaskCalendarNavigation(taskSelectedDate, 'modeSwitch', mode, 'auto');
     };
 
     const focusCalendarOnTaskDate = (dueDate?: string | null, ddl?: string | null) => {
@@ -16230,6 +17944,7 @@ export default function App() {
       setTaskCalendarDate(new Date(nextDate.getFullYear(), nextDate.getMonth(), 1));
       setTaskSelectedDay(nextDate.getDate());
       setTaskSelectedDate(nextDate);
+      requestTaskCalendarNavigation(nextDate, 'taskFocus', taskCalendarDisplayMode, 'smooth');
     };
 
     const completeTaskRecord = (task: Task, willBeDone: boolean, completedAt?: string) => {
@@ -16394,8 +18109,8 @@ export default function App() {
         startDate: scheduledStartAt,
         ddl: dueDate,
         clientId: organizationClientId || null,
-        ownerId: owner?.id || currentSessionUser?.id || null,
-        ownerName: owner?.fullName || currentSessionUser?.fullName || currentOperatorName,
+        ownerId: owner?.id || taskWriteSessionUser?.id || null,
+        ownerName: owner?.fullName || taskWriteSessionUser?.fullName || currentOperatorName,
         collaboratorIds: defaultCollaborators.map((item) => item.id),
         tagIds: [],
       });
@@ -16415,7 +18130,6 @@ export default function App() {
         return;
       }
       const placement = getTaskCalendarPlacement(task);
-      const currentSchedule = getTaskScheduleRange(task);
       const currentParts = splitTaskDueDateTime(task.scheduledStartAt || task.startDate || task.dueDate);
       const nextParts = splitTaskDueDateTime(nextDate);
       const isTimedDrop = Boolean(nextParts.time);
@@ -16425,7 +18139,7 @@ export default function App() {
         : shouldMoveSchedule
           ? combineTaskDueDateTime(nextDate, currentParts.time)
           : null;
-      const scheduleDuration = Math.max(15, task.durationMinutes || (currentSchedule ? Math.round((currentSchedule.end.getTime() - currentSchedule.start.getTime()) / 60_000) : 60));
+      const scheduleDuration = getTaskRescheduleDurationMinutes(task);
       const nextScheduleEnd = nextScheduleStart
         ? (() => {
             const endDate = new Date(new Date(nextScheduleStart).getTime() + scheduleDuration * 60_000);
@@ -16579,20 +18293,21 @@ export default function App() {
       }
     };
 
-    const handleBatchRescheduleSelectedTasks = async () => {
+    const handleBatchRescheduleSelectedTasks = async (requestedDueDate?: string) => {
       if (!guardWorkspaceWrite('批量调整任务')) return;
       if (isBatchBusy || selectedListTasks.length === 0) return;
-      if (!batchDueDate) {
+      const effectiveBatchDueDate = requestedDueDate || batchDueDate;
+      if (!effectiveBatchDueDate) {
         flash('info', '请先选择新的截止日期。');
         return;
       }
-      const nextLabel = formatTaskDueLabel(batchDueDate);
+      const nextLabel = formatTaskDueLabel(effectiveBatchDueDate);
       setIsBatchBusy(true);
       try {
         const results = await Promise.allSettled(
           selectedListTasks.map((task) => updateTask(task.id, {
-            dueDate: batchDueDate,
-            deadlineAt: batchDueDate,
+            dueDate: effectiveBatchDueDate,
+            deadlineAt: effectiveBatchDueDate,
             scheduledStartAt: null,
             scheduledEndAt: null,
             startDate: null,
@@ -16769,6 +18484,13 @@ export default function App() {
       }
     };
 
+    const closeRejectTaskModal = () => {
+      if (isRejectingTasks) return;
+      setIsRejectModalOpen(false);
+      setRejectingTaskIds([]);
+      setRejectReason('');
+    };
+
     const handleConfirmTasks = async (idsToConfirm: string[]) => {
       if (!guardWorkspaceWrite('确认协作任务')) return;
       const taskIds = Array.from(new Set(idsToConfirm)).filter(Boolean);
@@ -16871,37 +18593,48 @@ export default function App() {
 
     const confirmReject = async () => {
       if (!guardWorkspaceWrite('退回协作任务')) return;
-      if (!rejectReason.trim()) {
+      if (isRejectingTasks) return;
+      const reasonSnapshot = rejectReason.trim();
+      if (!reasonSnapshot) {
         flash('error', '为了保证协作顺畅，请填写退回理由。');
         return;
       }
-      setIsRejectModalOpen(false);
       const taskIds = Array.from(new Set(rejectingTaskIds)).filter(Boolean);
       if (taskIds.length === 0) {
+        setIsRejectModalOpen(false);
         setRejectingTaskIds([]);
         setRejectReason('');
         return;
       }
+      setIsRejectingTasks(true);
       setTransitioningInboxTaskIds((prev) => Array.from(new Set([...prev, ...taskIds])));
       setSelectedInboxIds((prev) => prev.filter((id) => !taskIds.includes(id)));
-      setRejectingTaskIds([]);
-      setRejectReason('');
-      const results = await Promise.allSettled(taskIds.map((id) => rejectTask(id, rejectReason.trim())));
-      const failedIds = results.flatMap((result, index) => (result.status === 'rejected' ? [taskIds[index]] : []));
-      const succeededIds = taskIds.filter((id) => !failedIds.includes(id));
-      if (failedIds.length > 0) {
-        setTransitioningInboxTaskIds((prev) => prev.filter((id) => !failedIds.includes(id)));
-        const firstFailure = results.find((result) => result.status === 'rejected') as PromiseRejectedResult | undefined;
-        flash('error', firstFailure?.reason instanceof Error ? firstFailure.reason.message : '部分协作任务退回失败');
-      }
-      if (succeededIds.length > 0) {
-        try {
-          await loadTaskBlock();
-          flash('success', succeededIds.length === taskIds.length ? '任务已退回。' : `已退回 ${succeededIds.length} 条任务。`);
-          setTransitioningInboxTaskIds((prev) => prev.filter((id) => !succeededIds.includes(id)));
-        } catch (error) {
-          flash('error', error instanceof Error ? error.message : '任务列表刷新失败');
+      try {
+        const results = await Promise.allSettled(taskIds.map((id) => rejectTask(id, reasonSnapshot)));
+        const failedIds = results.flatMap((result, index) => (result.status === 'rejected' ? [taskIds[index]] : []));
+        const succeededIds = taskIds.filter((id) => !failedIds.includes(id));
+        if (failedIds.length > 0) {
+          setTransitioningInboxTaskIds((prev) => prev.filter((id) => !failedIds.includes(id)));
+          setRejectingTaskIds(failedIds);
+          const firstFailure = results.find((result) => result.status === 'rejected') as PromiseRejectedResult | undefined;
+          flash('error', firstFailure?.reason instanceof Error ? firstFailure.reason.message : '部分协作任务退回失败');
         }
+        if (succeededIds.length > 0) {
+          try {
+            await loadTaskBlock();
+            flash('success', succeededIds.length === taskIds.length ? '任务已退回。' : `已退回 ${succeededIds.length} 条任务。`);
+            setTransitioningInboxTaskIds((prev) => prev.filter((id) => !succeededIds.includes(id)));
+          } catch (error) {
+            flash('error', error instanceof Error ? error.message : '任务列表刷新失败');
+          }
+        }
+        if (failedIds.length === 0) {
+          setIsRejectModalOpen(false);
+          setRejectingTaskIds([]);
+          setRejectReason('');
+        }
+      } finally {
+        setIsRejectingTasks(false);
       }
     };
 
@@ -16909,25 +18642,60 @@ export default function App() {
       if (!guardWorkspaceWrite('生成复盘')) return;
       setIsGeneratingGlobal(true);
       try {
-        const rowsToSave = dirtyReviewRows();
-        let targetWeekLabel = reviewForm.weekLabel || selectedReviewWeekLabel || currentWeekLabel();
-        if (rowsToSave.length > 0) {
-          const nextDashboard = await createWeeklyReview(buildReviewPayload(undefined, rowsToSave));
-          clearReviewTasksDirty(rowsToSave.map(({ task }) => task.id));
-          setSavedReviewGroupId(null);
-          setReviewDashboard(nextDashboard);
-          targetWeekLabel = nextDashboard.weekLabel || nextDashboard.currentReview?.weekLabel || targetWeekLabel;
+        // “保存”只持久化可继续编辑的草稿；“生成”必须始终执行正式提交。
+        // 以前这里只提交 dirty 行，导致用户先保存草稿、再点击生成时完全跳过
+        // POST /reviews/weekly，却仍提示“已更新”。提交当前周全部有意义的条目，
+        // 让后端据此生成不可变版本、正式条目和数据中心回执。
+        const rowsToSubmit = allReviewRows();
+        const reviewPayload = buildReviewPayload(undefined, rowsToSubmit);
+        if (
+          reviewPayload.taskEntries.length === 0
+          && !reviewPayload.workFreeNote.trim()
+          && !reviewPayload.personalGrowthNote.trim()
+          && !reviewPayload.personalPrivateNote.trim()
+        ) {
+          flash(
+            'error',
+            reviewScope === 'work'
+              ? '请先完成至少一条事件复盘，再生成周复盘。'
+              : '请先完成至少一条成长复盘，再生成成长复盘。',
+          );
+          return;
         }
-        await triggerWeeklyOverviewRefresh(targetWeekLabel, {
-          force: true,
-          reloadOnDone: true,
-          dedupe: false,
-        });
+        const revisionSnapshot = Object.fromEntries(
+          rowsToSubmit.map(({ task }) => [task.id, reviewDraftRevisionRef.current[task.id] || 0]),
+        );
+        let targetWeekLabel = reviewForm.weekLabel || selectedReviewWeekLabel || currentWeekLabel();
+        const nextDashboard = await createWeeklyReview(reviewPayload);
+        const unchangedTaskIds = rowsToSubmit
+          .map(({ task }) => task.id)
+          .filter((taskId) => (reviewDraftRevisionRef.current[taskId] || 0) === revisionSnapshot[taskId]);
+        clearReviewTasksDirty(unchangedTaskIds);
+        setSavedReviewGroupId(null);
+        setReviewDashboard(nextDashboard);
+        targetWeekLabel = nextDashboard.weekLabel || nextDashboard.currentReview?.weekLabel || targetWeekLabel;
+        let overviewRefreshStatus: WeeklyOverviewRefreshStatus | null = null;
+        if (reviewScope === 'work') {
+          overviewRefreshStatus = await triggerWeeklyOverviewRefresh(targetWeekLabel, {
+            force: true,
+            reloadOnDone: true,
+            dedupe: false,
+          });
+        } else {
+          await loadSelectedReviewBlock(targetWeekLabel, { skipAi: true });
+        }
         void loadReviewHistoryBlock();
         notifyGrowthRefresh();
         setExpandedReviewGroupId(null);
         await loadTaskBlock();
-        flash('success', reviewScope === 'work' ? '本周复盘已更新。' : '成长复盘已更新。');
+        flash(
+          'success',
+          reviewScope === 'work'
+            ? overviewRefreshStatus?.status === 'running'
+              ? '本周复盘已保存，智能概览正在后台更新。'
+              : '本周复盘已保存。'
+            : '成长复盘已更新。',
+        );
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '生成复盘草稿失败');
       } finally {
@@ -17188,7 +18956,9 @@ export default function App() {
           <div className="flex items-center gap-4">
             <h1 className="text-[20px] lg:text-[24px] font-bold text-gray-900 tracking-tight">任务与日程</h1>
             {(() => {
-              const pendingCount = tasks.filter((t: { syncStatus?: string | null }) => t.syncStatus && t.syncStatus !== 'synced').length;
+              const pendingCount = tasks.filter((t: { syncStatus?: string | null }) =>
+                ['pending', 'syncing', 'error'].includes(String(t.syncStatus || '').toLowerCase()),
+              ).length;
               if (!pendingCount) return null;
               return (
                 <span className="flex items-center gap-1.5 rounded-full bg-blue-50 border border-blue-100 px-2.5 py-1 text-[11px] font-bold text-blue-500" title={`${pendingCount} 个任务等待同步到云端`}>
@@ -17244,27 +19014,16 @@ export default function App() {
 	            <div className="inline-flex h-[48px] overflow-hidden rounded-2xl bg-[#5B7BFE] text-white shadow-sm">
 	              <button
 	                type="button"
-	                className="inline-flex items-center gap-1.5 px-5 text-[13px] font-medium hover:bg-[#4A63CF] transition-colors"
+	                className="inline-flex items-center gap-1.5 px-5 text-[13px] font-medium transition-colors hover:bg-[#4A63CF]"
 	                onClick={() => {
-	                  const presetDueDate = taskViewMode === 'calendar' && taskSelectedDate
-	                    ? formatDateInputValue(taskSelectedDate)
-	                    : undefined;
-	                  resetTaskDraft(presetDueDate);
+	                  // 顶部“新建任务”是全局入口，必须遵守任务设置里的默认日期。
+	                  // 日历格/拖拽入口仍会显式传入日期，保留按某天快捷新建的语义。
+	                  resetTaskDraft();
 	                  setIsTaskModalOpen(true);
 	                }}
 	              >
 	                <Plus size={16} />
 	                新建任务
-	              </button>
-	              <span className="w-px bg-white/25" aria-hidden />
-	              <button
-	                type="button"
-	                title="AI 工作指令 — 快速建任务, 或 @AI 同事让它帮你推进复杂工作"
-	                className="inline-flex items-center gap-1.5 px-4 text-[12.5px] font-medium hover:bg-[#4A63CF] transition-colors"
-	                onClick={() => setIsSmartParseModalOpen(true)}
-	              >
-	                <Sparkles size={14} strokeWidth={2.2} />
-	                AI
 	              </button>
 	            </div>
 	          </div>
@@ -17285,7 +19044,139 @@ export default function App() {
           }}
         >
         <div ref={taskViewportRef} className="flex-1 min-w-0 overflow-y-auto scrollbar-hide">
-          {taskViewMode === 'list' && (
+          {taskViewMode === 'list' && USE_TASK_LIST_REDESIGN_PHASE_A && (
+            <div className="max-w-5xl space-y-4 pb-8">
+              <header className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-[0.18em] text-gray-400">Tasks</p>
+                  <h2 className="mt-1 text-[20px] font-semibold tracking-[-0.02em] text-gray-900">任务列表</h2>
+                  <p className="mt-1 text-[12px] leading-5 text-gray-500">按状态、时间与项目整理当前需要推进的工作。</p>
+                </div>
+                <span className="rounded-lg bg-gray-100 px-2.5 py-1 text-[11px] font-medium tabular-nums text-gray-500">
+                  当前显示 {visibleListTasks.length} 条
+                </span>
+              </header>
+
+              <TaskListToolbar
+                statusFilter={taskListFilter}
+                statusCounts={taskBucketCounts}
+                onStatusFilterChange={(status) => {
+                  setTaskListFilter(status);
+                  if (status !== 'all') setHideCompletedInList(false);
+                }}
+                projects={taskProjectFilterOptions}
+                selectedProjectIds={selectedTaskProjectIds}
+                onSelectedProjectIdsChange={setSelectedTaskProjectIds}
+                hideCompleted={hideCompletedInList}
+                onHideCompletedChange={setHideCompletedInList}
+                hideCompletedDisabled={taskListFilter !== 'all'}
+                searchValue={taskSearchQuery}
+                onSearchValueChange={setTaskSearchQuery}
+                multiSelectMode={isMultiSelectMode}
+                onMultiSelectModeChange={(active) => {
+                  if (active) setIsMultiSelectMode(true);
+                  else exitMultiSelectMode();
+                }}
+              />
+
+              {visibleListTasks.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-gray-200 bg-[#FCFCFA] px-6 py-12 text-center">
+                  <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-[#EEF2FF] text-[#5B7BFE]">
+                    {baseListTasks.length === 0 ? <Plus size={18} /> : <ListChecks size={18} />}
+                  </div>
+                  <p className="mt-3 text-[14px] font-semibold text-gray-700">
+                    {baseListTasks.length === 0 ? '还没有任务' : '当前条件下没有任务'}
+                  </p>
+                  <p className="mt-1 text-[12px] leading-5 text-gray-400">
+                    {baseListTasks.length === 0
+                      ? '创建第一条任务，开始安排执行时间、负责人和项目。'
+                      : '可以调整状态、项目或搜索条件后再查看。'}
+                  </p>
+                  {baseListTasks.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => { resetTaskDraft(); setIsTaskModalOpen(true); }}
+                      className="mt-4 rounded-xl bg-[#5B7BFE] px-4 py-2 text-[12px] font-medium text-white transition-colors hover:bg-[#4A63CF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B7BFE]/45 focus-visible:ring-offset-2"
+                    >
+                      创建任务
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {taskListPresentationGroups.filter((group) => group.tasks.length > 0).map((group) => (
+                    <TaskListGroup
+                      key={group.id}
+                      group={group}
+                      collapsed={Boolean(collapsedTaskListTimeGroups[group.id as TaskListTimeGroupKey])}
+                      onCollapsedChange={(groupId, collapsed) => {
+                        setCollapsedTaskListTimeGroups((previous) => ({
+                          ...previous,
+                          [groupId]: collapsed,
+                        }));
+                      }}
+                      multiSelectMode={isMultiSelectMode}
+                      selectedTaskIds={selectedListTaskIds}
+                      onTaskSelectedChange={(taskId, selected) => {
+                        setSelectedListTaskIds((previous) => (
+                          selected
+                            ? Array.from(new Set([...previous, taskId]))
+                            : previous.filter((id) => id !== taskId)
+                        ));
+                      }}
+                      onToggleTaskCompleted={(taskId, completed) => toggleTaskStatus(taskId, completed)}
+                      onOpenTask={(taskId) => openTaskDetail(tasks.find((task) => task.id === taskId))}
+                      onOpenEventLine={(eventLineId) => void openEventLineDetail(eventLineId)}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {isMultiSelectMode && (
+                <div className="space-y-2">
+                  <TaskBatchBar
+                    selectedCount={selectedListTaskIds.length}
+                    visibleCount={visibleListTasks.length}
+                    allVisibleSelected={isAllVisibleListTasksSelected}
+                    onAllVisibleSelectedChange={(selected) => {
+                      setSelectedListTaskIds(selected ? visibleListTasks.map((task) => task.id) : []);
+                    }}
+                    onExitMultiSelect={exitMultiSelectMode}
+                    onComplete={handleBatchCompleteSelectedTasks}
+                    onChangeDate={() => {
+                      const input = batchDueDateInputRef.current;
+                      if (!input) return;
+                      if (typeof input.showPicker === 'function') input.showPicker();
+                      else input.click();
+                    }}
+                    onChangeProject={() => undefined}
+                    onChangeOwner={() => undefined}
+                    onDelete={() => undefined}
+                    disabledActions={{ project: true, owner: true, delete: true }}
+                    busy={isBatchBusy}
+                  />
+                  <input
+                    ref={batchDueDateInputRef}
+                    type="date"
+                    value={batchDueDate}
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    onChange={(event) => {
+                      const nextDate = event.target.value;
+                      setBatchDueDate(nextDate);
+                      if (nextDate) void handleBatchRescheduleSelectedTasks(nextDate);
+                    }}
+                    className="pointer-events-none absolute h-px w-px opacity-0"
+                  />
+                  <p className="px-1 text-[11px] leading-5 text-gray-400">
+                    批量改项目、改负责人和删除将在任务域契约冻结并具备预检、回滚与软删除后启用。
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {taskViewMode === 'list' && !USE_TASK_LIST_REDESIGN_PHASE_A && (
             <div className="max-w-4xl">
               <div className="flex items-center justify-between gap-3 mb-4">
                 <div className="min-w-0">
@@ -17785,7 +19676,7 @@ export default function App() {
                               <button
                                 type="button"
                                 className="inline-flex items-center gap-1.5 rounded-xl border border-rose-100 bg-rose-50 px-3 py-1.5 text-[12px] font-bold text-rose-600 transition hover:bg-rose-100"
-                                onClick={() => void handleDeleteTaskRecord(task)}
+                                onClick={() => requestDeleteTaskRecord(task)}
                               >
                                 <Trash2 size={12} />
                                 删除
@@ -17805,8 +19696,18 @@ export default function App() {
                                     className="group inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-gray-50 pl-2 pr-1 py-1 text-[11px] text-gray-600 cursor-pointer transition hover:border-[#5B7BFE] hover:bg-blue-50"
                                     title="双击用系统应用打开"
                                     onDoubleClick={async () => {
+                                      const attachmentClientId = String(att.clientId || task.clientId || currentClientId || '').trim();
+                                      const attachmentDocumentId = String(att.documentId || '').trim();
+                                      if (!attachmentClientId || !attachmentDocumentId) {
+                                        flash('error', '附件缺少客户或文档稳定编号，已禁止按旧路径打开');
+                                        return;
+                                      }
                                       try {
-                                        await window.yiyuWorkbench.openPath(att.path);
+                                        await openAuthoritativeDocumentById({
+                                          clientId: attachmentClientId,
+                                          documentId: attachmentDocumentId,
+                                          purpose: 'original_open',
+                                        });
                                       } catch (err) {
                                         const msg = err instanceof Error ? err.message : String(err);
                                         flash('error', `打开附件失败：${msg}`);
@@ -17821,11 +19722,13 @@ export default function App() {
                                       title="删除附件"
                                       onClick={(e) => {
                                         e.stopPropagation();
+                                        attachmentDeleteTriggerRef.current = e.currentTarget;
                                         setAttachmentDeleteConfirm({
                                           taskId: task.id,
                                           attachmentId: att.id,
                                           title: att.title,
                                           syncKnowledge: true,
+                                          pending: false,
                                         });
                                       }}
                                     >
@@ -18039,11 +19942,22 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <Button onClick={() => setSelectedInboxIds(isAllSelected ? [] : actionableInboxTasks.map((task) => task.id))}>{isAllSelected ? '取消全选' : '全选'}</Button>
                       <Button primary onClick={() => void handleConfirmTasks(selectedInboxIds.length ? selectedInboxIds : actionableInboxTasks.map((task) => task.id))}>
-                        确认接收
+                        批量接受/已阅
                       </Button>
                     </div>
                   )}
                 </div>
+                {authState.sessionMode !== 'cloud' && (
+                  <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-100 bg-blue-50/50 px-4 py-3">
+                    <div>
+                      <p className="text-[12px] font-bold text-blue-800">连接组织后使用跨人员协作</p>
+                      <p className="mt-1 text-[11px] leading-5 text-blue-700">
+                        本机草稿只能创建由本人执行的任务，不会伪造成员、邀请或待确认记录；系统通知和本机 Proposal 仍会保留在这里。
+                      </p>
+                    </div>
+                    <Button onClick={() => openCloudAuthModal('login')}>连接组织</Button>
+                  </div>
+                )}
                 <div className="mb-5 space-y-3">
                   {pendingReviewProposals.length > 0 && (
                     <div className="space-y-3">
@@ -18216,17 +20130,17 @@ export default function App() {
                   )}
                 </div>
                 <div className="space-y-3">
-                  {(inboundConfirmableTasks.length > 0 || filteredOutboundPendingTasks.length > 0) && (
-                    <>
-                      <div className="text-[10px] font-semibold uppercase tracking-[0.18em] text-amber-700 px-1">
-                        待确认任务
-                      </div>
-                      {inboundConfirmableTasks.length > 0 && (
-                        <div className="text-[9.5px] font-semibold uppercase tracking-[0.16em] text-blue-700 px-1">
-                          · 待你确认
-                        </div>
-                      )}
-                      {inboundConfirmableTasks.map((task) => (
+                  <details open className="rounded-xl border border-blue-100 bg-blue-50/20">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-[13px] font-semibold text-gray-800">待我处理</span>
+                      <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-700">{actionableInboxTasks.length}</span>
+                    </summary>
+                    <div className="space-y-3 border-t border-blue-100 p-3">
+                      {actionableInboxTasks.map((task) => {
+                        const isNotification = task.sourceType === 'event_line_notification' || task.sourceType === 'task_return_notification';
+                        const isOwnerAction = Boolean(task.viewerRoles?.some((role) => role === 'owner' || role === 'self_owner')) && !isNotification;
+                        const actionLabel = isOwnerAction ? '接受' : '已阅';
+                        return (
                         <div key={task.id} className="relative rounded-xl bg-white px-5 py-3.5 ring-1 ring-inset ring-gray-100 flex items-start gap-3 before:absolute before:left-0 before:top-3.5 before:bottom-3.5 before:w-[3px] before:rounded-r-full before:bg-blue-400/60">
                           <input
                             type="checkbox"
@@ -18241,7 +20155,9 @@ export default function App() {
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2 mb-2">
                               <span className="text-[14px] font-medium text-gray-900 tracking-tight">{task.title}</span>
-                              <span className={`px-2 py-[2px] rounded-full text-[9.5px] font-semibold uppercase tracking-[0.12em] ring-1 ring-inset ${task.priority === 'high' ? 'ring-rose-200 text-rose-700' : 'ring-gray-200 text-gray-500'}`}>{task.priority}</span>
+                              <span className="rounded-full bg-blue-50 px-2 py-[2px] text-[9.5px] font-semibold text-blue-700 ring-1 ring-inset ring-blue-200">
+                                {isOwnerAction ? '待接受' : '待阅'}
+                              </span>
                             </div>
                             <p className="text-[12px] text-gray-500 mb-2 leading-relaxed">{task.desc || '来自内部协作系统的新事项。'}</p>
                             <div className="flex flex-wrap gap-1.5 text-[11px] font-medium">
@@ -18249,126 +20165,74 @@ export default function App() {
                               <span className="bg-orange-50/60 text-orange-700 px-2 py-[2px] rounded-full ring-1 ring-inset ring-orange-200">{task.ddl}</span>
                               {task.creatorName && <span className="bg-[#5B7BFE]/6 text-[#3652c9] px-2 py-[2px] rounded-full ring-1 ring-inset ring-[#5B7BFE]/25">发起人:{task.creatorName}</span>}
                             </div>
-                            {task.collaborators.length > 0 && (
-                              <div className="mt-2 flex flex-wrap gap-1.5">
-                                {task.collaborators.map((item) => (
-                                  <span
-                                    key={item.userId}
-                                    className={`px-2 py-[2px] rounded-full text-[10px] font-medium ring-1 ring-inset ${
-                                      item.inboxStatus === 'accepted'
-                                        ? 'ring-emerald-200 text-emerald-700'
-                                        : item.inboxStatus === 'returned'
-                                          ? 'ring-rose-200 text-rose-700'
-                                          : 'ring-gray-200 text-gray-500'
-                                    }`}
-                                  >
-                                    {item.fullName} · {item.inboxStatus === 'accepted' ? '已接收' : item.inboxStatus === 'returned' ? '已退回' : '待处理'}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
                           </div>
                           <div className="flex flex-col gap-2">
-                            <Button onClick={() => void handleConfirmTasks([task.id])}>确认</Button>
-                            <Button
-                              onClick={() => {
-                                setRejectingTaskIds([task.id]);
-                                setIsRejectModalOpen(true);
-                              }}
-                            >
-                              退回
-                            </Button>
+                            <Button onClick={() => void handleConfirmTasks([task.id])}>{actionLabel}</Button>
+                            {!isNotification && task.viewerCapabilities?.includes('return') && (
+                              <Button
+                                onClick={() => {
+                                  setRejectingTaskIds([task.id]);
+                                  setRejectReason('');
+                                  setIsRejectModalOpen(true);
+                                }}
+                              >
+                                退回
+                              </Button>
+                            )}
                           </div>
                         </div>
-                      ))}
-                      {filteredOutboundPendingTasks.length > 0 && (
-                        <div className="text-[9.5px] font-semibold uppercase tracking-[0.16em] text-amber-700 px-1 pt-2">
-                          · 等待对方确认
-                        </div>
+                        );
+                      })}
+                      {actionableInboxTasks.length === 0 && (
+                        <p className="py-6 text-center text-[12px] text-gray-400">没有等待你处理的协作事项。</p>
                       )}
+                    </div>
+                  </details>
+                  <details open className="rounded-xl border border-amber-100 bg-amber-50/20">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-[13px] font-semibold text-gray-800">等待负责人确认</span>
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700">{filteredOutboundPendingTasks.length}</span>
+                    </summary>
+                    <div className="space-y-3 border-t border-amber-100 p-3">
                       {filteredOutboundPendingTasks.map((task) => (
                         <div key={`outbound-${task.id}`} className="relative rounded-xl bg-white px-5 py-3.5 ring-1 ring-inset ring-gray-100 flex items-start gap-3 before:absolute before:left-0 before:top-3.5 before:bottom-3.5 before:w-[3px] before:rounded-r-full before:bg-amber-400/60">
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2 mb-2">
                               <span className="text-[14px] font-medium text-gray-900 tracking-tight">{task.title}</span>
-                              <span className="px-2 py-[2px] rounded-full text-[9.5px] font-semibold uppercase tracking-[0.12em] text-amber-700 ring-1 ring-inset ring-amber-200">
-                                待 {task.collaborationSummary.pending || 0} 人确认
-                              </span>
+                              <span className="rounded-full px-2 py-[2px] text-[9.5px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-200">负责人待接受</span>
                             </div>
-                            <p className="text-[12px] text-gray-500 mb-2 leading-relaxed">{task.desc || '你发起的协作任务正在等待对方确认。'}</p>
+                            <p className="text-[12px] text-gray-500 mb-2 leading-relaxed">{task.desc || '你发起的任务正在等待负责人接受。'}</p>
                             <div className="flex flex-wrap gap-1.5 text-[11px] font-medium">
                               <span className="bg-[#FAFAFA] text-gray-600 px-2 py-[2px] rounded-full ring-1 ring-inset ring-gray-200">{task.ownerName}</span>
                               <span className="bg-orange-50/60 text-orange-700 px-2 py-[2px] rounded-full ring-1 ring-inset ring-orange-200">{task.ddl}</span>
-                              {task.creatorName && <span className="bg-[#5B7BFE]/6 text-[#3652c9] px-2 py-[2px] rounded-full ring-1 ring-inset ring-[#5B7BFE]/25">发起人:{task.creatorName}</span>}
-                            </div>
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {task.collaborators.map((item) => (
-                                <span
-                                  key={item.userId}
-                                  className={`px-2 py-[2px] rounded-full text-[10px] font-medium ring-1 ring-inset ${
-                                    item.inboxStatus === 'accepted'
-                                      ? 'ring-emerald-200 text-emerald-700'
-                                      : item.inboxStatus === 'returned'
-                                        ? 'ring-rose-200 text-rose-700'
-                                        : 'ring-amber-200 text-amber-700'
-                                  }`}
-                                >
-                                  {item.fullName} · {item.inboxStatus === 'accepted' ? '已接收' : item.inboxStatus === 'returned' ? '已退回' : '待确认'}
-                                </span>
-                              ))}
                             </div>
                           </div>
-                          <div className="flex flex-col gap-2">
-                            <Button onClick={() => openTaskEditor(task)}>查看任务</Button>
-                          </div>
+                          <Button onClick={() => openTaskEditor(task)}>查看任务</Button>
                         </div>
                       ))}
-                    </>
-                  )}
-                  {inboundNotificationTasks.length > 0 && (
-                    <>
-                      <div className="text-[10px] font-semibold uppercase tracking-[0.18em] text-sky-700 px-1 pt-2">
-                        系统通知
-                      </div>
-                      {inboundNotificationTasks.map((task) => (
-                        <div key={`notice-${task.id}`} className="relative rounded-xl bg-white px-5 py-3.5 ring-1 ring-inset ring-gray-100 flex items-start gap-3 before:absolute before:left-0 before:top-3.5 before:bottom-3.5 before:w-[3px] before:rounded-r-full before:bg-sky-400/60">
-                          <input
-                            type="checkbox"
-                            checked={selectedInboxIds.includes(task.id)}
-                            onChange={(event) => {
-                              setSelectedInboxIds((prev) =>
-                                event.target.checked ? [...prev, task.id] : prev.filter((item) => item !== task.id),
-                              );
-                            }}
-                            className="mt-1 h-4 w-4 rounded border-gray-300 text-[#5B7BFE] focus:ring-[#5B7BFE]"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-2 mb-2">
-                              <span className="px-2 py-[2px] rounded-full text-[9.5px] font-semibold uppercase tracking-[0.12em] text-sky-700 ring-1 ring-inset ring-sky-200">通知</span>
-                              <span className="text-[14px] font-medium text-gray-900 tracking-tight">{task.title}</span>
-                            </div>
-                            <p className="text-[12px] text-gray-500 mb-2 leading-relaxed">{task.desc || '来自内部协作系统的新事项。'}</p>
-                            <div className="flex flex-wrap gap-1.5 text-[11px] font-medium">
-                              <span className="bg-[#FAFAFA] text-gray-600 px-2 py-[2px] rounded-full ring-1 ring-inset ring-gray-200">{task.ownerName}</span>
-                              <span className="bg-orange-50/60 text-orange-700 px-2 py-[2px] rounded-full ring-1 ring-inset ring-orange-200">{task.ddl}</span>
-                              {task.creatorName && <span className="bg-[#5B7BFE]/6 text-[#3652c9] px-2 py-[2px] rounded-full ring-1 ring-inset ring-[#5B7BFE]/25">发起人:{task.creatorName}</span>}
-                            </div>
-                          </div>
-                          <div className="flex flex-col gap-2">
-                            <Button onClick={() => void handleConfirmTasks([task.id])}>收到</Button>
-                          </div>
-                        </div>
-                      ))}
-                    </>
-                  )}
+                      {filteredOutboundPendingTasks.length === 0 && (
+                        <p className="py-6 text-center text-[12px] text-gray-400">没有等待负责人接受的任务。</p>
+                      )}
+                    </div>
+                  </details>
                   {inboundConfirmableTasks.length === 0 && filteredOutboundPendingTasks.length === 0 && inboundNotificationTasks.length === 0 && (
                     <div className="text-center py-16 text-gray-400">
                       <div className="mx-auto mb-3 w-10 h-10 rounded-full bg-emerald-50/60 flex items-center justify-center ring-1 ring-inset ring-emerald-200">
                         <Inbox className="w-5 h-5 text-emerald-500" />
                       </div>
-                      <p className="text-[13px] font-medium text-gray-700 mb-1 tracking-tight">{inboxFiltersHideTasks ? '当前筛选下没有待处理协作' : '收件箱已清空'}</p>
+                      <p className="text-[13px] font-medium text-gray-700 mb-1 tracking-tight">
+                        {inboxFiltersHideTasks
+                          ? '当前筛选下没有待处理协作'
+                          : authState.sessionMode !== 'cloud'
+                            ? '本机暂无系统通知'
+                            : '收件箱已清空'}
+                      </p>
                       <p className="text-[12px] text-gray-400 leading-relaxed">
-                        {inboxFiltersHideTasks ? '调整时间范围后,可以查看其它待确认或等待确认的协作任务。' : '待你确认或等待对方确认的协作任务会出现在这里。'}
+                        {inboxFiltersHideTasks
+                          ? '调整时间范围后,可以查看其它待确认或等待确认的协作任务。'
+                          : authState.sessionMode !== 'cloud'
+                            ? '跨人员邀请需连接组织；当前页面不会把未连接状态冒充为空协作数据。'
+                            : '待你确认或等待对方确认的协作任务会出现在这里。'}
                       </p>
                     </div>
                   )}
@@ -18378,13 +20242,21 @@ export default function App() {
           )}
 
           {taskViewMode === 'calendar' && (
-            <div className="space-y-3">
+            <div>
               <TaskCalendarView
                 tasks={calendarTasks}
-                clientColorById={clientColorById}
                 currentUserId={currentSessionUser?.id || null}
+                scrollViewportRef={taskViewportRef}
+                navigationRequest={taskCalendarNavigationRequest}
+                projectFilter={(
+                  <TaskProjectFilter
+                  projects={taskProjectFilterOptions}
+                  selectedProjectIds={selectedTaskProjectIds}
+                  onChange={setSelectedTaskProjectIds}
+                  />
+                )}
                 calendarDisplayMode={taskCalendarDisplayMode}
-                onSetCalendarDisplayMode={setTaskCalendarDisplayMode}
+                onSetCalendarDisplayMode={handleTaskCalendarDisplayMode}
                 calendarDate={taskCalendarDate}
                 selectedDate={taskSelectedDate}
                 onSelectDate={handleTaskCalendarDateSelect}
@@ -18392,6 +20264,7 @@ export default function App() {
                 onAlignCalendarDate={handleAlignTaskCalendarDate}
                 onGoToToday={handleCalendarToday}
                 onOpenTaskEditor={openTaskEditor}
+                onOpenTaskDetail={openTaskDetail}
                 onToggleTaskStatus={toggleTaskStatus}
                 onRescheduleTask={handleRescheduleTask}
                 onUpdateTaskDuration={handleUpdateTaskDuration}
@@ -18420,13 +20293,18 @@ export default function App() {
           )}
 
           {taskViewMode === 'plan' && (
-            <PlanWorkshopView
-              value={orgModelState}
-              currentUser={currentSessionUser}
-              onSavePlan={handleSavePlanFromWorkshop}
-              onOpenTask={(t) => openTaskEditor(t)}
-              onGenerateTaskFromPlanItem={handleGenerateTaskFromPlanItem}
-            />
+            authState.sessionMode === 'cloud' ? (
+              <PlanWorkshopView
+                value={orgModelState}
+                currentUser={currentSessionUser}
+                taskRefreshRevision={planWorkshopTaskRefreshRevision}
+                onSavePlan={handleSavePlanFromWorkshop}
+                onOpenTask={(t) => openTaskEditor(t)}
+                onGenerateTaskFromPlanItem={handleGenerateTaskFromPlanItem}
+              />
+            ) : (
+              <OrganizationPlanConnectionBoundary onConnect={() => openCloudAuthModal('login')} />
+            )
           )}
 
           {taskViewMode === 'event_lines' && (() => {
@@ -18715,7 +20593,7 @@ export default function App() {
                         )}
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); void openEventLineDetail(el.id); }}
+                          onClick={(e) => { e.stopPropagation(); void openEventLineDetail(el.id, { clarify: true }); }}
                           title="编辑事件线"
                           aria-label="编辑"
                           className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-white border border-gray-200 text-gray-500 hover:bg-[#EEF2FF] hover:text-[#5B7BFE] hover:border-[#C7D5FF] transition"
@@ -18775,10 +20653,16 @@ export default function App() {
                   onClick={(e) => {
                     const downedHere = backdropMouseDownRef.current;
                     backdropMouseDownRef.current = false;
-                    if (downedHere && e.target === e.currentTarget && !isDeletingEventLine) setEventLineConfirm(null);
+                    if (downedHere && e.target === e.currentTarget) closeEventLineConfirm();
                   }}
                 >
-                  <div className="w-full max-w-md rounded-xl border border-gray-200 bg-white p-6 shadow-2xl">
+                  <div
+                    ref={eventLineConfirmDialogRef}
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={eventLineConfirm.mode === 'single' ? '确认删除事件线' : '一键清理空事件线'}
+                    className="w-full max-w-md rounded-xl border border-gray-200 bg-white p-6 shadow-2xl"
+                  >
                     <div className="flex items-start gap-3 mb-4">
                       <div className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-50 ring-1 ring-rose-200">
                         <AlertTriangle size={16} strokeWidth={2} className="text-rose-600" />
@@ -18831,7 +20715,8 @@ export default function App() {
                     <div className="mt-6 flex items-center justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() => { if (!isDeletingEventLine) setEventLineConfirm(null); }}
+                        ref={eventLineConfirmCancelButtonRef}
+                        onClick={closeEventLineConfirm}
                         disabled={isDeletingEventLine}
                         className="inline-flex h-9 items-center rounded-md border border-gray-200 bg-white px-4 text-[12.5px] font-medium text-gray-700 transition-all hover:border-gray-300 hover:bg-gray-50 disabled:opacity-60 disabled:cursor-not-allowed"
                       >
@@ -19071,8 +20956,11 @@ export default function App() {
               {/* ── 顶部控制栏 · 极简 typography ── */}
               <div className="flex items-end justify-between gap-6 py-5 shrink-0">
                 <div className="flex items-baseline gap-6">
-                  <h1 className="text-[26px] font-light tracking-tight text-gray-900">周复盘</h1>
-                  <div className="flex items-center gap-5 pb-1">
+                  <div>
+                    <h1 className="text-[26px] font-light tracking-tight text-gray-900">周复盘</h1>
+                    <p className="mt-1 text-[11px] text-gray-400">回看任务推进，并把有效判断带入下一周</p>
+                  </div>
+                  <div className="flex items-center gap-5 pb-1" aria-label="复盘内容域">
                     <button
                       type="button"
                       onClick={() => setReviewScope('work')}
@@ -19082,7 +20970,7 @@ export default function App() {
                           : 'text-gray-400 hover:text-gray-700'
                       }`}
                     >
-                      组织复盘
+                      工作复盘
                     </button>
                     <button
                       type="button"
@@ -19110,13 +20998,13 @@ export default function App() {
                     </span>
                     <span className="text-gray-200">·</span>
                     <span className="inline-flex items-baseline gap-1.5 text-[11px] text-gray-400">
-                      <span className="text-[15px] font-semibold text-emerald-600">{activeReviewRows.filter(r => r.task.status === 'done').length}</span>
-                      完成
+                      <span className="text-[15px] font-semibold text-emerald-600">{completedReviewCount}</span>
+                      已复盘
                     </span>
                     <span className="text-gray-200">·</span>
                     <span className="inline-flex items-baseline gap-1.5 text-[11px] text-gray-400">
-                      <span className="text-[15px] font-semibold text-amber-600">{activeReviewRows.filter(r => r.task.status !== 'done').length}</span>
-                      未完成
+                      <span className="text-[15px] font-semibold text-amber-600">{pendingReviewCount}</span>
+                      未复盘
                     </span>
                   </div>
 
@@ -19153,13 +21041,12 @@ export default function App() {
                 </div>
               </div>
 
-              {/* ── 模块 tab + 视角胶囊 · 极简下划线 ── */}
+              {/* ── 两个一级标签 + 本周概览范围下拉 ── */}
               <div className="flex items-center justify-between border-b border-gray-100 shrink-0 overflow-x-auto">
                 <div className="flex items-center gap-10">
                   {([
-                    { id: 'overview' as const, label: '本周概览' },
-                    { id: 'events' as const, label: '事件复盘' },
-                    { id: 'signals' as const, label: '部门信号' },
+                    { id: 'events' as const, label: reviewScope === 'work' ? '事件复盘' : '成长事项' },
+                    { id: 'overview' as const, label: reviewScope === 'work' ? '本周概览' : '成长概览' },
                   ]).map((tab) => (
                     <button
                       key={tab.id}
@@ -19178,107 +21065,38 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <div className="flex shrink-0 items-center gap-5 pb-3">
-                  {shouldShowReviewPerspectiveSwitch && (() => {
-                    const hasMine = availableReviewPerspectives.some((o) => o.key === 'mine');
-                    const hasDepartment = availableReviewPerspectives.some((o) => o.key === 'department');
-                    const hasOrganization = availableReviewPerspectives.some((o) => o.key === 'organization');
-                    const currentDeptName = reviewDepartmentId
-                      ? (reviewDepartmentOptions.find((d) => d.id === reviewDepartmentId)?.name || '部门视角')
-                      : (reviewDepartmentOptions[0]?.name || '部门视角');
-                    const isDeptActive = reviewPerspective === 'department';
-                    const baseBtn = 'text-[12px] font-medium tracking-wide transition-colors whitespace-nowrap';
-                    const activeBtn = 'text-gray-900 underline underline-offset-[6px] decoration-[1.5px]';
-                    const idleBtn = 'text-gray-400 hover:text-gray-700';
-                    return (
-                      <div className="flex items-center gap-5">
-                        {hasMine && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReviewPerspective('mine');
-                              setReviewDepartmentId('');
-                            }}
-                            className={`${baseBtn} ${reviewPerspective === 'mine' ? activeBtn : idleBtn}`}
-                          >
-                            我的视角
-                          </button>
-                        )}
-                        {hasDepartment && (
-                          <div className="relative" ref={reviewDeptDropdownRef}>
-                            <button
-                              type="button"
-                              data-dept-trigger="1"
-                              onClick={(e) => {
-                                if (reviewDepartmentOptions.length <= 1) {
-                                  const onlyId = reviewDepartmentOptions[0]?.id || '';
-                                  setReviewPerspective('department');
-                                  if (onlyId) setReviewDepartmentId(onlyId);
-                                  setReviewScope('work');
-                                  return;
-                                }
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                setReviewDeptDropdownAnchor({ top: rect.bottom + 6, left: rect.left });
-                                setReviewDeptDropdownOpen((v) => !v);
-                              }}
-                              className={`${baseBtn} inline-flex items-center gap-1 ${isDeptActive ? activeBtn : idleBtn}`}
-                            >
-                              {isDeptActive && reviewDepartmentOptions.length > 1
-                                ? currentDeptName
-                                : (reviewDepartmentOptions.length <= 1 ? (currentDeptName || '部门视角') : '部门视角')}
-                              {reviewDepartmentOptions.length > 1 && (
-                                <ChevronDown
-                                  size={11}
-                                  strokeWidth={1.8}
-                                  className={`${isDeptActive ? 'text-gray-900' : 'text-gray-300'} transition-transform ${reviewDeptDropdownOpen ? 'rotate-180' : ''}`}
-                                />
-                              )}
-                            </button>
-                            {reviewDeptDropdownOpen && reviewDepartmentOptions.length > 1 && reviewDeptDropdownAnchor && (
-                              <div
-                                className="fixed z-[9999] min-w-[160px] border border-gray-100 bg-white shadow-[0_8px_30px_rgba(0,0,0,0.08)]"
-                                style={{ top: reviewDeptDropdownAnchor.top, left: reviewDeptDropdownAnchor.left }}
-                              >
-                                {reviewDepartmentOptions.map((department) => (
-                                  <button
-                                    key={department.id}
-                                    type="button"
-                                    onClick={() => {
-                                      setReviewPerspective('department');
-                                      setReviewDepartmentId(department.id);
-                                      setReviewScope('work');
-                                      setReviewDeptDropdownOpen(false);
-                                    }}
-                                    className={`w-full px-4 py-2.5 text-left text-[12px] transition-colors hover:bg-gray-50 ${
-                                      isDeptActive && reviewDepartmentId === department.id
-                                        ? 'font-semibold text-gray-900'
-                                        : 'text-gray-600'
-                                    }`}
-                                  >
-                                    {department.name}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                        {hasOrganization && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReviewPerspective('organization');
-                              setReviewDepartmentId('');
-                              setReviewScope('work');
-                            }}
-                            className={`${baseBtn} ${reviewPerspective === 'organization' ? activeBtn : idleBtn}`}
-                          >
-                            组织视角
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })()}
-                </div>
+                {reviewScope === 'work' && activeReviewTab === 'overview' && shouldShowReviewPerspectiveSwitch && (
+                  <label className="mb-2 flex shrink-0 items-center gap-2 text-[11px] text-gray-400">
+                    <span>查看范围</span>
+                    <select
+                      aria-label="本周概览视角"
+                      value={reviewPerspective === 'department' ? `department:${reviewDepartmentId}` : reviewPerspective}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (value.startsWith('department:')) {
+                          setReviewPerspective('department');
+                          setReviewDepartmentId(value.slice('department:'.length));
+                        } else {
+                          setReviewPerspective(value as 'organization' | 'mine');
+                          setReviewDepartmentId('');
+                        }
+                      }}
+                      className="h-8 min-w-[150px] rounded-lg border border-gray-200 bg-white px-3 text-[12px] font-medium text-gray-700 outline-none transition focus:border-[#5B7BFE]"
+                    >
+                      {availableReviewPerspectives.map((option, index) => {
+                        const value = option.key === 'department'
+                          ? `department:${option.departmentId || reviewDepartmentOptions[index]?.id || ''}`
+                          : option.key;
+                        const label = option.key === 'organization'
+                          ? '组织'
+                          : option.key === 'mine'
+                            ? '我的工作'
+                            : (option.departmentName || '部门');
+                        return <option key={`${value}:${index}`} value={value}>{label}</option>;
+                      })}
+                    </select>
+                  </label>
+                )}
               </div>
 
               {/* ── 内容区域（独立滚动，填满剩余高度） ── */}
@@ -19287,6 +21105,16 @@ export default function App() {
               {/* ── 本周概览 · 极简 typography ── */}
               {activeReviewTab === 'overview' && (
                 <div className="max-w-5xl space-y-16 pt-10 pb-20">
+                  <section className="space-y-2" aria-label="复盘覆盖情况">
+                    <p className="rounded-lg border border-blue-100 bg-blue-50/60 px-4 py-3 text-[12px] leading-5 text-blue-800">
+                      {reviewScope === 'work' ? '本周概览' : '成长概览'}基于 <span className="font-semibold">{completedReviewCount}</span> 条已完成复盘的任务生成，另有 <span className="font-semibold">{pendingReviewCount}</span> 条相关任务尚未复盘。
+                    </p>
+                    {completedReviewCount === 0 && (
+                      <p className="rounded-lg bg-slate-50 px-4 py-3 text-[12px] leading-5 text-slate-600">
+                        当前内容主要依据任务记录自动生成。完成{reviewScope === 'work' ? '事件复盘' : '成长复盘'}后，结果会更准确、更有个人判断。
+                      </p>
+                    )}
+                  </section>
                   {/* 本周总览 · quote 风格 */}
                   <section>
                     <div className="flex items-center justify-between mb-6">
@@ -19314,10 +21142,22 @@ export default function App() {
                               ? '智能概览'
                               : weeklyOverviewMaterialPackEmpty
                                 ? '基础概览'
+                                : weeklyOverviewHasFailed
+                                  ? '更新未完成'
                                 : '规则概览'}
                         </span>
                       )}
                     </div>
+                    {reviewScope === 'work' && weeklyOverviewMaterialPackEmpty && (
+                      <p className="mb-5 rounded-lg bg-amber-50 px-4 py-3 text-[12px] leading-5 text-amber-800">
+                        本周复盘已保存；当前已完成复盘的材料不足，暂时保留基础概览。补充事件复盘后可再次生成。
+                      </p>
+                    )}
+                    {reviewScope === 'work' && weeklyOverviewHasFailed && !weeklyOverviewMaterialPackEmpty && (
+                      <p className="mb-5 rounded-lg bg-amber-50 px-4 py-3 text-[12px] leading-5 text-amber-800">
+                        智能概览暂未更新，当前内容仍按基础规则展示。你可以稍后再次生成。
+                      </p>
+                    )}
                     <div className="border-l-[2px] border-gray-200 pl-6">
                       {activeWeeklyOverview.totalCount > 0 ? (
                         <p className="text-[18px] font-light leading-[1.75] tracking-tight text-gray-800">
@@ -19410,6 +21250,21 @@ export default function App() {
                       </div>
                     </section>
                   )}
+                  {reviewScope === 'work' && reviewPerspective !== 'mine' && (
+                    <DepartmentSignalsView
+                      weekLabel={selectedReviewWeekLabel || null}
+                      perspective={reviewPerspective as 'organization' | 'department'}
+                      departmentId={reviewRequestDepartmentId}
+                      onOpenTask={(taskId) => {
+                        const task = tasks.find((item) => item.id === taskId);
+                        if (task) {
+                          openTaskDetail(task);
+                        } else {
+                          flash('info', '任务来源仍然有效，但当前账号的任务详情投影尚未载入。');
+                        }
+                      }}
+                    />
+                  )}
                 </div>
               )}
 
@@ -19423,8 +21278,8 @@ export default function App() {
                       </h2>
                       <p className="mt-1 text-[12px] text-gray-400 max-w-xl leading-relaxed">
                         {reviewScope === 'work'
-                          ? '系统按事件线归并相近任务，真正的复盘判断由你写'
-                          : '成长事项按事件线归并，避免重复围绕同一件事'}
+                          ? '只呈现你负责或已接受协作的事项；系统负责归并，真正的复盘判断由你写'
+                          : '只呈现你的个人成长事项；个人内容不会进入部门或组织视角'}
                       </p>
                     </div>
                     <span className="text-[11px] tabular-nums text-gray-400">
@@ -19437,12 +21292,12 @@ export default function App() {
                   {activeReviewGroups.length === 0 && (
                     <div className="py-24 text-center">
                       <p className="text-[14px] font-semibold text-gray-700">
-                        {reviewScope === 'work' ? '本周尚无可复盘的任务' : '本周尚无带私人标签的任务'}
+                        {reviewScope === 'work' ? '本周尚无与你直接相关的可复盘任务' : '本周尚无个人成长事项'}
                       </p>
                       <p className="mt-3 text-[12px] leading-relaxed text-gray-400 max-w-md mx-auto">
                         {reviewScope === 'work'
-                          ? '先在任务列表推进本周的工作，完成的任务会自动出现在这里。'
-                          : '给任务添加私人标签后，它会自动进入成长复盘。'}
+                          ? '你负责或接受协作的任务会自动进入这里，仅发起但未参与的任务不会出现。'
+                          : '明确标记为个人或私密的任务会进入成长复盘，并始终只对本人可见。'}
                       </p>
                     </div>
                   )}
@@ -19737,19 +21592,6 @@ export default function App() {
                     })}
                   </div>
                 </div>
-              )}
-
-              {/* ── 部门信号 · 协作驾驶舱 ── */}
-              {activeReviewTab === 'signals' && (
-                <DepartmentSignalsView
-                  weekLabel={selectedReviewWeekLabel || null}
-                  perspective={
-                    reviewPerspective === 'mine'
-                      ? 'organization'
-                      : (reviewPerspective as 'organization' | 'department')
-                  }
-                  departmentId={reviewRequestDepartmentId}
-                />
               )}
 
               </div>{/* end overflow-y-auto */}
@@ -20075,11 +21917,19 @@ export default function App() {
 
         {isTemplateListOpen && (
           <div className="fixed inset-0 z-[95] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4" onClick={() => setIsTemplateListOpen(false)}>
-            <div className="bg-white w-full max-w-xl rounded-2xl shadow-2xl flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div
+              ref={templateListDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="task-template-list-title"
+              tabIndex={-1}
+              className="bg-white w-full max-w-xl rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
               {/* Header */}
               <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100">
-                <h2 className="text-lg font-semibold text-gray-800 tracking-wide">任务模板</h2>
-                <button onClick={() => setIsTemplateListOpen(false)} className="p-1 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full transition-colors">
+                <h2 id="task-template-list-title" className="text-lg font-semibold text-gray-800 tracking-wide">任务模板</h2>
+                <button ref={templateListCloseButtonRef} type="button" aria-label="关闭任务模板列表" onClick={() => setIsTemplateListOpen(false)} className="p-1 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full transition-colors">
                   <X size={20} />
                 </button>
               </div>
@@ -20095,7 +21945,18 @@ export default function App() {
                   return (
                     <div
                       key={mod.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`选择模板 ${mod.name}`}
                       onClick={() => {
+                        setPendingTemplateChainDraft(null);
+                        setEditingTask((prev) => ({ ...prev, projectModuleId: mod.id, projectModuleTouched: true, projectModuleReason: `已选择模板：${mod.name}`, projectFlowId: '', projectFlowTouched: true, projectFlowReason: '' }));
+                        setIsTemplateListOpen(false);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+                        event.preventDefault();
+                        setPendingTemplateChainDraft(null);
                         setEditingTask((prev) => ({ ...prev, projectModuleId: mod.id, projectModuleTouched: true, projectModuleReason: `已选择模板：${mod.name}`, projectFlowId: '', projectFlowTouched: true, projectFlowReason: '' }));
                         setIsTemplateListOpen(false);
                       }}
@@ -20116,8 +21977,10 @@ export default function App() {
                         <p className="text-sm text-gray-500 leading-relaxed line-clamp-2" title={mod.goal || ''}>{mod.goal || '暂无描述'}</p>
                       </div>
                       {/* Hover actions */}
-                      <div className="absolute bottom-4 right-4 flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200" onClick={(e) => e.stopPropagation()}>
+                      <div className="absolute bottom-4 right-4 flex items-center gap-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200" onClick={(e) => e.stopPropagation()}>
                         <button
+                          type="button"
+                          aria-label={`编辑模板 ${mod.name}`}
                           onClick={() => {
                             setTemplateEditorMode('edit');
                             setTemplateListEditingModuleId(mod.id);
@@ -20127,6 +21990,7 @@ export default function App() {
                               tasks: parsed?.tasks || [],
                               options: parsed?.options || { autoCreateEventLine: true, aiFillEmpty: false },
                             });
+                            templateListRestoreFocusRef.current = false;
                             setIsTemplateListOpen(false);
                             setIsTemplateEditorOpen(true);
                           }}
@@ -20136,6 +22000,8 @@ export default function App() {
                           <Pencil size={16} />
                         </button>
                         <button
+                          type="button"
+                          aria-label={`删除模板 ${mod.name}`}
                           onClick={() => {
                             if (!window.confirm(`确认删除模板"${mod.name}"？`)) return;
                             const clientId = editingTask.clientId || organizationClientId;
@@ -20167,7 +22033,12 @@ export default function App() {
               {/* Footer */}
               <div className="p-4 border-t border-gray-100 bg-white">
                 <button
-                  onClick={() => { setIsTemplateListOpen(false); void handleCreateProjectModuleFromTask(); }}
+                  type="button"
+                  onClick={() => {
+                    templateListRestoreFocusRef.current = false;
+                    setIsTemplateListOpen(false);
+                    void handleCreateProjectModuleFromTask();
+                  }}
                   className="w-full py-2.5 flex items-center justify-center gap-2 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg font-medium transition-colors"
                 >
                   <Plus size={18} />
@@ -20182,30 +22053,13 @@ export default function App() {
           <TaskTemplateEditorModal
             mode={templateEditorMode}
             initialData={templateEditorInitialData}
-            onClose={() => setIsTemplateEditorOpen(false)}
+            onClose={() => {
+              setIsTemplateEditorOpen(false);
+              window.setTimeout(() => templateListTriggerRef.current?.focus(), 0);
+            }}
             onSave={(data) => void handleSaveTemplate(data)}
           />
         )}
-
-        {/* AICommandModal 替换 SmartTaskParseModal (顾源源 5/24 §M1).
-            SmartTaskParseModal 文件保留 (顾源源 §6 "原智能建任务必须保留"), 可随时回滚.
-            AICommandModal 内置 2 mode: quick_task 走原 aiParseTask, ai_command 走新 bot 链路. */}
-        <AICommandModal
-          open={isSmartParseModalOpen}
-          onClose={() => setIsSmartParseModalOpen(false)}
-          onQuickTaskParsed={handleSmartParseResult}
-          knownClientNames={clients.map((c) => c.name).filter(Boolean) as string[]}
-          clientsForResolve={clients
-            .filter((c) => c.id && c.name)
-            .map((c) => ({ id: c.id, name: c.name }))}
-          currentUserId={currentSessionUser?.id || undefined}
-          onPlanStarted={(info) => setActivePlanRun(info)}
-          taskLists={taskLists.map((l) => ({ id: l.id, name: l.name }))}
-          defaultListId={taskSettingsState?.defaultListId || taskLists[0]?.id || null}
-          currentOwnerName={currentSessionUser?.fullName || ''}
-          onBatchTasksCreated={(created) => setTasks((prev) => [...created, ...prev])}
-        />
-
 
         {activeEventLine && (() => {
           const el = activeEventLine.eventLine;
@@ -20236,6 +22090,19 @@ export default function App() {
                     <X size={20} />
                   </button>
                   <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={isEventLineClarifyMode}
+                      className={`border px-3 py-1.5 rounded-lg flex items-center gap-1.5 text-[12px] transition-colors ${
+                        isEventLineClarifyMode
+                          ? 'border-blue-200 bg-blue-50 text-blue-700'
+                          : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50 hover:border-gray-300'
+                      }`}
+                      onClick={() => setIsEventLineClarifyMode((value) => !value)}
+                    >
+                      <Pencil size={14} />
+                      编辑当前态
+                    </button>
                     <button
                       type="button"
                       disabled={isMergingEventLine}
@@ -20321,6 +22188,98 @@ export default function App() {
 
               {/* --- SCROLLABLE BOTTOM --- */}
               <div className="flex-1 overflow-y-auto px-8 pt-6 pb-10">
+                {isEventLineClarifyMode && (
+                  <section
+                    aria-label="编辑事件线当前态"
+                    className="mb-8 rounded-2xl border border-blue-100 bg-blue-50/40 p-5"
+                  >
+                    <div className="flex items-start justify-between gap-4">
+                      <div>
+                        <h3 className="text-[13px] font-bold text-gray-900">编辑事件线当前态</h3>
+                        <p className="mt-1 text-[11px] leading-5 text-gray-500">
+                          保存后，任务卡、周复盘与 AI 上下文会统一读取这些字段。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEventLineClarificationDraft(buildEventLineClarificationDraft(el));
+                          setIsEventLineClarifyMode(false);
+                        }}
+                        disabled={isSavingEventLineClarification}
+                        className="text-[11px] font-medium text-gray-400 hover:text-gray-700 disabled:opacity-50"
+                      >
+                        取消编辑
+                      </button>
+                    </div>
+                    <div className="mt-4 grid grid-cols-2 gap-3">
+                      <label className="space-y-1 text-[11px] font-medium text-gray-500">
+                        当前阶段
+                        <input
+                          value={eventLineClarificationDraft.stage}
+                          onChange={(event) => setEventLineClarificationDraft((previous) => ({ ...previous, stage: event.target.value }))}
+                          disabled={isSavingEventLineClarification}
+                          className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal text-gray-800 outline-none focus:border-blue-400"
+                        />
+                      </label>
+                      <label className="space-y-1 text-[11px] font-medium text-gray-500">
+                        推进意图
+                        <input
+                          value={eventLineClarificationDraft.intent}
+                          onChange={(event) => setEventLineClarificationDraft((previous) => ({ ...previous, intent: event.target.value }))}
+                          disabled={isSavingEventLineClarification}
+                          className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal text-gray-800 outline-none focus:border-blue-400"
+                        />
+                      </label>
+                      <label className="col-span-2 space-y-1 text-[11px] font-medium text-gray-500">
+                        当前摘要
+                        <textarea
+                          value={eventLineClarificationDraft.summary}
+                          onChange={(event) => setEventLineClarificationDraft((previous) => ({ ...previous, summary: event.target.value }))}
+                          disabled={isSavingEventLineClarification}
+                          className="min-h-16 w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal leading-5 text-gray-800 outline-none focus:border-blue-400"
+                        />
+                      </label>
+                      <label className="space-y-1 text-[11px] font-medium text-gray-500">
+                        当前阻塞
+                        <textarea
+                          value={eventLineClarificationDraft.currentBlocker}
+                          onChange={(event) => setEventLineClarificationDraft((previous) => ({ ...previous, currentBlocker: event.target.value }))}
+                          disabled={isSavingEventLineClarification}
+                          className="min-h-20 w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal leading-5 text-gray-800 outline-none focus:border-blue-400"
+                        />
+                      </label>
+                      <label className="space-y-1 text-[11px] font-medium text-gray-500">
+                        下一步
+                        <textarea
+                          value={eventLineClarificationDraft.nextStep}
+                          onChange={(event) => setEventLineClarificationDraft((previous) => ({ ...previous, nextStep: event.target.value }))}
+                          disabled={isSavingEventLineClarification}
+                          className="min-h-20 w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal leading-5 text-gray-800 outline-none focus:border-blue-400"
+                        />
+                      </label>
+                      <label className="col-span-2 space-y-1 text-[11px] font-medium text-gray-500">
+                        最近决策
+                        <textarea
+                          value={eventLineClarificationDraft.recentDecision}
+                          onChange={(event) => setEventLineClarificationDraft((previous) => ({ ...previous, recentDecision: event.target.value }))}
+                          disabled={isSavingEventLineClarification}
+                          className="min-h-16 w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal leading-5 text-gray-800 outline-none focus:border-blue-400"
+                        />
+                      </label>
+                    </div>
+                    <div className="mt-4 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveEventLineClarification()}
+                        disabled={isSavingEventLineClarification}
+                        className="rounded-lg bg-blue-600 px-4 py-2 text-[12px] font-bold text-white transition hover:bg-blue-700 disabled:cursor-wait disabled:opacity-60"
+                      >
+                        {isSavingEventLineClarification ? '正在保存…' : '保存当前态'}
+                      </button>
+                    </div>
+                  </section>
+                )}
                 {/* Linked tasks */}
                 <div className="mb-8">
                   <h3 className="text-[11px] text-gray-500 uppercase tracking-widest font-medium mb-3">
@@ -20446,26 +22405,6 @@ export default function App() {
                 name: target.eventLineName,
                 clientName: target.clientName || undefined,
               });
-            }}
-            onExportWord={(draft) => {
-              void (async () => {
-                try {
-                  const response = await fetch(`${window.yiyuWorkbench?.backendBaseUrl || 'http://127.0.0.1:47829'}/api/v1/event-lines/${reportEventLineId}/export-word`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(draft),
-                  });
-                  if (!response.ok) throw new Error(`导出失败 (${response.status})`);
-                  const result = await response.json();
-                  if (!result.filePath) throw new Error('后端未返回文件路径');
-                  const saved = await window.yiyuWorkbench?.saveFileAs(result.filePath, result.fileName);
-                  if (saved) {
-                    flash('success', `Word 文档已导出到 ${saved}`);
-                  }
-                } catch (err) {
-                  flash('error', err instanceof Error ? err.message : '导出 Word 失败');
-                }
-              })();
             }}
           />
         )}
@@ -20699,7 +22638,7 @@ export default function App() {
                                 type="button"
                                 onClick={(event) => {
                                   event.stopPropagation();
-                                  void handleDeleteAttachmentChip(attachment);
+                                  handleDeleteAttachmentChip(attachment, event.currentTarget);
                                 }}
                                 className="shrink-0 ml-0.5 rounded-full p-0.5 text-gray-300 opacity-0 transition-opacity hover:bg-rose-50 hover:text-rose-500 group-hover/attachment:opacity-100"
                                 aria-label={`删除附件 ${attachment.title}`}
@@ -20946,8 +22885,12 @@ export default function App() {
                       <div ref={ownerDropdownRef} className="relative w-full">
                         <button
                           type="button"
-                          onClick={() => setIsOwnerMenuOpen((prev) => !prev)}
-                          className="flex min-h-[40px] w-full items-center justify-between rounded-lg border border-gray-200 bg-white px-3 py-2 text-left transition hover:border-[#5B7BFE]"
+                          onClick={() => {
+                            if (!taskWriteSessionUser) return;
+                            setIsOwnerMenuOpen((prev) => !prev);
+                          }}
+                          disabled={!taskWriteSessionUser}
+                          className="flex min-h-[40px] w-full items-center justify-between rounded-lg border border-gray-200 bg-white px-3 py-2 text-left transition hover:border-[#5B7BFE] disabled:cursor-not-allowed disabled:bg-gray-50 disabled:hover:border-gray-200"
                         >
                           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                             {ownerCollaborator ? (
@@ -20974,7 +22917,9 @@ export default function App() {
                                 </span>
                               </span>
                             ) : (
-                              <span className="text-sm text-gray-400">点击选择负责人</span>
+                              <span className="text-sm text-gray-400">
+                                {taskWriteSessionUser ? '点击选择负责人' : '本机草稿不写入组织负责人'}
+                              </span>
                             )}
                           </div>
                           <ChevronDown
@@ -21033,8 +22978,12 @@ export default function App() {
                       <div ref={collaboratorDropdownRef} className="relative w-full">
                         <button
                           type="button"
-                          onClick={() => setIsMentionMenuOpen((prev) => !prev)}
-                          className="flex min-h-[40px] w-full items-center justify-between rounded-lg border border-gray-200 bg-white px-3 py-2 text-left transition hover:border-[#5B7BFE]"
+                          onClick={() => {
+                            if (!taskWriteSessionUser) return;
+                            setIsMentionMenuOpen((prev) => !prev);
+                          }}
+                          disabled={!taskWriteSessionUser}
+                          className="flex min-h-[40px] w-full items-center justify-between rounded-lg border border-gray-200 bg-white px-3 py-2 text-left transition hover:border-[#5B7BFE] disabled:cursor-not-allowed disabled:bg-gray-50 disabled:hover:border-gray-200"
                         >
                           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                             {selectedTaskCollaborators.length > 0 ? (
@@ -21066,7 +23015,9 @@ export default function App() {
                                 </span>
                               ))
                             ) : (
-                              <span className="text-sm text-gray-400">点击选择协作者</span>
+                              <span className="text-sm text-gray-400">
+                                {taskWriteSessionUser ? '点击选择协作者' : '连接组织后可添加协作者'}
+                              </span>
                             )}
                           </div>
                           <ChevronDown
@@ -21188,6 +23139,7 @@ export default function App() {
                           value={editingTask.clientId}
                           onChange={(event) => {
                             const selectedId = event.target.value;
+                            setPendingTemplateChainDraft(null);
                             setEditingTask((prev) => ({
                               ...prev,
                               clientId: selectedId,
@@ -21444,7 +23396,10 @@ export default function App() {
                           {editingTask.projectModuleId && !isEditingTaskPersonal && (
                             <button
                               type="button"
-                              onClick={() => setEditingTask((prev) => ({ ...prev, projectModuleId: '', projectModuleTouched: true, projectModuleReason: '', projectFlowId: '', projectFlowTouched: true, projectFlowReason: '' }))}
+                              onClick={() => {
+                                setPendingTemplateChainDraft(null);
+                                setEditingTask((prev) => ({ ...prev, projectModuleId: '', projectModuleTouched: true, projectModuleReason: '', projectFlowId: '', projectFlowTouched: true, projectFlowReason: '' }));
+                              }}
                               title="取消选择"
                               className="flex h-6 w-6 items-center justify-center rounded-full border border-gray-200 text-gray-400 hover:bg-gray-100 hover:text-gray-600 transition-colors"
                             >
@@ -21453,6 +23408,7 @@ export default function App() {
                           )}
                           <button
                             type="button"
+                            ref={templateListTriggerRef}
                             onClick={() => setIsTemplateListOpen(true)}
                             disabled={isEditingTaskPersonal}
                             title="选择或管理模板"
@@ -21466,10 +23422,11 @@ export default function App() {
                       <TaskPropertyRow icon={<GitMerge size={16} />} label="标准流程">
                         <div className="flex w-full items-center gap-2">
                           <select
-                            value={editingTask.projectFlowId}
+                            value={pendingTemplateChainDraft?.selectedStepId || ''}
                             onChange={(event) => {
                               const stepId = event.target.value;
                               if (!stepId) {
+                                setPendingTemplateChainDraft(null);
                                 setEditingTask((prev) => ({ ...prev, projectFlowId: '', projectFlowTouched: true, projectFlowReason: '' }));
                                 return;
                               }
@@ -21482,11 +23439,19 @@ export default function App() {
                               const stepIndex = allSteps.findIndex((t: { id: string }) => t.id === stepId);
                               const step = stepIndex >= 0 ? allSteps[stepIndex] : null;
                               if (step) {
-                                // Fill current task with selected step
                                 const durationDays = step.durationDays ?? (step.durationMinutes ? step.durationMinutes / 480 : 1);
+                                const subsequentSteps = allSteps.slice(stepIndex + 1) as TemplateTask[];
+                                setPendingTemplateChainDraft({
+                                  selectedStepId: stepId,
+                                  selectedStepDurationDays: durationDays,
+                                  tasks: subsequentSteps.map((item) => ({ ...item })),
+                                });
                                 setEditingTask((prev) => ({
                                   ...prev,
-                                  projectFlowId: stepId,
+                                  // Template step ids are not project_flow foreign keys. Keep the
+                                  // persisted flow empty and defer the chain until the primary task
+                                  // has actually saved.
+                                  projectFlowId: '',
                                   projectFlowTouched: true,
                                   projectFlowReason: `已选择流程步骤：${step.title}（从此步开始，后续步骤将自动创建）`,
                                   title: prev.title || step.title,
@@ -21494,68 +23459,6 @@ export default function App() {
                                   durationMinutes: Math.max(30, Math.round(durationDays * 480)),
                                   priority: step.priority || prev.priority,
                                 }));
-
-                                // Auto-create subsequent steps as separate tasks
-                                const subsequentSteps = allSteps.slice(stepIndex + 1);
-                                if (subsequentSteps.length > 0) {
-                                  const baseDate = new Date(editingTask.dueDate || formatDateInputValue(new Date()));
-                                  let prevEndDate = new Date(baseDate);
-                                  prevEndDate.setDate(prevEndDate.getDate() + Math.ceil(durationDays) - 1);
-
-                                  const tasksToCreate: Array<{ title: string; desc: string; dueDate: string; durationMinutes: number; priority: string; ownerName?: string }> = [];
-                                  for (const nextStep of subsequentSteps) {
-                                    const delay = nextStep.daysAfterPrevious ?? nextStep.relativeDays ?? 0;
-                                    const nextDuration = nextStep.durationDays ?? (nextStep.durationMinutes ? nextStep.durationMinutes / 480 : 1);
-                                    const startDate = new Date(prevEndDate);
-                                    startDate.setDate(startDate.getDate() + delay);
-                                    tasksToCreate.push({
-                                      title: nextStep.title,
-                                      desc: nextStep.description || '',
-                                      dueDate: formatDateInputValue(startDate),
-                                      durationMinutes: Math.max(30, Math.round(nextDuration * 480)),
-                                      priority: nextStep.priority || 'normal',
-                                      ownerName: nextStep.ownerName,
-                                    });
-                                    const endDate = new Date(startDate);
-                                    endDate.setDate(endDate.getDate() + Math.ceil(nextDuration) - 1);
-                                    prevEndDate = endDate;
-                                  }
-
-                                  // Create tasks in background
-                                  void (async () => {
-                                    for (const t of tasksToCreate) {
-                                      try {
-                                        // Map ownerName to collaboratorId if possible
-                                        const assignee = t.ownerName || '';
-                                        const assigneeCollaborator = assignee && currentSessionUser
-                                          ? (assignee === currentSessionUser.fullName ? currentSessionUser.id : '')
-                                          : '';
-                                        await createTask({
-                                          title: t.title,
-                                          desc: t.desc,
-                                          dueDate: t.dueDate,
-                                          deadlineAt: t.dueDate,
-                                          scheduledStartAt: null,
-                                          scheduledEndAt: null,
-                                          startDate: null,
-                                          durationMinutes: t.durationMinutes,
-                                          priority: t.priority as 'normal' | 'high',
-	                                          ownerName: assignee,
-                                          clientId: editingTask.clientId,
-                                          eventLineId: editingTask.eventLineId,
-                                          projectModuleId: editingTask.projectModuleId,
-                                          listId: editingTask.listId,
-                                          scopeMode: editingTask.scopeMode as 'COLLAB_SHARED' | 'PERSONAL_ONLY',
-                                          ddl: t.dueDate.replace(/-/g, '/'),
-                                          collaboratorIds: assigneeCollaborator ? [assigneeCollaborator] : [],
-                                          tagIds: [],
-                                        } as any);
-                                      } catch {}
-                                    }
-                                    flash('success', `已从模板创建 ${tasksToCreate.length} 个后续任务`);
-                                    void loadTaskBlock();
-                                  })();
-                                }
                               }
                             }}
                             disabled={isEditingTaskPersonal || !editingTask.projectModuleId}
@@ -21863,9 +23766,33 @@ export default function App() {
           </div>
         )}
 
+        <TaskDetailDrawer
+          task={taskDetailTask}
+          permissions={{ readDetail: taskDetailCanRead, edit: taskDetailCanEdit }}
+          activeTab={taskDetailTab}
+          project={null}
+          eventLine={taskDetailEventLine}
+          records={[]}
+          onTabChange={setTaskDetailTab}
+          onClose={() => {
+            taskDetailRequestSequenceRef.current += 1;
+            setTaskDetailTaskId(null);
+            setHydratedTaskDetail(null);
+          }}
+          onOpenAttachment={handleOpenTaskDetailAttachment}
+          onEdit={taskDetailCanEdit ? handleEditTaskFromDetail : undefined}
+        />
+
         {pendingTaskDelete && (
-          <div className="fixed inset-0 z-[92] flex items-center justify-center bg-black/35 px-4 py-6 backdrop-blur-sm">
+          <div
+            className="fixed inset-0 z-[92] flex items-center justify-center bg-black/35 px-4 py-6 backdrop-blur-sm"
+            onClick={closeTaskDeleteConfirm}
+          >
             <div
+              ref={taskDeleteConfirmDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="确认删除任务"
               className="w-full max-w-[420px] overflow-hidden rounded-[24px] border border-rose-100 bg-white shadow-[0_24px_80px_rgba(0,0,0,0.18)]"
               onClick={(event) => event.stopPropagation()}
             >
@@ -21874,7 +23801,8 @@ export default function App() {
                   <button
                     type="button"
                     className="rounded-2xl border border-rose-200 bg-white p-2 text-rose-400 transition hover:text-rose-700"
-                    onClick={() => setPendingTaskDelete(null)}
+                    onClick={closeTaskDeleteConfirm}
+                    disabled={isDeletingTaskRecord}
                     aria-label="关闭删除任务确认"
                   >
                     <X size={16} />
@@ -21894,7 +23822,9 @@ export default function App() {
               <div className="flex items-center justify-end gap-3 border-t border-gray-100 bg-gray-50/50 px-6 py-4">
                 <button
                   type="button"
-                  onClick={() => setPendingTaskDelete(null)}
+                  ref={taskDeleteCancelButtonRef}
+                  onClick={closeTaskDeleteConfirm}
+                  disabled={isDeletingTaskRecord}
                   className="px-4 py-2 text-[13px] font-bold text-gray-500 transition-colors hover:text-gray-800"
                 >
                   取消
@@ -21902,9 +23832,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void confirmDeleteTaskRecord()}
-                  className="rounded-2xl bg-rose-500 px-5 py-2 text-[13px] font-bold text-white shadow-[0_12px_30px_rgba(244,63,94,0.28)] transition-colors hover:bg-rose-600"
+                  disabled={isDeletingTaskRecord}
+                  className="rounded-2xl bg-rose-500 px-5 py-2 text-[13px] font-bold text-white shadow-[0_12px_30px_rgba(244,63,94,0.28)] transition-colors hover:bg-rose-600 disabled:cursor-wait disabled:opacity-60"
                 >
-                  确认删除
+                  {isDeletingTaskRecord ? '正在删除…' : '确认删除'}
                 </button>
               </div>
             </div>
@@ -21918,7 +23849,8 @@ export default function App() {
                 <button
                   type="button"
                   className="rounded-2xl border border-gray-200 bg-white p-2 text-gray-400 transition hover:text-gray-700"
-                  onClick={() => setIsRejectModalOpen(false)}
+                  onClick={closeRejectTaskModal}
+                  disabled={isRejectingTasks}
                   aria-label="关闭退回任务弹窗"
                 >
                   <X size={16} />
@@ -21926,14 +23858,24 @@ export default function App() {
                 <h3 className="text-[18px] font-bold text-gray-900">退回任务</h3>
               </div>
               <div className="p-8">
-                <textarea value={rejectReason} onChange={(event) => setRejectReason(event.target.value)} placeholder="请填写退回理由..." className="w-full bg-gray-50 border border-gray-200 rounded-2xl p-4 text-[14px] font-medium outline-none min-h-[140px]" />
+                <textarea
+                  value={rejectReason}
+                  onChange={(event) => setRejectReason(event.target.value)}
+                  placeholder="请填写退回理由..."
+                  disabled={isRejectingTasks}
+                  className="w-full bg-gray-50 border border-gray-200 rounded-2xl p-4 text-[14px] font-medium outline-none min-h-[140px] disabled:cursor-wait disabled:opacity-60"
+                />
               </div>
               <div className="px-8 py-5 border-t border-gray-100 bg-gray-50/50 flex justify-end gap-3">
-                <button onClick={() => setIsRejectModalOpen(false)} className="text-[13px] font-bold text-gray-500 hover:text-gray-800 px-5 py-2 transition-colors">
+                <button
+                  onClick={closeRejectTaskModal}
+                  disabled={isRejectingTasks}
+                  className="text-[13px] font-bold text-gray-500 hover:text-gray-800 px-5 py-2 transition-colors disabled:cursor-wait disabled:opacity-60"
+                >
                   取消
                 </button>
-                <Button primary onClick={() => void confirmReject()} className="px-6 shadow-md">
-                  确认退回
+                <Button primary onClick={() => void confirmReject()} disabled={isRejectingTasks} className="px-6 shadow-md">
+                  {isRejectingTasks ? '正在退回…' : '确认退回'}
                 </Button>
               </div>
             </div>
@@ -22067,23 +24009,196 @@ export default function App() {
       writeStoredRecentUsedDocuments(currentClientId, recentUsedDocuments);
     }, [currentClientId, recentUsedDocuments]);
 
-    // 客户工作台「文件」tab 上每张文件卡片可以单点删除：进回收站 30 天可恢复，
+    // 客户工作台「文件」tab 上每张文件卡片可以单点撤销：进入服务器权威保留期，
     // 同时清掉数据中心 v2_documents/sections/chunks 的派生数据（CASCADE）。
     // 之前没这个入口，导错文件只能借「删任务附件」或「重复文档去重」迂回。
     const [pendingDeleteDocument, setPendingDeleteDocument] = useState<{
+      clientId: string;
       documentId: string;
       fileName: string;
     } | null>(null);
     const [isDeletingDocument, setIsDeletingDocument] = useState(false);
+    const [isDocumentTrashOpen, setIsDocumentTrashOpen] = useState(false);
+    const [recoverableDocuments, setRecoverableDocuments] = useState<RecoverableClientDocument[]>([]);
+    const [isLoadingDocumentTrash, setIsLoadingDocumentTrash] = useState(false);
+    const [restoringDocumentId, setRestoringDocumentId] = useState<string | null>(null);
+    const documentDeleteDialogRef = useRef<HTMLDivElement | null>(null);
+    const documentDeleteCancelButtonRef = useRef<HTMLButtonElement | null>(null);
+    const documentDeleteTriggerRef = useRef<HTMLElement | null>(null);
+    const documentTrashDialogRef = useRef<HTMLDivElement | null>(null);
+    const documentTrashCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+    const documentTrashTriggerRef = useRef<HTMLElement | null>(null);
+    const closeDocumentDeleteConfirm = useCallback(() => {
+      if (isDeletingDocument) return;
+      setPendingDeleteDocument(null);
+      window.setTimeout(() => documentDeleteTriggerRef.current?.focus(), 0);
+    }, [isDeletingDocument]);
+    const closeDocumentTrash = useCallback(() => {
+      if (restoringDocumentId) return;
+      setIsDocumentTrashOpen(false);
+      window.setTimeout(() => documentTrashTriggerRef.current?.focus(), 0);
+    }, [restoringDocumentId]);
+    useEffect(() => {
+      if (!pendingDeleteDocument) return undefined;
+      const frame = window.requestAnimationFrame(() => documentDeleteCancelButtonRef.current?.focus());
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeDocumentDeleteConfirm();
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        const dialog = documentDeleteDialogRef.current;
+        if (!dialog) return;
+        const focusable = Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+      document.addEventListener('keydown', handleKeyDown, true);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        document.removeEventListener('keydown', handleKeyDown, true);
+      };
+    }, [pendingDeleteDocument, closeDocumentDeleteConfirm]);
+    useEffect(() => {
+      if (!isDocumentTrashOpen) return undefined;
+      const frame = window.requestAnimationFrame(() => documentTrashCloseButtonRef.current?.focus());
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeDocumentTrash();
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        const dialog = documentTrashDialogRef.current;
+        if (!dialog) return;
+        const focusable = Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+      document.addEventListener('keydown', handleKeyDown, true);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        document.removeEventListener('keydown', handleKeyDown, true);
+      };
+    }, [isDocumentTrashOpen, closeDocumentTrash]);
+    useEffect(() => {
+      setPendingDeleteDocument(null);
+      setIsDocumentTrashOpen(false);
+      setRecoverableDocuments([]);
+      setRestoringDocumentId(null);
+    }, [currentClientId]);
+    const loadRecoverableDocuments = async (clientId: string) => {
+      setIsLoadingDocumentTrash(true);
+      try {
+        const result = await listRecoverableClientDocuments(clientId);
+        if (currentClientIdRef.current !== clientId) return;
+        setRecoverableDocuments(result.items || []);
+      } catch (error) {
+        if (currentClientIdRef.current !== clientId) return;
+        const msg = error instanceof Error ? error.message : '回收站读取失败';
+        flash('error', `回收站读取失败：${msg}`);
+      } finally {
+        if (currentClientIdRef.current === clientId) setIsLoadingDocumentTrash(false);
+      }
+    };
+    const handleOpenDocumentTrash = () => {
+      if (!guardWorkspaceWrite('查看回收站') || !currentClientId) return;
+      documentTrashTriggerRef.current = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+      setIsDocumentTrashOpen(true);
+      void loadRecoverableDocuments(currentClientId);
+    };
+    const handleRestoreDocument = async (item: RecoverableClientDocument) => {
+      if (!guardWorkspaceWrite('恢复文档') || !currentClientId || !item.restorable) return;
+      const clientId = currentClientId;
+      setRestoringDocumentId(item.documentId);
+      try {
+        const result = await restoreClientDocument(clientId, item.documentId, item.revokeCommandId);
+        window.dispatchEvent(new CustomEvent('yiyu:document-lifecycle-receipt', {
+          detail: {
+            ...result,
+            contract: 'DQA-DOCUMENT-LIFECYCLE-UI-RECEIPT-v1',
+            operation: 'restore',
+            clientId,
+          },
+        }));
+        if (currentClientIdRef.current !== clientId) return;
+        await refreshWorkspace(clientId);
+        await loadRecoverableDocuments(clientId);
+        flash('success', `已恢复「${result.fileName || item.fileName}」及其原有资料关联`);
+      } catch (error) {
+        if (currentClientIdRef.current !== clientId) return;
+        const msg = error instanceof Error ? error.message : '恢复失败';
+        flash('error', `恢复失败：${msg}`);
+      } finally {
+        if (currentClientIdRef.current === clientId) setRestoringDocumentId(null);
+      }
+    };
     const handleConfirmDeleteDocument = async () => {
       if (!guardWorkspaceWrite('删除文档')) return;
       if (!pendingDeleteDocument || !currentClientId) return;
+      if (pendingDeleteDocument.clientId !== currentClientId) {
+        setPendingDeleteDocument(null);
+        flash('error', '当前客户已切换，已取消原客户的删除操作');
+        return;
+      }
+      const clientId = pendingDeleteDocument.clientId;
+      const documentId = pendingDeleteDocument.documentId;
       setIsDeletingDocument(true);
       try {
-        const result = await deleteClientDocument(currentClientId, pendingDeleteDocument.documentId);
-        setRecentUsedDocuments((prev) => prev.filter((d) => d.documentId !== pendingDeleteDocument.documentId));
-        await refreshWorkspace(currentClientId);
-        flash('success', `已删除「${result.fileName || pendingDeleteDocument.fileName}」，30 天内可在回收站恢复`);
+        const result = await deleteClientDocument(clientId, documentId);
+        window.dispatchEvent(new CustomEvent('yiyu:document-lifecycle-receipt', {
+          detail: {
+            ...result,
+            contract: 'DQA-DOCUMENT-LIFECYCLE-UI-RECEIPT-v1',
+            operation: 'revoke',
+            clientId,
+          },
+        }));
+        setRecentUsedDocuments((prev) => prev.filter((d) => d.documentId !== documentId));
+        if (currentClientIdRef.current !== clientId) return;
+        // A composer attachment is only "ready" while its source remains
+        // active.  Once this exact document is revoked, remove the stale chip
+        // immediately instead of displaying a false ready state until send.
+        setActiveWorkingDocuments((previous) => (
+          previous.filter((document) => document.documentId !== documentId)
+        ));
+        await refreshWorkspace(clientId);
+        const retentionLabel = result.retentionUntil
+          ? new Date(result.retentionUntil).toLocaleString('zh-CN')
+          : null;
+        flash(
+          'success',
+          `已删除「${result.fileName || pendingDeleteDocument.fileName}」，可在回收站恢复${retentionLabel ? `（保留至 ${retentionLabel}）` : '（以服务器保留期为准）'}`,
+        );
         setPendingDeleteDocument(null);
       } catch (error) {
         const msg = error instanceof Error ? error.message : '删除失败';
@@ -22105,6 +24220,77 @@ export default function App() {
         };
         return [next, ...filtered].slice(0, RECENT_USED_DOCUMENTS_LIMIT);
       });
+    };
+    /**
+     * 资料原文的唯一打开主路：先让服务器在同一读取快照中裁决当前版本、来源授权、
+     * 证据归属和内容指纹，再让主进程按该指纹打开。页面提供的旧路径不参与裁决，
+     * 因而同名 V2 不能冒充已经撤销的 V1 引用。
+     */
+    const openAuthoritativeDocument = async (params: {
+      documentId: string;
+      title: string;
+      purpose: import('../shared/types').DocumentAuthorityPurpose;
+      answerMessageId?: string | null;
+      citationId?: string | null;
+      evidenceId?: string | null;
+      knowledgeDocumentId?: string | null;
+      v2DocumentId?: string | null;
+    }) => {
+      const clientId = currentClientIdRef.current;
+      if (!clientId || !params.documentId) {
+        flash('error', '当前客户或文档身份不完整，无法核验原文');
+        return;
+      }
+      if (params.purpose === 'citation'
+        && (!params.answerMessageId || !params.citationId || !params.evidenceId
+          || !params.knowledgeDocumentId || !params.v2DocumentId)) {
+        flash('error', '引用缺少回答、引用、证据切块、知识版本或二代文档稳定编号，已阻止打开');
+        return;
+      }
+      if (params.purpose === 'citation'
+        && new Set([params.answerMessageId, params.citationId, params.evidenceId]).size !== 3) {
+        flash('error', '回答、引用和证据切块编号不得错槽复用');
+        return;
+      }
+      try {
+        // 这里只提交稳定身份。路径、内容指纹和权威回执都由 Electron 主进程
+        // 直接向服务器重新裁决；渲染层无法自报 hash 后绕过资料生命周期。
+        const receipt = await openPathWithReceiptBridge({
+          clientId,
+          documentId: params.documentId,
+          answerMessageId: params.answerMessageId || null,
+          citationId: params.citationId || null,
+          evidenceId: params.evidenceId || null,
+          knowledgeDocumentId: params.knowledgeDocumentId || null,
+          v2DocumentId: params.v2DocumentId || null,
+          purpose: params.purpose,
+          requireExpectedContentSha256: true,
+        });
+        const correlationMatches = receipt.clientId === clientId
+          && receipt.documentId === params.documentId
+          && receipt.answerMessageId === (params.answerMessageId || null)
+          && receipt.citationId === (params.citationId || null)
+          && receipt.evidenceId === (params.evidenceId || null)
+          && receipt.knowledgeDocumentId === (params.knowledgeDocumentId || null)
+          && receipt.v2DocumentId === (params.v2DocumentId || null)
+          && receipt.purpose === params.purpose
+          && Boolean(receipt.authorityReceiptId)
+          && Boolean(receipt.authorityGeneratedAt)
+          && Boolean(receipt.expectedContentSha256)
+          && receipt.contentSha256 === receipt.expectedContentSha256;
+        if (!receipt.opened || !receipt.integrityStable || !correlationMatches) {
+          flash('error', receipt.errorMessage || '原文身份或版本核验失败，已阻止打开');
+          return;
+        }
+        if (currentClientIdRef.current !== clientId) return;
+        markDocumentAsUsed({
+          documentId: params.documentId,
+          title: params.title,
+          path: receipt.requestedPath,
+        });
+      } catch (error) {
+        flash('error', error instanceof Error ? error.message : '原文权威核验失败');
+      }
     };
     const [filesTabSearchInput, setFilesTabSearchInput] = useState('');
     const [feishuDocumentSyncStatusById, setFeishuDocumentSyncStatusById] = useState<Record<string, FeishuSyncStatusRecord | null>>({});
@@ -22129,6 +24315,7 @@ export default function App() {
         .join('|');
     }, [visibleFeishuDocuments]);
     useEffect(() => {
+      if (!canLoadCurrentWorkspaceBusinessData) return undefined;
       if (!visibleFeishuDocumentIdsKey) return undefined;
       let cancelled = false;
       const documentIds = visibleFeishuDocuments.map((doc) => doc.id).filter(Boolean);
@@ -22170,7 +24357,7 @@ export default function App() {
       return () => {
         cancelled = true;
       };
-    }, [visibleFeishuDocumentIdsKey, visibleFeishuDocuments, feishuDocumentSyncStatusById]);
+    }, [canLoadCurrentWorkspaceBusinessData, visibleFeishuDocumentIdsKey, visibleFeishuDocuments, feishuDocumentSyncStatusById]);
     const openFeishuMemberAuthorizationSettings = () => {
       setActiveTab('settings');
       setSettingsSection('overview');
@@ -22216,14 +24403,14 @@ export default function App() {
       setFilesTabSearchResult(null);
       setIsFilesTabSearching(false);
     };
-    const attachDocumentReferenceToComposer = (params: { documentId: string; fileLabel: string; path: string }) => {
+    const attachDocumentReferenceToComposer = async (params: { documentId: string; fileLabel: string }) => {
       if (!currentClientId) return;
-      const { documentId: docId, fileLabel, path } = params;
+      const clientId = currentClientId;
+      const { documentId: docId, fileLabel } = params;
       if (!docId) {
         flash('error', '这份资料缺少文件标识，暂时无法加入对话');
         return;
       }
-      const basename = path ? (path.split(/[/\\]/).pop() || '') : '';
       let alreadyAttached = false;
       setActiveWorkingDocuments((previous) => {
         if (previous.some((item) => item.documentId === docId)) {
@@ -22233,31 +24420,63 @@ export default function App() {
         const next: ActiveWorkingDocument = {
           documentId: docId,
           title: fileLabel,
-          fileName: basename || fileLabel,
-          path,
-          status: 'ready',
+          fileName: fileLabel,
+          // 已入库资料的对话草稿只保存稳定编号。真实路径属于服务端权威边界，
+          // 发送时由 workingDocumentReceipt 重新裁决，前台不得携带或猜测路径。
+          path: '',
+          status: 'pending_authorization',
           updatedAt: Date.now(),
           referenceSource: 'citation',
         };
         return [next, ...previous].slice(0, ACTIVE_WORKING_DOCUMENTS_LIMIT);
       });
-      markDocumentAsUsed({ documentId: docId, title: fileLabel, path });
       // inline editor 已打开时,文件 attach 后自动弹出 AI popover(避免 chip 进了 state 但用户没感知)
       if (clientWorkspaceInlineEditor) {
         setInlineEditorOpenAiPromptKey((k) => k + 1);
       }
       if (alreadyAttached) {
-        flash('info', `「${fileLabel}」已在对话引用里`);
-      } else {
-        flash('success', `已把「${fileLabel}」加入对话引用`);
+        flash('info', `「${fileLabel}」已选择，发送时由服务器核验`);
+        return;
+      }
+      try {
+        const receipt = await authorizeClientWorkingDocuments(clientId, [docId]);
+        const acceptedExactly = receipt.contractVersion === 'working-document-receipt-v1'
+          && receipt.decision === 'accepted'
+          && receipt.executionAllowed === true
+          && receipt.requestedIds.length === 1
+          && receipt.requestedIds[0] === docId
+          && receipt.acceptedIds.length === 1
+          && receipt.acceptedIds[0] === docId
+          && receipt.rejectedItems.length === 0
+          && Boolean(receipt.scopeHash)
+          && Boolean(receipt.authorityHash);
+        if (!acceptedExactly) {
+          throw new Error('服务器没有返回这份资料的完整授权回执');
+        }
+        if (activeWorkingDocumentsClientRef.current !== clientId) return;
+        setActiveWorkingDocuments((previous) => previous.map((document) => (
+          document.documentId === docId
+            ? { ...document, status: 'ready', lastError: null, updatedAt: Date.now() }
+            : document
+        )));
+        flash('success', `已核验并选择「${fileLabel}」；发送时服务器还会再次核验`);
+      } catch (error) {
+        if (activeWorkingDocumentsClientRef.current !== clientId) return;
+        const receipt = extractWorkingDocumentReceiptFromApiError(error);
+        const message = receipt?.rejectedItems.find((item) => item.requestedId === docId)?.messageZh
+          || (error instanceof Error ? error.message : '服务器未能核验这份资料');
+        setActiveWorkingDocuments((previous) => previous.map((document) => (
+          document.documentId === docId
+            ? { ...document, status: 'failed', lastError: message, updatedAt: Date.now() }
+            : document
+        )));
+        flash('error', `「${fileLabel}」未通过服务器核验：${message}`);
       }
     };
     const handleAttachCitationToComposer = (card: EvidenceCitationCard) => {
       const docId = card.primarySnippet.documentId || '';
-      const openPath = card.openPath || card.primarySnippet.path || card.sourcePath || '';
-      const basename = openPath ? (openPath.split(/[/\\]/).pop() || '') : '';
-      const fileLabel = basename || card.sourceTitle || card.claimTitle || '未命名资料';
-      attachDocumentReferenceToComposer({ documentId: docId, fileLabel, path: openPath });
+      const fileLabel = card.sourceTitle || card.claimTitle || '未命名资料';
+      void attachDocumentReferenceToComposer({ documentId: docId, fileLabel });
     };
     const toggleEvidenceCardExpanded = (id: string) =>
       setExpandedEvidenceIds((prev) => {
@@ -22497,6 +24716,8 @@ export default function App() {
   const [clientDnaSavingKey, setClientDnaSavingKey] = useState<ClientDnaModule['moduleKey'] | null>(null);
     const threadMessagesById = workspaceClientUiState.threadMessagesById;
     const threadMessagesLoadingId = workspaceClientUiState.threadMessagesLoadingId;
+    const [threadMessagesLoadErrorById, setThreadMessagesLoadErrorById] = useState<Record<string, string>>({});
+    const [threadDetailReloadNonce, setThreadDetailReloadNonce] = useState(0);
     const isStartingMessage = currentClientId ? Boolean(workspaceClientUiState.startingMessageByClient[currentClientId]) : false;
     const setThreadMessagesLoadingId = (nextValue: string | null | ((previous: string | null) => string | null)) => {
       const threadId = typeof nextValue === 'function' ? nextValue(workspaceClientUiState.threadMessagesLoadingId) : nextValue;
@@ -22800,10 +25021,7 @@ export default function App() {
 	            if (run.status === 'completed' || run.status === 'failed' || run.status === 'canceled') {
 	              clearAnalysisRunPollTimer();
 	              flushSync(() => {
-	                setThreadOptimisticMessages(run.threadId, []);
-	                setThreadOptimisticMessages(CLIENT_CHAT_DRAFT_THREAD_ID, []);
-	                setClientActiveRun(run.clientId, null);
-	                setClientPendingQuestion(run.clientId, null);
+	                dispatchWorkspaceClientUi({ type: 'settleAnalysisRun', run });
 	                if (run.assistantMessageId) {
 	                  setActiveMessageId(run.assistantMessageId);
 	                }
@@ -22872,7 +25090,11 @@ export default function App() {
     }, [currentClientId]);
 
     const knowledgeStatus = workspace?.knowledgeStatus || null;
-    const sourceDocumentCount = knowledgeStatus?.totalDocuments || workspace?.documents.length || 0;
+    const workspaceDocumentTruth = useMemo(
+      () => summarizeWorkspaceDocuments(workspace?.documents || []),
+      [workspace?.documents],
+    );
+    const sourceDocumentCount = workspaceDocumentTruth.visibleUserDocuments.length;
     const [ocrFixing, setOcrFixing] = useState(false);
     const handleOcrFix = useCallback(async () => {
       if (!currentClientId || ocrFixing) return;
@@ -23224,7 +25446,7 @@ export default function App() {
             let openedInEditor = false;
             if (run.documentId && currentClientId) {
               try {
-                const doc = await getDocumentText(run.documentId);
+                const { documentText: doc } = await getAuthoritativeDocumentText(currentClientId, run.documentId);
                 const docTitle = run.title || doc.title || '链接转写';
                 markDocumentAsUsed({ documentId: run.documentId, title: docTitle, path: run.documentPath || '' });
                 setClientWorkspaceInlineEditor({
@@ -23233,14 +25455,15 @@ export default function App() {
                   content: doc.content || '',
                   titleEdited: true,
                   sourceDocumentId: run.documentId,
+                  sourceRevision: doc.revision,
                 });
                 openedInEditor = true;
               } catch {
                 openedInEditor = false;
               }
             }
-            if (!openedInEditor && run.documentPath) {
-              void openPathBridge(run.documentPath).catch(() => undefined);
+            if (!openedInEditor && run.documentId) {
+              flash('error', '资料权威正文暂时不可用，请等待入库完成后重新打开');
             }
             flash('success', run.title ? `已生成《${run.title}》并保存到线上转写` : '链接资料已保存到线上转写');
             return;
@@ -23494,6 +25717,8 @@ export default function App() {
       return mergeDisplayMessages(currentThreadMessages, activeOptimisticMessages)
         .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
     }, [currentThreadMessages, activeOptimisticMessages]);
+    const currentThreadNeedsFullPayload = currentChat.some((message) => message.payloadProjection === 'summary');
+    const currentThreadDetailError = currentThreadId ? threadMessagesLoadErrorById[currentThreadId] || '' : '';
 
     const handleRepeatChatMessage = (message: DisplayChatMessage) => {
       if (message.role !== 'user') return;
@@ -23589,17 +25814,41 @@ export default function App() {
 	      }
 	      if (clientEditorModalState.open) return undefined;
 	      let disposed = false;
+      const detailRequestSequence = ++workspaceMessageProjectionRequestSeqRef.current;
       setThreadMessagesLoadingId(currentThreadId);
+      setThreadMessagesLoadErrorById((previous) => {
+        if (!(currentThreadId in previous)) return previous;
+        const next = { ...previous };
+        delete next[currentThreadId];
+        return next;
+      });
       void getClientChatThread(currentClientId, currentThreadId)
         .then((detail) => {
           if (disposed) return;
+          if (isWorkspaceProjectionResponseStale(detailRequestSequence, workspaceMessageProjectionRequestSeqRef.current)) {
+            // A newer workspace summary was requested while this detail was in
+            // flight. Retry instead of pairing old evidence with new metadata.
+            setThreadDetailReloadNonce((previous) => previous + 1);
+            return;
+          }
           dispatchWorkspaceClientUi({
             type: 'upsertThreadMessages',
             threadId: currentThreadId,
-            messages: detail.messages as DisplayChatMessage[],
+            messages: sequenceWorkspaceMessages(detail.messages as DisplayChatMessage[], detailRequestSequence),
           });
         })
-        .catch(() => undefined)
+        .catch((error) => {
+          if (disposed) return;
+          if (isWorkspaceProjectionResponseStale(detailRequestSequence, workspaceMessageProjectionRequestSeqRef.current)) {
+            setThreadDetailReloadNonce((previous) => previous + 1);
+            return;
+          }
+          const detail = error instanceof Error ? error.message : '未知错误';
+          setThreadMessagesLoadErrorById((previous) => ({
+            ...previous,
+            [currentThreadId]: `完整回答与证据加载失败：${detail}`,
+          }));
+        })
         .finally(() => {
           if (!disposed) {
             setThreadMessagesLoadingId((prev) => (prev === currentThreadId ? null : prev));
@@ -23608,7 +25857,7 @@ export default function App() {
       return () => {
         disposed = true;
       };
-	    }, [clientEditorModalState.open, currentClientId, currentThreadId]);
+	    }, [clientEditorModalState.open, currentClientId, currentThreadId, threadDetailReloadNonce]);
 
     useEffect(() => {
       const assistantMessages = currentChat.filter((message) => message.role === 'assistant');
@@ -23746,11 +25995,25 @@ export default function App() {
         if (!draftId || !currentClientId) return;
         setWorkspacePersistedProposalDraftsBusyId(draftId);
         try {
+          const currentDraft = workspacePersistedProposalDrafts.find((draft) => draft.id === draftId);
+          const revision = String(currentDraft?.revision || '').trim();
+          if (!revision) {
+            throw new Error('草稿缺少稳定版本，请刷新草稿库后重试。');
+          }
+          const commandContext = { clientId: currentClientId, revision };
           if (action === 'review') {
-            await markDataCenterProposalDraftReviewed(draftId, { note: '工作台人工确认：已查看，待进一步处理' });
+            await markDataCenterProposalDraftReviewed(
+              draftId,
+              { note: '工作台人工确认：已查看，待进一步处理' },
+              commandContext,
+            );
             flash('success', '草稿已标记为 reviewed');
           } else if (action === 'reject') {
-            await rejectDataCenterProposalDraft(draftId, { reason: '工作台人工确认：暂不推进' });
+            await rejectDataCenterProposalDraft(
+              draftId,
+              { reason: '工作台人工确认：暂不推进' },
+              commandContext,
+            );
             flash('success', '草稿已驳回');
           } else {
             const promoted = await promoteDataCenterProposalDraft(draftId, {
@@ -23758,7 +26021,7 @@ export default function App() {
               note: '工作台人工确认推进',
               promoteTo: promoteTo || 'proposal_record',
               options: {},
-            });
+            }, commandContext);
             const effect = promoted.effectType || promoteTo || 'proposal_record';
             flash(
               'success',
@@ -23775,7 +26038,7 @@ export default function App() {
           setWorkspacePersistedProposalDraftsBusyId(null);
         }
       },
-      [currentClientId, refreshWorkspaceDraftLibrary, refreshWorkspace],
+      [currentClientId, refreshWorkspaceDraftLibrary, refreshWorkspace, workspacePersistedProposalDrafts],
     );
     const activeRunEvidence: EvidenceItem[] =
       visibleThreadAnalysisRun?.evidenceSummary?.evidenceList?.map((item, index) => ({
@@ -23835,20 +26098,8 @@ export default function App() {
     const evidenceCitationCards = useMemo(
       () => {
         if (filesTabSearchResult) {
-          const searchEvidence: EvidenceItem[] = filesTabSearchResult.hits.map((hit, idx) => ({
-            id: `search_hit_${filesTabSearchResult.searchId}_${idx}`,
-            title: hit.title,
-            excerpt: hit.excerpt,
-            sourceType: 'knowledge_chunk',
-            path: hit.path ?? undefined,
-            originalPath: hit.path ?? undefined,
-            score: hit.score ?? undefined,
-            sectionLabel: hit.sectionLabel ?? undefined,
-            retrievalStage: hit.stage,
-            matchedTerms: hit.matchedTerms ?? [],
-            canonicalKind: 'raw_file',
-            openableKind: 'original_file',
-          }));
+          const searchEvidence: EvidenceItem[] = filesTabSearchResult.hits.map((hit, idx) =>
+            projectKnowledgeSearchHitToEvidence(hit, filesTabSearchResult.searchId, idx));
           return buildEvidenceCitationCards(searchEvidence);
         }
         const userFacingEvidence = activeEvidence.filter((item) => {
@@ -23907,74 +26158,16 @@ export default function App() {
       [workspace, latestImport, knowledgeStatus],
     );
 
-      const latestKnowledgeJob = workspace?.knowledgeJobs?.[0] || null;
       const knowledgeJobProgressView = useMemo(() => {
-        // 链接转写进行中：进度条整体用链接 run 自己的阶段/进度/标题，
-        // 避免把链接阶段文字和无关知识任务的百分比/条目混在一起(否则会出现
-        // "下载临时媒体中 100% · 市场背景介绍"这种张冠李戴)。
-        if (isLinkImporting && latestClientLinkMaterialRun) {
-          const lr = latestClientLinkMaterialRun;
-          const linkPercent = Math.max(0, Math.min(100, Math.round(lr.progress ?? 0)));
-          return {
-            hasActivity: true,
-            processed: 0,
-            total: 0,
-            percent: linkPercent,
-            phaseLabel: lr.stage || '正在转写链接资料',
-            statusLabel: `${linkPercent}%`,
-            currentItemLabel: lr.title || '链接转写',
-            lastEventMessage: null,
-            recentEvents: [],
-            queuedItemLabels: [],
-            status: lr.status || 'running',
-          };
-        }
-        const processed = latestKnowledgeJob?.processedItems || 0;
-        const total = latestKnowledgeJob?.totalItems || 0;
-        const activeJob = latestKnowledgeJob?.status === 'queued' || latestKnowledgeJob?.status === 'running';
-        const hasActivity =
-          isImportSubmitting ||
-          isTemplateFilling ||
-          isLinkImporting ||
-          activeJob ||
-          Boolean((knowledgeStatus?.pendingJobs || 0) + (knowledgeStatus?.runningJobs || 0));
-        const ratio = total > 0 ? Math.max(0, Math.min(1, processed / total)) : hasActivity ? 0.12 : 0;
-        const percent = total > 0 ? Math.round(ratio * 100) : hasActivity ? 12 : 0;
-        const currentItemLabel =
-          latestKnowledgeJob?.currentItemLabel ||
-          latestKnowledgeJob?.recentEvents?.find((event) => event.itemLabel)?.itemLabel ||
-          latestKnowledgeJob?.queuedItemLabels?.[processed] ||
-          null;
-        const completed = total > 0 && processed >= total;
-        const phaseLabel = isLinkImporting
-          ? (latestClientLinkMaterialRun?.stage || '正在转写链接资料')
-          : isTemplateFilling
-          ? '正在填写模板'
-          : !hasActivity
-            ? ''
-            : total <= 0
-              ? '正在准备资料队列'
-              : activeJob && completed
-                ? '正在收尾建库'
-                : activeJob
-                  ? `正在处理 ${Math.min(processed + 1, total)}/${total}`
-                  : latestKnowledgeJob?.status === 'completed'
-                    ? `已完成 ${processed}/${total || processed}`
-                    : '正在同步资料状态';
-        const statusLabel = total > 0 ? `${processed}/${total}` : latestKnowledgeJob?.lastEventMessage || '准备中';
-        return {
-          hasActivity,
-          processed,
-          total,
-          percent,
-          phaseLabel,
-          statusLabel,
-          currentItemLabel,
-          lastEventMessage: latestKnowledgeJob?.lastEventMessage || null,
-          recentEvents: latestKnowledgeJob?.recentEvents || [],
-          queuedItemLabels: latestKnowledgeJob?.queuedItemLabels || [],
-          status: latestKnowledgeJob?.status || (hasActivity ? 'running' : 'completed'),
-        };
+        return buildKnowledgeJobProgressView({
+          knowledgeJobs: workspace?.knowledgeJobs || [],
+          pendingJobs: knowledgeStatus?.pendingJobs || 0,
+          runningJobs: knowledgeStatus?.runningJobs || 0,
+          isImportSubmitting,
+          isTemplateFilling,
+          isLinkImporting,
+          latestLinkImportRun: latestClientLinkMaterialRun,
+        });
       }, [
         isImportSubmitting,
         isTemplateFilling,
@@ -23985,7 +26178,7 @@ export default function App() {
         latestClientLinkMaterialRun?.status,
         knowledgeStatus?.pendingJobs,
         knowledgeStatus?.runningJobs,
-        latestKnowledgeJob,
+        workspace?.knowledgeJobs,
       ]);
       const workspaceRealAiReady = isRealAiConfigured(health?.ai);
       const workspaceAiUnavailableReason = getWorkspaceAiUnavailableReason(health?.ai);
@@ -24213,10 +26406,24 @@ export default function App() {
     const handleGenerateClientDnaCandidates = async () => {
       if (!currentClientId) return;
       try {
+        // DNA generation is a real background knowledge job.  Enter the same
+        // progress-polling lane as imports before enqueueing so a very fast
+        // queued→running transition cannot leave the UI pinned to an older
+        // failed job until the whole page is reloaded.
+        setIsImportSubmitting(true);
+        importProgressHoldUntilRef.current = Date.now() + 10_000;
         await generateClientDnaCandidates(currentClientId, { refreshGenerated: true });
+        // The first progress request may have raced ahead of the enqueue
+        // transaction. Keep the lane alive for at least one full polling
+        // window after the server has acknowledged the new job.
+        importProgressHoldUntilRef.current = Math.max(
+          importProgressHoldUntilRef.current,
+          Date.now() + 3_000,
+        );
         await refreshWorkspace(currentClientId);
         flash('success', '系统已开始基于资料库重新生成候选文档');
       } catch (error) {
+        setIsImportSubmitting(false);
         flash('error', error instanceof Error ? error.message : '候选文档生成失败');
       }
     };
@@ -24400,7 +26607,11 @@ export default function App() {
       }
     };
 
-    const handleImport = async (mode: 'folder' | 'file', paths: string[], options?: { attachToComposer?: boolean }) => {
+    const handleImport = async (
+      mode: 'folder' | 'file',
+      paths: string[],
+      options?: { attachToComposer?: boolean; labUiAction?: DocqaLabUiActionBinding | null },
+    ) => {
       if (!guardWorkspaceWrite('导入资料')) return [];
       if (!currentClientId) {
         flash('error', '请先选择客户');
@@ -24415,8 +26626,11 @@ export default function App() {
         setIsImportSubmitting(true);
         setLatestImportFeedback(null);
         importProgressHoldUntilRef.current = Date.now() + 3000;
-        const importResults = await importPaths(currentClientId, mode, paths);
+        const importResults = await importPaths(currentClientId, mode, paths, {
+          labUiAction: options?.labUiAction,
+        });
         const importedCount = importResults.reduce((sum, item) => sum + (item.importedCount || 0), 0);
+        const queuedCount = importResults.reduce((sum, item) => sum + (item.queuedCount || 0), 0);
         const skippedCount = importResults.reduce((sum, item) => sum + (item.skippedCount || 0), 0);
         // 迭代 2 F1+F2：拆分跳过原因
         const duplicateCount = importResults.reduce((sum, item) => sum + (item.duplicateCount || 0), 0);
@@ -24430,7 +26644,7 @@ export default function App() {
         }
         const nextWorkspace = await refreshWorkspace(currentClientId);
         const nextActiveJobs = (nextWorkspace?.knowledgeStatus?.pendingJobs || 0) + (nextWorkspace?.knowledgeStatus?.runningJobs || 0);
-        if (importedCount === 0 && nextActiveJobs === 0) {
+        if (importedCount === 0 && queuedCount === 0 && nextActiveJobs === 0) {
           setIsImportSubmitting(false);
         } else if (nextActiveJobs === 0) {
           window.setTimeout(() => {
@@ -24448,7 +26662,7 @@ export default function App() {
           return parts.length > 0 ? parts.join('，') : null;
         };
         const skipDetail = buildSkipDetail();
-        if (importedCount === 0) {
+        if (importedCount === 0 && queuedCount === 0) {
           const text = skipDetail
             ? `没有新资料入库：${skipDetail}。`
             : (skippedCount > 0
@@ -24464,24 +26678,24 @@ export default function App() {
           });
           flash('info', text);
         } else if (queuedImports > 0) {
-          // 迭代 2 F1+F2：成功路径里如果有跳过的，把数字摆出来
+          // 排队是“已接收处理”，不是“已成功入库”；最终成功数以后台回执为准。
           const baseText = mode === 'folder'
-            ? `已接收 ${importedCount} 个新文件，后台正在分析归档并建库。`
-            : `已接收 ${importedCount} 个新文件，后台正在处理。`;
+            ? `已将 ${queuedCount} 个新文件加入处理队列，后台正在分析归档并建库。`
+            : `已将 ${queuedCount} 个新文件加入处理队列，后台正在核验并处理。`;
           const fullText = skipDetail ? `${baseText.replace(/。$/, '')}；同时跳过 ${skipDetail}。` : baseText;
           setLatestImportFeedback({
-            tone: 'success',
+            tone: 'info',
             text: fullText,
             detail: options?.attachToComposer
-              ? '这些文件已作为当前对话的优先背景；解析完成前可以提问，但回答会标明可用边界。'
-              : '你可以留在当前页面观察建库进度，也可以切到工作台继续其他操作。',
+              ? '这些文件会在最终有效入库核验通过后成为当前对话的优先背景。'
+              : '只有资料、索引、版本、切块和来源授权全部核验通过，系统才会计为成功。',
             timestamp: Date.now(),
           });
           flash(
-            'success',
+            'info',
             options?.attachToComposer
-              ? `已接收 ${importedCount} 个文件，并作为当前对话资料`
-              : mode === 'folder' ? `已入队 ${importedCount} 个新文件，后台正在分析归档并建库` : `已入队 ${importedCount} 个文件，后台正在处理`,
+              ? `已将 ${queuedCount} 个文件加入处理队列，核验通过后用于当前对话`
+              : mode === 'folder' ? `已入队 ${queuedCount} 个新文件，后台正在分析归档并建库` : `已入队 ${queuedCount} 个文件，后台正在核验`,
           );
         } else {
           setLatestImportFeedback({
@@ -24668,7 +26882,7 @@ export default function App() {
 	    const openLinkMaterialRunInEditor = async (run: LinkMaterialImportRun) => {
 	      if (!currentClientId || !run.documentId) return;
 	      try {
-	        const doc = await getDocumentText(run.documentId);
+	        const { documentText: doc } = await getAuthoritativeDocumentText(currentClientId, run.documentId);
 	        const docTitle = run.title || doc.title || '链接转写';
 	        markDocumentAsUsed({ documentId: run.documentId, title: docTitle, path: run.documentPath || '' });
 	        setClientWorkspaceInlineEditor({
@@ -24677,6 +26891,7 @@ export default function App() {
 	          content: doc.content || '',
 	          titleEdited: true,
 	          sourceDocumentId: run.documentId,
+	          sourceRevision: doc.revision,
 	        });
 	      } catch (error) {
 	        flash('error', error instanceof Error ? `打开失败：${error.message}` : '打开失败');
@@ -24768,11 +26983,15 @@ export default function App() {
 	              {run.title}
 	            </p>
 	          )}
-	          {run.status === 'completed' && run.documentPath && variant !== 'compact' && (
+	          {run.status === 'completed' && run.documentId && variant !== 'compact' && (
 	            <button
 	              type="button"
 	              className="mt-2 text-[10px] font-bold text-emerald-700 underline decoration-emerald-300 underline-offset-2"
-	              onClick={() => void openPathBridge(run.documentPath || '').catch(() => undefined)}
+	              onClick={() => void openAuthoritativeDocument({
+	                documentId: run.documentId || '',
+	                title: run.title || '链接转写',
+	                purpose: 'original_open',
+	              })}
 	            >
 	              打开 Markdown
 	            </button>
@@ -24832,7 +27051,11 @@ export default function App() {
           titleEdited: false,
         });
         flash('success', `已生成《${result.title}》并加入当前项目文档库`);
-        void openPathBridge(result.path).catch(() => undefined);
+        void openAuthoritativeDocument({
+          documentId: result.documentId,
+          title: result.title,
+          purpose: 'original_open',
+        });
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '生成 Word 失败');
       } finally {
@@ -24915,10 +27138,10 @@ export default function App() {
         void handleDroppedClientFiles(droppedPaths, { attachToComposer: zone === 'composer' });
       };
 
-    const handleSelectImportFiles = async () => {
+    const handleSelectImportFiles = async (labUiAction?: DocqaLabUiActionBinding | null) => {
       try {
-        const paths = await selectFilesBridge();
-        await handleImport('file', paths);
+        const paths = await selectFilesBridge(labUiAction);
+        await handleImport('file', paths, { labUiAction });
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '选择文件失败');
       }
@@ -24947,6 +27170,13 @@ export default function App() {
           setInputValue('', { commit: true });
           flash('info', `已加入队列（${queued}/${QUESTION_QUEUE_MAX}），当前问题答完后会自动提问`);
         }
+        return;
+      }
+      const documentsAwaitingAuthorization = activeWorkingDocuments.filter(
+        (document) => document.status !== 'ready' && document.status !== 'failed',
+      );
+      if (documentsAwaitingAuthorization.length > 0) {
+        flash('info', '引用资料仍在由服务器核验，请核验完成后再发送');
         return;
       }
       const prompt = resolvedPrompt;
@@ -24986,12 +27216,12 @@ export default function App() {
         });
       });
 
+      const workingDocumentIds = activeWorkingDocuments
+        .filter((document) => document.status === 'ready')
+        .map((document) => document.documentId);
       try {
         const controller = new AbortController();
         workspaceStartMessageAbortControllerRef.current = controller;
-        const workingDocumentIds = activeWorkingDocuments
-          .filter((document) => document.status !== 'failed')
-          .map((document) => document.documentId);
         const started = await startClientMessage(
           currentClientId,
           prompt,
@@ -25003,6 +27233,24 @@ export default function App() {
           activeSkillId,
           creativityMode,
         );
+        if (workingDocumentIds.length > 0) {
+          const receipt = started.workingDocumentReceipt;
+          const acceptedIds = new Set(receipt?.acceptedIds || []);
+          const receiptAcceptedExactly = receipt?.decision === 'accepted'
+            && receipt.executionAllowed === true
+            && acceptedIds.size === workingDocumentIds.length
+            && workingDocumentIds.every((documentId) => acceptedIds.has(documentId));
+          if (!receiptAcceptedExactly) {
+            throw new Error('服务器没有返回完整的资料授权回执，本次回答已停止。');
+          }
+          activeWorkingDocuments
+            .filter((document) => acceptedIds.has(document.documentId))
+            .forEach((document) => markDocumentAsUsed({
+              documentId: document.documentId,
+              title: document.title,
+              path: document.path,
+            }));
+        }
         upsertAnalysisRun(started.analysisRun);
         // 原子删队头：analysisRun 已创建，后续状态由该 run 自己收敛。
         if (options?.fromQueue && currentClientId) {
@@ -25042,6 +27290,17 @@ export default function App() {
           setInputValue(prompt, { commit: true });
           flash('info', '已停止发送，问题草稿已保留');
           return;
+        }
+        const rejectedReceipt = extractWorkingDocumentReceiptFromApiError(error);
+        if (rejectedReceipt?.decision === 'rejected') {
+          const rejectedById = new Map(
+            rejectedReceipt.rejectedItems.map((item) => [item.requestedId, item.messageZh]),
+          );
+          setActiveWorkingDocuments((previous) => previous.map((document) => ({
+            ...document,
+            status: rejectedById.has(document.documentId) ? 'failed' : document.status,
+            lastError: rejectedById.get(document.documentId) || document.lastError,
+          })));
         }
         const detail = error instanceof Error ? error.message : '发送失败';
         setIsStartingMessage(false);
@@ -25187,8 +27446,17 @@ export default function App() {
         setAnswerActionState((prev) => ({ ...prev, [messageId]: 'vectorize' }));
         const result = await vectorizeAnswer(currentClientId, messageId);
         await refreshWorkspace(currentClientId);
-        const opened = await openPathBridge(result.path).catch(() => false);
-        flash('success', opened ? `已收藏为记忆卡，并打开机读文档：${result.fileName}` : `已收藏为记忆卡，并生成机读文档：${result.fileName}`);
+        const opened = await openAuthoritativeDocumentById({
+          clientId: result.clientId,
+          documentId: result.documentId,
+          purpose: 'original_open',
+        }).then(() => true).catch(() => false);
+        flash(
+          'success',
+          opened
+            ? `已收藏为记忆卡，并打开机读文档：${result.fileName}`
+            : `已收藏为记忆卡：${result.fileName}；权威原文暂不可打开，可在右侧文件栏查看状态`,
+        );
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '收藏失败');
       } finally {
@@ -25197,6 +27465,25 @@ export default function App() {
           delete next[messageId];
           return next;
         });
+      }
+    };
+
+    const handleOpenMemoryCard = async (card: NonNullable<typeof workspace>['memoryCards'][number]) => {
+      const clientId = String(card.clientId || currentClientId || '').trim();
+      const documentId = String(card.documentId || '').trim();
+      if (!clientId || !documentId) {
+        flash('error', '这条记忆缺少可核验的权威文档编号，已阻止按旧路径打开');
+        return;
+      }
+      try {
+        await openAuthoritativeDocumentById({
+          clientId,
+          documentId,
+          purpose: 'original_open',
+        });
+        flash('success', '已打开收藏记忆原文');
+      } catch (error) {
+        flash('error', error instanceof Error ? error.message : '收藏记忆原文打开失败');
       }
     };
 
@@ -25225,19 +27512,19 @@ export default function App() {
         setAnswerActionState((prev) => ({ ...prev, [messageId]: 'export' }));
         const result = await exportAnswer(currentClientId, messageId);
         await refreshWorkspace(currentClientId);
-        const opened = await openPathBridge(result.path).catch(() => false);
-        // 顾源源 5/26: 真按文件后缀 (.xlsx vs .docx) 显示格式名 + openPath 失败时 fallback 到 Finder 高亮
+        const opened = await openAuthoritativeDocumentById({
+          clientId: result.clientId,
+          documentId: result.documentId,
+          purpose: 'original_open',
+        }).then(() => true).catch(() => false);
         const isXlsx = result.fileName.toLowerCase().endsWith('.xlsx');
         const formatLabel = isXlsx ? 'Excel' : 'Word';
         if (opened) {
           flash('success', `已生成、归档并打开 ${formatLabel} 文件：${result.fileName}`);
         } else {
-          const revealed = await revealInFinderBridge(result.path).catch(() => false);
           flash(
             'success',
-            revealed
-              ? `已生成 ${formatLabel} 文件：${result.fileName}（Finder 已高亮，右侧文件栏也可见）`
-              : `已生成 ${formatLabel} 文件：${result.fileName}（在右侧文件栏可点开）`,
+            `已生成 ${formatLabel} 文件：${result.fileName}；权威原文暂不可打开，可在右侧文件栏查看状态`,
           );
         }
       } catch (error) {
@@ -25279,18 +27566,28 @@ export default function App() {
     };
     // 把 currentExportBag 里的 assistant message 按 createdAt 拼成 markdown
     // 格式跟后端 export_answer_to_docx 保持一致(单段=纯回答;多段=## 1. 问题 + 回答)
-    const buildMergedMarkdown = (): { title: string; body: string; count: number } => {
+    const buildMergedMarkdown = (): {
+      title: string;
+      body: string;
+      count: number;
+      usableIds: string[];
+      invalidIds: string[];
+    } => {
       if (!workspace || currentExportBag.length === 0) {
-        return { title: '', body: '', count: 0 };
+        return { title: '', body: '', count: 0, usableIds: [], invalidIds: [] };
       }
       const messages = (workspace.recentMessages || []) as DisplayChatMessage[];
-      const messageMap = new Map(messages.map((m) => [m.id, m]));
-      const assistants = currentExportBag
-        .map((id) => messageMap.get(id))
-        .filter((m): m is DisplayChatMessage => Boolean(m) && m!.role === 'assistant')
+      const bagPartition = partitionWorkspaceAnswerDerivativeIds(currentExportBag, messages);
+      const assistants = bagPartition.usableMessages
         .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
       if (assistants.length === 0) {
-        return { title: '', body: '', count: 0 };
+        return {
+          title: '',
+          body: '',
+          count: 0,
+          usableIds: [],
+          invalidIds: bagPartition.invalidIds,
+        };
       }
       const findUserQuestion = (assistant: DisplayChatMessage): string => {
         const candidates = messages
@@ -25310,6 +27607,8 @@ export default function App() {
           title: sections[0].question || sections[0].answer.slice(0, 40) || 'AI 回答',
           body: sections[0].answer,
           count: 1,
+          usableIds: bagPartition.usableIds,
+          invalidIds: bagPartition.invalidIds,
         };
       }
       const firstQ = sections[0].question || '对话整理';
@@ -25321,18 +27620,30 @@ export default function App() {
         title: `${firstQ.slice(0, 36)} 等 ${sections.length} 段对话`,
         body: parts.join('\n'),
         count: sections.length,
+        usableIds: bagPartition.usableIds,
+        invalidIds: bagPartition.invalidIds,
       };
+    };
+
+    const pruneInvalidExportBagIds = (invalidIds: readonly string[]) => {
+      if (!currentClientId || invalidIds.length === 0) return;
+      const invalidSet = new Set(invalidIds);
+      setWorkspaceExportBag(
+        currentClientId,
+        getWorkspaceExportBag(currentClientId).filter((id) => !invalidSet.has(id)),
+      );
     };
 
     const handleCopyMergedText = async () => {
       const merged = buildMergedMarkdown();
+      pruneInvalidExportBagIds(merged.invalidIds);
       if (!merged.body) {
-        flash('error', '合并列表为空或对话已失效');
+        flash('error', merged.invalidIds.length > 0 ? '失效或未通过真值检查的回答已从合并列表移除' : '合并列表为空');
         return;
       }
       try {
         await navigator.clipboard.writeText(merged.body);
-        flash('success', `已复制 ${merged.count} 段全文到剪贴板`);
+        flash('success', `已复制 ${merged.count} 段全文到剪贴板${merged.invalidIds.length > 0 ? `；已移除 ${merged.invalidIds.length} 条失效回答` : ''}`);
       } catch (error) {
         flash('error', error instanceof Error ? `复制失败:${error.message}` : '复制失败');
       }
@@ -25344,8 +27655,9 @@ export default function App() {
         return;
       }
       const merged = buildMergedMarkdown();
+      pruneInvalidExportBagIds(merged.invalidIds);
       if (!merged.body) {
-        flash('error', '合并列表为空或对话已失效');
+        flash('error', merged.invalidIds.length > 0 ? '失效或未通过真值检查的回答已从合并列表移除' : '合并列表为空');
         return;
       }
       // 复用钢笔按钮的 inline 编辑器入口,标题由 AI 回答自动派生,内容预填合并后的 markdown
@@ -25355,28 +27667,35 @@ export default function App() {
         content: merged.body,
         titleEdited: Boolean(merged.title),
       });
-      flash('success', `已把 ${merged.count} 段内容打开到本地编辑器`);
+      flash('success', `已把 ${merged.count} 段内容打开到本地编辑器${merged.invalidIds.length > 0 ? `；已移除 ${merged.invalidIds.length} 条失效回答` : ''}`);
     };
 
     const handleExportBag = async () => {
       if (!currentClientId || currentExportBag.length === 0 || isExportingBag) return;
+      const merged = buildMergedMarkdown();
+      pruneInvalidExportBagIds(merged.invalidIds);
+      if (merged.usableIds.length === 0) {
+        flash('error', merged.invalidIds.length > 0 ? '失效或未通过真值检查的回答已从合并列表移除' : '合并列表为空');
+        return;
+      }
       try {
         setIsExportingBag(true);
-        const result = await exportAnswer(currentClientId, currentExportBag);
+        const result = await exportAnswer(currentClientId, merged.usableIds);
         await refreshWorkspace(currentClientId);
-        const opened = await openPathBridge(result.path).catch(() => false);
-        const count = currentExportBag.length;
+        const opened = await openAuthoritativeDocumentById({
+          clientId: result.clientId,
+          documentId: result.documentId,
+          purpose: 'original_open',
+        }).then(() => true).catch(() => false);
+        const count = merged.usableIds.length;
         const isXlsx = result.fileName.toLowerCase().endsWith('.xlsx');
         const formatLabel = isXlsx ? 'Excel' : 'Word';
         if (opened) {
           flash('success', `已合并 ${count} 段对话为 ${formatLabel} 文件并打开:${result.fileName}`);
         } else {
-          const revealed = await revealInFinderBridge(result.path).catch(() => false);
           flash(
             'success',
-            revealed
-              ? `已合并 ${count} 段对话为 ${formatLabel} 文件:${result.fileName}（Finder 已高亮）`
-              : `已合并 ${count} 段对话为 ${formatLabel} 文件并归档:${result.fileName}（右侧文件栏可见）`,
+            `已合并 ${count} 段对话为 ${formatLabel} 文件并归档:${result.fileName}；权威原文暂不可打开，可在右侧文件栏查看状态`,
           );
         }
         clearExportBag();
@@ -25687,6 +28006,7 @@ export default function App() {
                       >
                         <button
                           type="button"
+                          data-testid={client.id ? `workspace-client-row-${client.id}` : undefined}
                           onClick={() => {
                             setCurrentClientId(client.id);
                             void refreshWorkspace(client.id);
@@ -25879,6 +28199,7 @@ export default function App() {
                   )}
                   {clientWorkspaceSurfaceMode === 'setup' && (
                     <ClientProjectSetupPage
+                      clientId={currentClientId}
                       clientName={currentClient?.name || '当前项目'}
                       modules={workspace?.dnaModules || []}
                       projectModules={workspace?.projectModules || []}
@@ -25887,12 +28208,15 @@ export default function App() {
                       sourceDocumentCount={sourceDocumentCount}
                       isKnowledgeBuilding={Boolean((knowledgeStatus?.pendingJobs || 0) + (knowledgeStatus?.runningJobs || 0))}
                       knowledgeStatus={knowledgeStatus}
-                      latestKnowledgeJob={latestKnowledgeJob}
+                      latestKnowledgeJob={workspace?.knowledgeJobs?.[0] || null}
                       isImportSubmitting={isImportSubmitting}
                       isTemplateFilling={isTemplateFilling}
                       latestImportFeedback={latestImportFeedback}
                       onImportFiles={() => {
-                        void handleSelectImportFiles();
+                        const labUiAction = consumeDocqaLabUiActionBinding([
+                          'DOCQA-LC-S02-IMPORT-V1',
+                        ]);
+                        void handleSelectImportFiles(labUiAction);
                       }}
                       onImportFolder={() => {
                         void handleSelectImportFolder();
@@ -25934,6 +28258,23 @@ export default function App() {
                       {workspaceRuntimeMismatchNotice && (
                         <div className="rounded-2xl border border-rose-100 bg-rose-50/80 px-4 py-3 text-[12px] font-bold text-rose-700">
                           {workspaceRuntimeMismatchNotice}
+                        </div>
+                      )}
+                      {currentThreadNeedsFullPayload && threadMessagesLoadingId === currentThreadId && !currentThreadDetailError && (
+                        <div className="rounded-2xl border border-blue-100 bg-blue-50/80 px-4 py-3 text-[12px] font-bold text-blue-700">
+                          正在加载这段对话的完整回答、引用资料和检索过程；加载完成前，空白不代表没有证据。
+                        </div>
+                      )}
+                      {currentThreadDetailError && (
+                        <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] text-amber-800">
+                          <span className="font-bold">{currentThreadDetailError} 当前摘要不能作为“没有证据”的结论。</span>
+                          <button
+                            type="button"
+                            className="shrink-0 rounded-xl border border-amber-300 bg-white px-3 py-1.5 font-bold hover:bg-amber-100"
+                            onClick={() => setThreadDetailReloadNonce((value) => value + 1)}
+                          >
+                            重新加载
+                          </button>
                         </div>
                       )}
                       {currentChat.map((msg) => {
@@ -26028,8 +28369,11 @@ export default function App() {
                         )
                           ? workspaceAnswerExperienceRaw as WorkspaceAnswerExperience
                           : undefined;
-                        const answerExperienceActionCards = Array.isArray(workspaceAnswerExperience?.actionCards)
-                          ? workspaceAnswerExperience.actionCards.filter((item) => item && typeof item === 'object')
+                        const canUseWorkspaceAnswerDerivative = isWorkspaceAnswerDerivativeUsable(msg);
+                        const answerExperienceActionCards = canUseWorkspaceAnswerDerivative && Array.isArray(workspaceAnswerExperience?.actionCards)
+                          ? workspaceAnswerExperience.actionCards.filter(
+                              (item) => item && typeof item === 'object' && item.actionType !== 'create_task',
+                            )
                           : [];
                         const answerExperienceEvidenceChips = Array.isArray(workspaceAnswerExperience?.evidenceChips)
                           ? workspaceAnswerExperience.evidenceChips.filter((item) => item && typeof item === 'object')
@@ -26093,7 +28437,12 @@ export default function App() {
                               .filter(Boolean)
                           : [];
                         return (
-                      <div key={msg.id} className={`group/message relative flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`} onClick={() => msg.role === 'assistant' && setActiveMessageId(msg.id)}>
+                      <div
+                        key={msg.id}
+                        data-testid={msg.id ? `workspace-message-${msg.id}` : undefined}
+                        className={`group/message relative flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                        onClick={() => msg.role === 'assistant' && setActiveMessageId(msg.id)}
+                      >
                         {msg.role === 'user' && (
                           <div className="relative max-w-[85%]">
                             {/* 用户气泡:去 shadow,改用 #5B7BFE 实色 + rounded-2xl,跟全局 chip / button 一致 */}
@@ -26245,31 +28594,15 @@ export default function App() {
                                     <FileSearchResultPanel
                                       searchResult={searchResult}
                                       onOpenOriginal={(hit) => {
-                                        const normalizePath = (value: unknown) => String(value || '').trim();
-                                        const uniquePaths = (values: unknown[]) => Array.from(new Set(values.map(normalizePath).filter(Boolean)));
-                                        const originalCandidates = uniquePaths([hit.originalPath, hit.managedPath, hit.path])
-                                          .filter((value) => !value.toLowerCase().endsWith('.md'));
-                                        const fallbackCandidates = uniquePaths([hit.markdownPath, hit.managedPath, hit.path])
-                                          .filter((value) => !originalCandidates.includes(value));
-                                        const openCandidates = [...originalCandidates, ...fallbackCandidates];
-                                        if (openCandidates.length === 0) {
-                                          flash('error', '当前结果没有可打开的原文路径，请先去资料区或准备度面板检查');
+                                        if (!hit.documentId) {
+                                          flash('error', '当前结果缺少稳定文档编号，已禁止按旧路径打开');
                                           return;
                                         }
-                                        const run = async () => {
-                                          for (let index = 0; index < openCandidates.length; index += 1) {
-                                            const candidate = openCandidates[index];
-                                            const opened = await openPathBridge(candidate).catch(() => false);
-                                            if (opened) {
-                                              if (index >= originalCandidates.length && originalCandidates.length > 0) {
-                                                flash('info', '原始文件路径暂不可用，已打开可用的机读稿。');
-                                              }
-                                              return;
-                                            }
-                                          }
-                                          flash('error', '文件不存在或暂时无法打开，请先检查资料区或准备度面板');
-                                        };
-                                        void run();
+                                        void openAuthoritativeDocument({
+                                          documentId: hit.documentId,
+                                          title: hit.title,
+                                          purpose: 'original_open',
+                                        });
                                       }}
                                       onMarkUseful={(hit) => {
                                         if (!hit.annotationId) return;
@@ -26339,6 +28672,24 @@ export default function App() {
                                             text={cleanChatOutput(msg.content)}
                                             streaming={msg.status === 'loading'}
                                           />
+                                          <WorkspaceAnswerEvidenceList
+                                            messageId={msg.id}
+                                            chips={answerExperienceEvidenceChips}
+                                            evidence={msg.evidence || []}
+                                            onOpen={(documentId, evidenceId, answerMessageId, citationId,
+                                              knowledgeDocumentId, v2DocumentId, title) => {
+                                              void openAuthoritativeDocument({
+                                                documentId,
+                                                evidenceId,
+                                                answerMessageId,
+                                                citationId,
+                                                knowledgeDocumentId,
+                                                v2DocumentId,
+                                                title,
+                                                purpose: 'citation',
+                                              });
+                                            }}
+                                          />
                                           {isLoading && <ChatThinkingHint compact />}
                                         </>
                                       );
@@ -26395,22 +28746,64 @@ export default function App() {
                                               关键依据
                                             </summary>
                                             <div className="mt-3 grid gap-2">
-                                              {answerExperienceEvidenceChips.slice(0, 5).map((chip) => (
-                                                <div key={`${msg.id}-chip-${chip.id || chip.title}`} className="rounded-xl border border-emerald-100 bg-emerald-50/40 px-3 py-2">
-                                                  <div className="flex flex-wrap items-center gap-2">
-                                                    <span className="text-[12px] font-bold text-gray-800">{chip.title}</span>
-                                                    <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
-                                                      {chip.sourceKind || chip.sourceType}
-                                                    </span>
-                                                    <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-gray-600">
-                                                      {chip.qualityLabel}
-                                                    </span>
+                                              {answerExperienceEvidenceChips.slice(0, 5).map((chip) => {
+                                                const binding = resolveWorkspaceAnswerEvidenceBinding(chip, msg.evidence || []);
+                                                const stableCitationSuffix = msg.id && chip.id ? `${msg.id}-${chip.id}` : null;
+                                                return (
+                                                  <div
+                                                    key={`${msg.id}-chip-${chip.id || chip.title}`}
+                                                    data-testid={stableCitationSuffix ? `workspace-citation-${stableCitationSuffix}` : undefined}
+                                                    data-document-id={binding.documentId || undefined}
+                                                    data-document-family-id={binding.documentFamilyId || undefined}
+                                                    data-origin-type={binding.originType || undefined}
+                                                    data-origin-id={binding.originId || undefined}
+                                                    className="rounded-xl border border-emerald-100 bg-emerald-50/40 px-3 py-2"
+                                                  >
+                                                    <button
+                                                      type="button"
+                                                      data-testid={stableCitationSuffix ? `workspace-citation-open-${stableCitationSuffix}` : undefined}
+                                                      disabled={Boolean(binding.disabledReason || !binding.canOpen || !msg.id)}
+                                                      aria-label={binding.disabledReason
+                                                        ? `${chip.title}：${binding.disabledReason}`
+                                                        : `${binding.openActionLabel}：${chip.title}`}
+                                                      title={binding.disabledReason || `${binding.openActionLabel}：${chip.title}`}
+                                                      className="w-full text-left disabled:cursor-not-allowed"
+                                                      onClick={(event) => {
+                                                        event.stopPropagation();
+                                                        if (!binding.canOpen || binding.disabledReason || !binding.documentId) return;
+                                                        if (!msg.id || !binding.citationId || !binding.evidenceId
+                                                          || !binding.knowledgeDocumentId || !binding.v2DocumentId) return;
+                                                        void openAuthoritativeDocument({
+                                                          documentId: binding.documentId,
+                                                          title: chip.title,
+                                                          answerMessageId: msg.id,
+                                                          citationId: binding.citationId,
+                                                          evidenceId: binding.evidenceId,
+                                                          knowledgeDocumentId: binding.knowledgeDocumentId,
+                                                          v2DocumentId: binding.v2DocumentId,
+                                                          purpose: 'citation',
+                                                        });
+                                                      }}
+                                                    >
+                                                      <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="text-[12px] font-bold text-gray-800">{chip.title}</span>
+                                                        <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                                          {chip.sourceKind || chip.sourceType}
+                                                        </span>
+                                                        <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-gray-600">
+                                                          {chip.qualityLabel}
+                                                        </span>
+                                                      </div>
+                                                      {chip.excerpt ? (
+                                                        <p className="mt-2 text-[11px] leading-5 text-gray-700">{chip.excerpt}</p>
+                                                      ) : null}
+                                                      {binding.disabledReason ? (
+                                                        <p className="mt-2 text-[11px] leading-5 text-rose-600">{binding.disabledReason}</p>
+                                                      ) : null}
+                                                    </button>
                                                   </div>
-                                                  {chip.excerpt ? (
-                                                    <p className="mt-2 text-[11px] leading-5 text-gray-700">{chip.excerpt}</p>
-                                                  ) : null}
-                                                </div>
-                                              ))}
+                                                );
+                                              })}
                                             </div>
                                           </details>
                                         ) : null}
@@ -26455,13 +28848,7 @@ export default function App() {
                                                     event.stopPropagation();
                                                     const run = async () => {
                                                       try {
-                                                        if (card.actionType === 'create_task') {
-                                                          setAnswerActionState((prev) => ({ ...prev, [msg.id]: 'create-task' }));
-                                                          await createWorkspaceAnswerActionTask(msg.id);
-                                                          await loadTaskBlock();
-                                                          window.dispatchEvent(new CustomEvent('workspace-answer-value-refresh'));
-                                                          flash('success', '已从答案卡创建任务');
-                                                        } else if (card.actionType === 'request_evidence') {
+                                                        if (card.actionType === 'request_evidence') {
                                                           setAnswerActionState((prev) => ({ ...prev, [msg.id]: 'request-evidence' }));
                                                           await createWorkspaceAnswerActionEvidenceRequest(msg.id);
                                                           window.dispatchEvent(new CustomEvent('workspace-answer-value-refresh'));
@@ -26619,8 +29006,13 @@ export default function App() {
 
                                   {/* R4 P0-5 · 公司大脑 evidence 摘要 (顾源源 5/23 钦定) */}
                                   <CompanyBrainSummaryBadge summary={(msg as unknown as { companyBrainSummary?: Record<string, unknown> }).companyBrainSummary} />
+                                  {msg.companyBrainProjectionStatus === 'unavailable' ? (
+                                    <div className="mt-2 rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-[11px] text-red-700">
+                                      待澄清状态暂时无法载入；当前回答仍可阅读，但请勿把未显示理解为“没有待澄清问题”。
+                                    </div>
+                                  ) : null}
                                   {/* R4 P0-5 fix · 待澄清问题列表 (B 5/23 16:46 钦定) */}
-                                  <ProposedClarificationsList items={((msg as unknown as { proposedClarifications?: Array<{id?:string;question?:string}> }).proposedClarifications) || []} />
+                                  <ProposedClarificationsList items={msg.proposedClarifications || []} />
 
                                   {/* R4-P1-2 · 客户级 4 badge / card (顾源源 5/23 R4-P1 钦定 — 头部全局显示) */}
                                   {(() => {
@@ -26661,9 +29053,10 @@ export default function App() {
 
                                 </div>
 
-                                {/* action bar (复制/收藏/导出/合并/采纳为判断/转任务) — 仅在
+                                {/* action bar (复制/收藏/导出/合并/智能编辑/转任务) — 仅在
                                     streaming 完成后才显示, 避免半截答案触发操作 */}
                                 {msg.status !== 'loading' && (
+                                canUseWorkspaceAnswerDerivative && (
                                 <div className="px-3 xl:px-4 py-3 flex items-center justify-between">
                                   <div className="flex gap-1 xl:gap-2">
                                     <button
@@ -26755,29 +29148,6 @@ export default function App() {
                                     </button>
                                     <button
                                       className="text-[11px] xl:text-[12px] text-gray-500 hover:text-gray-900 font-semibold flex items-center gap-1.5 transition-all px-2.5 py-1.5 rounded-lg disabled:opacity-50"
-                                      disabled={isHardSystemFailure || isHistoricalMockAnswer || Boolean(answerActionState[msg.id])}
-                                      title="把这个答案加入数据中心数据库，沉淀为客户判断"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        const run = async () => {
-                                          try {
-                                            setAnswerActionState((prev) => ({ ...prev, [msg.id]: 'promote-judgment' }));
-                                            const result = await promoteWorkspaceAnswerToJudgment(msg.id);
-                                            window.dispatchEvent(new CustomEvent('workspace-answer-value-refresh'));
-                                            flash('success', result.summary || '已加入数据库');
-                                          } catch (error) {
-                                            flash('error', error instanceof Error ? error.message : '加入数据库失败');
-                                          } finally {
-                                            setAnswerActionState((prev) => ({ ...prev, [msg.id]: '' }));
-                                          }
-                                        };
-                                        void run();
-                                      }}
-                                    >
-                                      <CheckCircle2 size={14} /> {answerActionState[msg.id] === 'promote-judgment' ? '加入中…' : '加入数据库'}
-                                    </button>
-                                    <button
-                                      className="text-[11px] xl:text-[12px] text-gray-500 hover:text-gray-900 font-semibold flex items-center gap-1.5 transition-all px-2.5 py-1.5 rounded-lg disabled:opacity-50"
                                       disabled={isHardSystemFailure || isHistoricalMockAnswer || !currentClientId || clientWorkspaceInlineEditor !== null}
                                       title={
                                         clientWorkspaceInlineEditor !== null
@@ -26805,46 +29175,40 @@ export default function App() {
                                     </button>
                                     <button
                                       className="text-[11px] xl:text-[12px] text-gray-500 hover:text-gray-900 font-semibold flex items-center gap-1.5 transition-all px-2.5 py-1.5 rounded-lg disabled:opacity-50"
-                                      disabled={isHardSystemFailure || isHistoricalMockAnswer}
-                                      title="把这个答案转成任务，进入任务板"
+                                      disabled={isHardSystemFailure || isHistoricalMockAnswer || !currentClientId || clientWorkspaceInlineEditor !== null}
+                                      title={
+                                        clientWorkspaceInlineEditor !== null
+                                          ? '当前有智能编辑器在打开,请先关闭再用此入口,避免覆盖正在编辑的内容'
+                                          : '在智能编辑中把当前答案整理成可编辑的任务文档'
+                                      }
                                       onClick={(event) => {
                                         event.stopPropagation();
-                                        const taskCard = answerExperienceActionCards.find((item) => item.actionType === 'create_task');
-                                        if (taskCard) {
-                                          void createWorkspaceAnswerActionTask(msg.id)
-                                            .then(async () => {
-                                              await loadTaskBlock();
-                                              window.dispatchEvent(new CustomEvent('workspace-answer-value-refresh'));
-                                              flash('success', '已从答案卡创建任务');
-                                            })
-                                            .catch((error) => {
-                                              flash('error', error instanceof Error ? error.message : '创建任务失败');
-                                            });
+                                        if (!currentClientId) {
+                                          flash('error', '请先选择项目');
                                           return;
                                         }
-                                        void createTask({
-                                          title: `${currentClient?.name || '客户'} · ${msg.structuredData?.actions?.slice(0, 18) || '跟进事项'}`,
-                                          // 跟屏幕一致: 清洗 LLM 答案里裸露的文件名 (strategy.md 等)
-                                          desc: cleanChatOutput(msg.structuredData?.analysis || msg.content),
-                                          priority: 'normal',
-                                          listId: effectiveTaskSettings.defaultListId || activeTaskLists[0]?.id || 'list-0',
-                                          dueDate: defaultDueDateFromPreset(effectiveTaskSettings.defaultDueDatePreset) || null,
-                                          ddl: '本周',
-                                          ownerId: currentSessionUser?.id,
-                                          ownerName: currentOperatorName,
-                                          collaboratorIds: currentSessionUser ? [currentSessionUser.id] : [],
-                                          tagIds: [],
-                                          tags: ['AI 转任务', currentClient?.name || '客户'],
-                                          sourceType: 'chat',
-                                          sourceId: currentClientId || undefined,
-                                        }).then(async () => {
-                                          await loadTaskBlock();
-                                          window.dispatchEvent(new CustomEvent('workspace-answer-value-refresh'));
-                                          flash('success', '已转为任务');
+                                        if (clientWorkspaceInlineEditor !== null) {
+                                          flash('info', '当前有智能编辑器在打开,请先关闭再重试');
+                                          return;
+                                        }
+                                        const source = cleanChatOutput(msg.content) || msg.content || '';
+                                        if (!source.trim()) {
+                                          flash('error', '当前回答没有可转换的内容');
+                                          return;
+                                        }
+                                        setClientWorkspaceInlineEditor({
+                                          clientId: currentClientId,
+                                          title: `${currentClient?.name || '客户'} · 智能任务`,
+                                          content: source,
+                                          titleEdited: false,
+                                          smartTaskGenerationStatus: 'generating',
+                                          smartTaskGenerationSourceMessageId: msg.id,
+                                          smartTaskOriginalContent: source,
                                         });
+                                        void generateSmartTaskDocument(currentClientId, source, msg.id);
                                       }}
                                     >
-                                      <Plus size={14} /> 转为任务
+                                      <Sparkles size={14} /> 智能转任务
                                     </button>
                                     {isHardSystemFailure && msg.requestPrompt && (
                                       <button
@@ -26859,6 +29223,7 @@ export default function App() {
                                     )}
                                   </div>
                                 </div>
+                                )
                                 )}
                               </div>
                           </div>
@@ -26991,6 +29356,8 @@ export default function App() {
 	                      {activeWorkingDocuments.map((document) => {
 	                        const statusLabel = document.status === 'ready'
 	                          ? '已就绪'
+	                          : document.status === 'pending_authorization'
+	                            ? '待服务器核验'
 	                          : document.status === 'partial_ready'
 	                            ? '部分可读'
 	                            : document.status === 'failed'
@@ -27000,6 +29367,8 @@ export default function App() {
 	                                : '解析中';
 	                        const statusClassName = document.status === 'failed'
 	                          ? 'border-rose-200 bg-rose-50 text-rose-700'
+	                          : document.status === 'pending_authorization'
+	                            ? 'border-amber-200 bg-amber-50 text-amber-700'
 	                          : document.status === 'ready' || document.status === 'partial_ready'
 	                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
 	                            : 'border-blue-200 bg-blue-50 text-blue-700';
@@ -27031,6 +29400,7 @@ export default function App() {
 	                  )}
 	                  <textarea
 	                    ref={composerTextareaRef}
+	                    data-testid={currentClientId ? `workspace-chat-input-${currentClientId}` : undefined}
 	                    className="w-full bg-transparent p-2.5 pl-4 text-[13px] xl:text-[14px] text-gray-800 outline-none resize-none min-h-[44px] xl:min-h-[50px] max-h-[120px] leading-relaxed placeholder-gray-400 font-medium"
 	                    placeholder={workspaceRealAiReady
 	                      ? `让 ${aiModelDisplayLabel(health?.ai.provider, health?.ai.model, health?.ai.providerLabel)} 帮你推演 ${currentClient?.name || '当前客户'} 的业务问题...`
@@ -27336,6 +29706,7 @@ export default function App() {
                       : '发送问题';
                   return (
                     <button
+                      data-testid={currentClientId ? `workspace-chat-send-${currentClientId}` : undefined}
                       onClick={() => {
                         if (isStopMode) {
                           void handleStopMessage();
@@ -27379,6 +29750,9 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      smartTaskGenerationRunIdRef.current += 1;
+                      smartTaskGenerationAbortRef.current?.abort();
+                      smartTaskGenerationAbortRef.current = null;
                       setClientWorkspaceInlineEditor(null);
                       setIsInlineEditorFullscreen(false);
                     }}
@@ -27404,6 +29778,14 @@ export default function App() {
                       type="button"
                       onClick={async () => {
                         if (!currentClientId || !clientWorkspaceInlineEditor) return;
+                        if (clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'generating') return;
+                        if (
+                          clientWorkspaceInlineEditor.smartTaskContextView
+                          && !clientWorkspaceInlineEditor.smartTaskContextView.canCommit
+                        ) {
+                          flash('error', '数据中心补全仍处于只读校验阶段，当前不能保存或导入任务。');
+                          return;
+                        }
                         const content = (clientWorkspaceInlineEditor.content || '').trim();
                         if (!content) {
                           flash('error', '请先写一点内容');
@@ -27412,10 +29794,17 @@ export default function App() {
                         try {
                           const sourceDocumentId = clientWorkspaceInlineEditor.sourceDocumentId?.trim();
                           const result = sourceDocumentId
-                            ? await updateDocumentContent(sourceDocumentId, {
-                                title: clientWorkspaceInlineEditor.title.trim() || null,
-                                content,
-                              })
+                            ? await updateDocumentContent(
+                                sourceDocumentId,
+                                {
+                                  title: clientWorkspaceInlineEditor.title.trim() || null,
+                                  content,
+                                },
+                                {
+                                  clientId: currentClientId,
+                                  revision: clientWorkspaceInlineEditor.sourceRevision || '',
+                                },
+                              )
                             : await createClientTextDocument(currentClientId, {
                                 title: clientWorkspaceInlineEditor.title.trim() || null,
                                 content,
@@ -27428,6 +29817,9 @@ export default function App() {
                           );
                           // 已正式 promote 成文档,草稿不需要了
                           clearInlineEditorDraft(currentClientId);
+                          smartTaskGenerationRunIdRef.current += 1;
+                          smartTaskGenerationAbortRef.current?.abort();
+                          smartTaskGenerationAbortRef.current = null;
                           setClientWorkspaceInlineEditor(null);
                           setIsInlineEditorFullscreen(false);
                           await refreshWorkspace(result.clientId || currentClientId).catch(() => undefined);
@@ -27435,7 +29827,20 @@ export default function App() {
                           flash('error', error instanceof Error ? error.message : '保存失败');
                         }
                       }}
-                      className="rounded-md bg-[#5B7BFE] text-white px-3 py-1.5 text-[12px] font-bold hover:bg-[#4a6ae8] transition-colors"
+                      disabled={
+                        clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'generating'
+                        || Boolean(
+                          clientWorkspaceInlineEditor.smartTaskContextView
+                          && !clientWorkspaceInlineEditor.smartTaskContextView.canCommit
+                        )
+                      }
+                      title={
+                        clientWorkspaceInlineEditor.smartTaskContextView
+                        && !clientWorkspaceInlineEditor.smartTaskContextView.canCommit
+                          ? '数据中心补全仅可编辑确认，正式任务写入合同尚未解锁'
+                          : undefined
+                      }
+                      className="rounded-md bg-[#5B7BFE] text-white px-3 py-1.5 text-[12px] font-bold hover:bg-[#4a6ae8] disabled:cursor-not-allowed disabled:opacity-50 transition-colors"
                     >
                       {clientWorkspaceInlineEditor.sourceDocumentId ? '保存修改' : '保存到项目文档库'}
                     </button>
@@ -27476,11 +29881,49 @@ export default function App() {
                     </button>
                   </div>
                 )}
+                {clientWorkspaceInlineEditor.smartTaskGenerationStatus && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`shrink-0 border-b px-5 py-2 text-[11px] font-medium flex items-center gap-2 ${
+                      clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'failed'
+                        ? 'border-rose-100 bg-rose-50 text-rose-700'
+                        : clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'generating'
+                          ? 'border-indigo-100 bg-indigo-50 text-indigo-700'
+                          : 'border-emerald-100 bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    {clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'generating'
+                      ? '正在智能生成任务，请稍候…'
+                      : clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'failed'
+                        ? (clientWorkspaceInlineEditor.smartTaskGenerationError || '智能生成任务失败，请重试。')
+                        : '任务文档已生成，可以继续编辑。'}
+                    {clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'failed' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'failed') {
+                            retrySmartTaskGeneration();
+                          }
+                        }}
+                        className="ml-auto inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2 py-1 text-[10px] font-bold text-rose-700 hover:bg-rose-100"
+                      >
+                        <RefreshCw size={11} />
+                        重试生成
+                      </button>
+                    )}
+                  </div>
+                )}
+                {clientWorkspaceInlineEditor.smartTaskGenerationStatus && (
+                  <SmartTaskContextDiagnostics view={clientWorkspaceInlineEditor.smartTaskContextView} />
+                )}
                 {/* Editor body —— 工具栏紧贴 App Bar 无缝衔接（无 padding 无圆角），
                       文档内容居中由 RichTextDocumentEditor 内部 contentEditable 的 max-w 控制 */}
                 <div className="flex-1 overflow-y-auto bg-white">
                   <RichTextDocumentEditor
+                      ref={clientWorkspaceInlineEditorRef}
                       value={clientWorkspaceInlineEditor.content}
+                      readOnly={clientWorkspaceInlineEditor.smartTaskGenerationStatus === 'generating'}
                       onChange={(next) =>
                         setClientWorkspaceInlineEditor((prev) =>
                           prev ? { ...prev, content: next } : prev,
@@ -27522,21 +29965,39 @@ export default function App() {
                           try {
                             const sourceDocumentId = clientWorkspaceInlineEditor?.sourceDocumentId?.trim();
                             const result = sourceDocumentId
-                              ? await updateDocumentContent(sourceDocumentId, {
-                                  title: clientWorkspaceInlineEditor?.title.trim() || null,
-                                  content,
-                                })
+                              ? await updateDocumentContent(
+                                  sourceDocumentId,
+                                  {
+                                    title: clientWorkspaceInlineEditor?.title.trim() || null,
+                                    content,
+                                  },
+                                  {
+                                    clientId: targetClientId,
+                                    revision: clientWorkspaceInlineEditor?.sourceRevision || '',
+                                  },
+                                )
                               : await createClientTextDocument(targetClientId, {
                                   title: clientWorkspaceInlineEditor?.title.trim() || null,
                                   content,
                                 });
-                            flash('success', sourceDocumentId ? `已保存修改：${result.fileName}` : `已导出 docx：${result.fileName}`);
-                            await refreshWorkspace(targetClientId).catch(() => undefined);
-                            try {
-                              await revealInFinderBridge(result.path);
-                            } catch {
-                              /* reveal 失败不影响导出 */
+                            if (sourceDocumentId && result.revision) {
+                              setClientWorkspaceInlineEditor((previous) =>
+                                previous ? { ...previous, sourceRevision: result.revision || undefined } : previous,
+                              );
                             }
+                            await refreshWorkspace(targetClientId).catch(() => undefined);
+                            const opened = await openAuthoritativeDocumentById({
+                              clientId: result.clientId,
+                              documentId: result.documentId,
+                              purpose: 'original_open',
+                            }).then(() => true).catch(() => false);
+                            const savedLabel = sourceDocumentId ? '已保存修改' : '已导出 docx';
+                            flash(
+                              'success',
+                              opened
+                                ? `${savedLabel}并打开：${result.fileName}`
+                                : `${savedLabel}：${result.fileName}；权威原文暂不可打开，可在右侧文件栏查看状态`,
+                            );
                           } catch (error) {
                             flash('error', error instanceof Error ? error.message : '导出失败');
                           }
@@ -27573,6 +30034,7 @@ export default function App() {
                           extract: '提取要点',
                           translate: '翻译',
                           style_distilled: '风格化',
+                          task_format: '智能生成任务',
                           // P13b/c：资料增强类 op 的人话名
                           insert_from_materials: '从资料生成此处',
                           rewrite_by_strategy: '按战略方向重写',
@@ -27668,13 +30130,15 @@ export default function App() {
               )}
               <div className="flex items-center justify-between gap-3">
                 <h3 className="text-[11px] font-bold tracking-[0.18em] text-gray-400">快捷工具</h3>
-                <button
-                  type="button"
-                  className="text-[10px] font-bold text-[#5B7BFE] hover:text-[#4A63CF] transition-colors"
-                  onClick={() => setWorkspaceRightTab('tools')}
-                >
-                  打开工具页
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="text-[10px] font-bold text-[#5B7BFE] hover:text-[#4A63CF] transition-colors"
+                    onClick={() => setWorkspaceRightTab('tools')}
+                  >
+                    打开工具页
+                  </button>
+                </div>
               </div>
               {(() => {
                 const quickToolButtonClass =
@@ -27975,24 +30439,28 @@ export default function App() {
                       );
                     })()}
 
-                    <div className={`mt-2 min-h-[46px] transition-opacity duration-200 ${knowledgeJobProgressView.hasActivity ? 'opacity-100' : 'pointer-events-none opacity-0'}`}>
-                      <div className="rounded-2xl border border-blue-100 bg-blue-50/60 px-3 py-2">
+                    <div className={`mt-2 min-h-[46px] transition-opacity duration-200 ${knowledgeJobProgressView.visible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}>
+                      <div className={`rounded-2xl border px-3 py-2 ${knowledgeJobProgressView.isFailure ? 'border-rose-200 bg-rose-50/70' : 'border-blue-100 bg-blue-50/60'}`}>
                         <div className="mb-1.5 flex items-center justify-between gap-2">
                           <span className="min-w-0 truncate text-[10px] font-bold text-slate-700">
                             {knowledgeJobProgressView.phaseLabel || '资料状态'}
                           </span>
-                          <span className="shrink-0 text-[10px] font-bold tabular-nums text-[#5B7BFE]">
-                            {knowledgeJobProgressView.total > 0 ? `${knowledgeJobProgressView.percent}%` : knowledgeJobProgressView.statusLabel}
+                          <span className={`shrink-0 text-[10px] font-bold tabular-nums ${knowledgeJobProgressView.isFailure ? 'text-rose-600' : 'text-[#5B7BFE]'}`}>
+                            {knowledgeJobProgressView.status === 'completed' || knowledgeJobProgressView.isFailure
+                              ? knowledgeJobProgressView.statusLabel
+                              : knowledgeJobProgressView.total > 0
+                                ? `${knowledgeJobProgressView.percent}%`
+                                : knowledgeJobProgressView.statusLabel}
                           </span>
                         </div>
                         <div className="h-1.5 overflow-hidden rounded-full bg-[#E8EEFF]">
                           <div
-                            className="h-full rounded-full bg-[#5B7BFE] transition-all duration-500"
-                            style={{ width: `${Math.min(Math.max(knowledgeJobProgressView.percent, knowledgeJobProgressView.hasActivity ? 8 : 0), 100)}%` }}
+                            className={`h-full rounded-full transition-all duration-500 ${knowledgeJobProgressView.isFailure ? 'bg-rose-400' : 'bg-[#5B7BFE]'}`}
+                            style={{ width: `${knowledgeJobProgressView.isFailure ? 100 : Math.min(Math.max(knowledgeJobProgressView.percent, knowledgeJobProgressView.visible ? 8 : 0), 100)}%` }}
                           />
                         </div>
                         <p className="mt-1.5 truncate text-[10px] font-medium text-slate-500" title={knowledgeJobProgressView.currentItemLabel || knowledgeJobProgressView.lastEventMessage || ''}>
-                          {knowledgeJobProgressView.currentItemLabel || knowledgeJobProgressView.lastEventMessage || '正在等待后台返回当前文件'}
+                          {knowledgeJobProgressView.currentItemLabel || knowledgeJobProgressView.lastEventMessage || (knowledgeJobProgressView.isFailure ? '处理失败，请稍后重试' : '正在等待后台返回当前文件')}
                         </p>
                       </div>
                     </div>
@@ -28123,16 +30591,19 @@ export default function App() {
 
             {/* 资料状态摘要(挪到 Tab bar 上方更显眼):份数 / OCR / 待清单 */}
             <div className="flex items-center justify-between gap-3 border-b border-gray-100 bg-gray-50/40 px-4 py-1.5 text-[10px] leading-4 text-gray-400 shrink-0">
-              <span>{knowledgeStatus?.totalDocuments || 0} 份文件</span>
+              <span>
+                {workspaceDocumentTruth.visibleUserDocuments.length} 份文件
+                {workspaceDocumentTruth.systemOverviewCount > 0 ? ` · ${workspaceDocumentTruth.systemOverviewCount} 份系统概览` : ''}
+              </span>
               {(() => {
                 const rate = typeof knowledgeStatus?.ocrReadyRate === 'number' ? knowledgeStatus.ocrReadyRate : null;
                 const needsFix = rate !== null && rate < 100;
                 return (
                   <span
                     className="inline-flex items-center gap-1"
-                    title="OCR 识别率 = ready × 100% + partial × 70%（按 R13 完整扫描度加权）"
+                    title="文件解析就绪度：完整解析按 100%、部分解析按 70% 加权；它不等于逐页 OCR 文字完整率"
                   >
-                    OCR 识别率 {rate !== null ? `${rate.toFixed(1)}%` : '—'}
+                    文件解析就绪度 {rate !== null ? `${rate.toFixed(1)}%` : '—'}
                     {needsFix && (
                       <button
                         type="button"
@@ -28165,6 +30636,7 @@ export default function App() {
               ] as const).map((tab) => (
                 <button
                   key={tab.key}
+                  data-testid={tab.key === 'tools' && currentClientId ? `workspace-tab-tools-${currentClientId}` : undefined}
                   className={`flex-1 text-[11px] font-bold py-2 px-1 rounded-t-xl transition-colors flex items-center justify-center gap-1 ${
                     workspaceRightTab === tab.key
                       ? 'bg-white text-[#5B7BFE] border border-gray-100 border-b-white -mb-px'
@@ -28212,7 +30684,18 @@ export default function App() {
                       <div className="grid grid-cols-3 gap-3">
                         {/* 工具页 5 个工具 (顾源源 5/26: 合并文件 + 文件夹 → 1 个"导入"): 每个 hover 出 ☆ 收藏按钮 */}
                         {([
-                          { key: 'import', icon: <UploadCloud size={23} />, title: '导入 · 点击选文件，或直接拖入文件/文件夹', onClick: () => void handleSelectImportFiles(), disabled: isBackendBlocked },
+                          {
+                            key: 'import',
+                            icon: <UploadCloud size={23} />,
+                            title: '导入 · 点击选文件，或直接拖入文件/文件夹',
+                            onClick: () => {
+                              const labUiAction = consumeDocqaLabUiActionBinding([
+                                'DOCQA-LC-S20-IMPORT-SAME-NAME-CHANGED-V2',
+                              ]);
+                              void handleSelectImportFiles(labUiAction);
+                            },
+                            disabled: isBackendBlocked,
+                          },
                           { key: 'fill_template', icon: <LayoutTemplate size={23} />, title: '填写模板', onClick: () => void handleFillTemplate(), disabled: isBackendBlocked || isTemplateFilling },
                           { key: 'text_doc', icon: <PenTool size={23} />, title: '智能编辑', onClick: openClientTextDocumentOverlay, disabled: isBackendBlocked },
                           { key: 'link_material', icon: <Link2 size={23} />, title: '链接转资料', onClick: () => setLinkPanelOpen((v) => !v), disabled: isBackendBlocked },
@@ -28224,6 +30707,7 @@ export default function App() {
                             <div key={tool.key} className="relative group/tool">
                               <button
                                 type="button"
+                                data-testid={tool.key === 'import' && currentClientId ? `workspace-document-import-trigger-${currentClientId}` : undefined}
                                 className="aspect-square w-full rounded-[24px] border border-gray-200 bg-white text-slate-600 shadow-sm transition hover:border-[#C7D5FF] hover:text-[#4A63CF] hover:shadow-[0_8px_20px_rgba(91,123,254,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
                                 disabled={tool.disabled}
                                 onClick={tool.onClick}
@@ -28257,7 +30741,9 @@ export default function App() {
                       </div>
 
                       <div className="mt-3 flex items-center justify-between gap-3 text-[10px] leading-4 text-gray-400">
-                        <span>{knowledgeStatus?.totalChunks || 0} 个向量块</span>
+                        <span title={`语义索引状态：${knowledgeStatus?.vectorIndexStatus || '尚未构建'}`}>
+                          {knowledgeStatus?.totalChunks || 0} 个正文切块 · {knowledgeStatus?.vectorizedDocuments || 0} 份已建语义索引
+                        </span>
                         <span>{(workspace?.recentMessages || []).length} 条最近问答</span>
                       </div>
 
@@ -28267,18 +30753,18 @@ export default function App() {
                         </div>
                       )}
 
-                      {knowledgeJobProgressView.hasActivity && (
-                        <div className="mt-3 rounded-2xl border border-blue-100 bg-white px-3 py-3">
+                      {knowledgeJobProgressView.visible && (
+                        <div className={`mt-3 rounded-2xl border bg-white px-3 py-3 ${knowledgeJobProgressView.isFailure ? 'border-rose-200' : 'border-blue-100'}`}>
                           <div className="flex items-center justify-between gap-3">
                             <span className="text-[11px] font-bold text-slate-800">{knowledgeJobProgressView.phaseLabel}</span>
-                            <span className="text-[10px] font-bold tabular-nums text-[#5B7BFE]">{knowledgeJobProgressView.statusLabel}</span>
+                            <span className={`text-[10px] font-bold tabular-nums ${knowledgeJobProgressView.isFailure ? 'text-rose-600' : 'text-[#5B7BFE]'}`}>{knowledgeJobProgressView.statusLabel}</span>
                           </div>
                           <p className="mt-2 truncate text-[11px] font-semibold text-slate-600" title={knowledgeJobProgressView.currentItemLabel || ''}>
                             {knowledgeJobProgressView.currentItemLabel || '正在等待当前文件名'}
                           </p>
                           {knowledgeJobProgressView.recentEvents.length > 0 ? (
                             <div className="mt-3 space-y-1.5">
-                              {knowledgeJobProgressView.recentEvents.slice(0, 3).map((event, index) => (
+                              {knowledgeJobProgressView.recentEvents.slice(0, 4).map((event, index) => (
                                 <div key={`${event.createdAt}-${index}`} className="flex items-start gap-2 text-[10px] leading-4 text-slate-500">
                                   <span className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${event.level === 'warning' ? 'bg-amber-400' : event.level === 'error' ? 'bg-rose-400' : 'bg-blue-400'}`} />
                                   <span className="min-w-0 flex-1 truncate" title={event.message}>{event.message}</span>
@@ -28287,7 +30773,7 @@ export default function App() {
                             </div>
                           ) : knowledgeJobProgressView.queuedItemLabels.length > 0 ? (
                             <div className="mt-3 space-y-1.5">
-                              {knowledgeJobProgressView.queuedItemLabels.slice(0, 3).map((label, index) => (
+                              {knowledgeJobProgressView.queuedItemLabels.slice(0, 4).map((label, index) => (
                                 <div key={`${label}-${index}`} className="truncate text-[10px] leading-4 text-slate-500" title={label}>
                                   {index + 1}. {label}
                                 </div>
@@ -28375,7 +30861,9 @@ export default function App() {
                   [documentId]: localFeishuDocumentStatus(documentId, 'syncing', '正在创建飞书文档。'),
                 }));
                 try {
-                  const documentText = await getDocumentText(documentId);
+                  // 飞书同步仍复用原文读取用途；待服务端增加 feishu_sync 专用用途后再细分。
+                  // 关键是禁止在没有 DQA 权威回执时直接读取资料中心正文。
+                  const { documentText } = await getAuthoritativeDocumentText(currentClientId, documentId);
                   const record = await syncDocumentToFeishuDocx({
                     localType: 'document',
                     localId: documentId,
@@ -28418,7 +30906,9 @@ export default function App() {
                   originalSourcePath?: string | null;
                 }) => {
                 const { key, documentId, title, path, kind, source, originalSourcePath } = params;
-                const canOpen = Boolean(path) && hasOpenableFile(path);
+                // 路径不再是身份或能力。只要存在稳定文档编号即可发起权威打开，
+                // 真正能否打开由服务器的原子授权内容回执在点击时裁决。
+                const canOpen = Boolean(documentId);
                 const basename = path ? (path.split(/[/\\]/).pop() || '') : '';
                 const fileLabel = basename || title || '未命名资料';
                 const isReferenced = Boolean(
@@ -28502,7 +30992,11 @@ export default function App() {
                   );
                 };
                 return (
-                  <div key={key} className="bg-white border border-gray-200 rounded-xl overflow-hidden hover:shadow-sm transition-shadow">
+                  <div
+                    key={key}
+                    data-testid={documentId ? `workspace-document-card-${documentId}` : undefined}
+                    className="bg-white border border-gray-200 rounded-xl overflow-hidden hover:shadow-sm transition-shadow"
+                  >
                     <div className="flex items-start gap-3 px-3 pt-2.5 pb-1.5">
                       <FileTypeIcon path={path || null} size={34} className="mt-0.5" />
                       <p className="flex-1 text-[13px] font-semibold text-slate-900 break-words leading-snug pt-1" title={fileLabel}>
@@ -28513,7 +31007,10 @@ export default function App() {
                       {renderFeishuDocxAction()}
                       <button
                         type="button"
-                        onClick={() => attachDocumentReferenceToComposer({ documentId, fileLabel, path })}
+                        data-testid={documentId ? `workspace-document-attach-${documentId}` : undefined}
+                        onClick={() => {
+                          void attachDocumentReferenceToComposer({ documentId, fileLabel });
+                        }}
                         className={`rounded-lg p-1.5 transition-colors ${
                           isReferenced
                             ? 'text-[#5B7BFE] bg-blue-50'
@@ -28525,11 +31022,13 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        data-testid={documentId ? `workspace-document-open-original-${documentId}` : undefined}
                         disabled={!canOpen}
                         onClick={() => {
-                          markDocumentAsUsed({ documentId, title: fileLabel, path });
-                          void openPathBridge(path).then((opened) => {
-                            if (!opened) flash('error', '原文路径不存在或当前无法打开');
+                          void openAuthoritativeDocument({
+                            documentId,
+                            title: fileLabel,
+                            purpose: 'original_open',
                           });
                         }}
                         className={`rounded-lg p-1.5 transition-colors ${
@@ -28542,9 +31041,13 @@ export default function App() {
                         <ExternalLink size={16} />
                       </button>
                       {(() => {
-                        // 仅对 Word 文档 (.docx/.doc) 显示"用智能编辑器打开"按钮
-                        const lowered = (path || '').toLowerCase();
-                        const isWord = lowered.endsWith('.docx') || lowered.endsWith('.doc');
+                        // 文件类型只取服务端声明的 kind 和展示名称；受管服务器路径清空后，
+                        // 合法 Word 文档的稳定编号入口仍应保持可用。
+                        const declaredKind = (kind || '').toLowerCase();
+                        const displayName = fileLabel.toLowerCase();
+                        const isWord = ['doc', 'docx'].includes(declaredKind)
+                          || displayName.endsWith('.docx')
+                          || displayName.endsWith('.doc');
                         if (!isWord || !documentId) return null;
                         // 智能编辑器已经打开时锁住此按钮,避免覆盖当前正在编辑的内容
                         const editorBusy = clientWorkspaceInlineEditor !== null;
@@ -28558,7 +31061,7 @@ export default function App() {
                                 return;
                               }
                               try {
-                                const result = await getDocumentText(documentId);
+                                const { documentText: result } = await getAuthoritativeDocumentText(currentClientId, documentId);
                                 markDocumentAsUsed({ documentId, title: fileLabel, path });
                                 setClientWorkspaceInlineEditor({
                                   clientId: currentClientId,
@@ -28566,6 +31069,7 @@ export default function App() {
                                   content: result.content || '',
                                   titleEdited: true,
                                   sourceDocumentId: documentId,
+                                  sourceRevision: result.revision,
                                 });
                               } catch (error) {
                                 flash('error', error instanceof Error ? `打开失败：${error.message}` : '打开失败');
@@ -28585,26 +31089,24 @@ export default function App() {
                       })()}
                       <button
                         type="button"
-                        disabled={!canOpen}
-                        onClick={() => {
-                          markDocumentAsUsed({ documentId, title: fileLabel, path });
-                          void revealInFinderBridge(path).then((opened) => {
-                            if (!opened) flash('error', '无法在 Finder 中显示该文件');
-                          });
-                        }}
-                        className={`rounded-lg p-1.5 transition-colors ${
-                          canOpen
-                            ? 'text-slate-500 hover:text-[#5B7BFE] hover:bg-blue-50'
-                            : 'text-slate-300 cursor-not-allowed'
-                        }`}
-                        title={canOpen ? '在 Finder 中显示所在文件夹' : '没有可定位的文件夹'}
+                        disabled
+                        onClick={() => flash('info', '资料中心的权威文件定位接口正在接通，请先使用“打开原文”')}
+                        className="rounded-lg p-1.5 text-slate-300 cursor-not-allowed"
+                        title="权威文件定位接口尚未接通，已禁止按旧路径定位"
                       >
                         <FolderOpen size={16} />
                       </button>
                       <button
                         type="button"
+                        data-testid={documentId ? `workspace-document-delete-${documentId}` : undefined}
                         disabled={!documentId}
-                        onClick={() => setPendingDeleteDocument({ documentId, fileName: fileLabel })}
+                        onClick={() => {
+                          if (!currentClientId) return;
+                          documentDeleteTriggerRef.current = document.activeElement instanceof HTMLElement
+                            ? document.activeElement
+                            : null;
+                          setPendingDeleteDocument({ clientId: currentClientId, documentId, fileName: fileLabel });
+                        }}
                         className={`rounded-lg p-1.5 transition-colors ${
                           documentId
                             ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
@@ -28658,6 +31160,14 @@ export default function App() {
                     >
                       {isFilesTabSearching ? '搜索中' : 'AI 搜'}
                     </Button>
+                    <Button
+                      data-testid="client-document-trash-open"
+                      className="h-9 shrink-0 rounded-[14px] px-3 border border-[#E5E5EA] bg-white text-slate-600 shadow-none hover:bg-slate-50"
+                      onClick={handleOpenDocumentTrash}
+                      title="查看服务器保留期内可恢复的文件"
+                    >
+                      <Trash2 size={14} className="mr-1" />回收站
+                    </Button>
                   </div>
                   {searchActive && (
                     <div className="mb-3 flex items-center justify-between gap-2 text-[11px] font-bold text-slate-500">
@@ -28678,31 +31188,7 @@ export default function App() {
                     {!searchActive && (() => {
                       // 文件 tab 只显示用户主动导入的原始文件 + 用户在工具/编辑器里产出的成品文档。
                       // 过滤掉所有系统过程文件（AI 衍生 md、事件线/任务/复盘的 md 镜像、导入中间产物等）。
-                      const AI_GENERATED_DOC_SOURCES = new Set<string>([
-                        'workspace_native',
-                        'answer_memory_doc',
-                        // 顾源源 5/26: 'answer_export_doc' 真不算系统过程 — 用户主动点"导出文件"产出的真成品文件,
-                        // 应该在右侧文件栏真显示, 不再过滤
-                        'consultation_knowledge_memory',
-                        'auto_repair',
-                        'internet_enrichment',
-                        'readiness_action',
-                      ]);
-                      // 系统过程 md 文件名模式：<entity 前缀>_<hex id>_<标题>.md
-                      // 用户不会手动给文件起这种名字，所以匹配上肯定是系统生成。
-                      const SYSTEM_FILENAME_PREFIX_PATTERN = /^(doc|eline|task|review|client|meeting|judgment|proposal|fact|sur|midx|cffc|mem|prof)_[0-9a-f]{6,}_/i;
-                      const allDocs = (workspace?.documents || []).filter((doc) => {
-                        if (AI_GENERATED_DOC_SOURCES.has(doc.source)) return false;
-                        const path = doc.path || '';
-                        // 系统导入流水的中间目录（每次 import 把 PDF/docx 提取成 doc_<id>_*.md 镜像）
-                        if (path.includes('/_imports/imp_')) return false;
-                        // 系统元数据目录（_v2_meta/system_docs 下的事件线/任务/复盘 md）
-                        if (path.includes('/_v2_meta/')) return false;
-                        // 文件名以系统 entity 前缀 + hex id 开头的 md (兜底,覆盖前两条没抓到的)
-                        const basename = path ? path.split(/[/\\]/).pop() || '' : (doc.title || '');
-                        if ((doc.kind === 'md' || doc.kind === 'markdown') && SYSTEM_FILENAME_PREFIX_PATTERN.test(basename)) return false;
-                        return true;
-                      });
+                      const allDocs = workspaceDocumentTruth.visibleUserDocuments;
                       // 按"最近一次活动时间"统一倒序：max(被使用的时间戳, 新增导入的时间戳)。
                       // 这样刚导入的新文件会和刚被使用的文件混排在最前面，不再固定分两段。
                       const usedAtMap = new Map<string, number>(
@@ -28748,14 +31234,14 @@ export default function App() {
                       return (
                         <>
                           {visibleEvidenceCitationCards.map((card: EvidenceCitationCard) => {
-                            const openPath = card.openPath || card.primarySnippet.path || card.sourcePath || '';
-                            const canOpen = Boolean(openPath) && hasOpenableFile(openPath);
-                            const basename = openPath ? openPath.split(/[/\\]/).pop() || '' : '';
-                            const fileLabel = basename || card.sourceTitle || card.claimTitle || '未命名资料';
+                            const referencedDocId = card.primarySnippet.documentId || '';
+                            const canOpen = Boolean(referencedDocId);
+                            const fileLabel = card.sourceTitle || card.claimTitle || '未命名资料';
                             const snippetPreview = card.primarySnippet.excerpt || '';
                             const matchedTerms = card.primarySnippet.matchedTerms || [];
                             const isExpanded = expandedEvidenceIds.has(card.id);
-                            const referencedDocId = card.primarySnippet.documentId || '';
+                            const citationAttachable = Boolean(referencedDocId);
+                            const citationUnavailableReason = '缺少资料标识，暂时无法加入对话';
                             const isReferenced = Boolean(
                               referencedDocId
                               && activeWorkingDocuments.some((doc) => doc.documentId === referencedDocId),
@@ -28763,7 +31249,7 @@ export default function App() {
                             return (
                               <div key={card.id} className="bg-white border border-gray-200 rounded-xl overflow-hidden hover:shadow-sm transition-shadow">
                                 <div className="flex items-start gap-3 px-3 pt-2.5 pb-1.5">
-                                  <FileTypeIcon path={openPath || null} size={34} className="mt-0.5" />
+                                  <FileTypeIcon path={fileLabel} size={34} className="mt-0.5" />
                                   <p
                                     className="flex-1 text-[13px] font-semibold text-slate-900 break-words leading-snug pt-1"
                                     title={fileLabel}
@@ -28782,23 +31268,34 @@ export default function App() {
                                 <div className="flex items-center gap-1 px-3 pb-2.5">
                                   <button
                                     type="button"
+                                    disabled={!citationAttachable}
                                     onClick={() => handleAttachCitationToComposer(card)}
                                     className={`rounded-lg p-1.5 transition-colors ${
-                                      isReferenced
+                                      !citationAttachable
+                                        ? 'text-slate-300 cursor-not-allowed'
+                                        : isReferenced
                                         ? 'text-[#5B7BFE] bg-blue-50'
                                         : 'text-slate-500 hover:text-[#5B7BFE] hover:bg-blue-50'
                                     }`}
-                                    title={isReferenced ? '已加入对话引用' : '把这份文件加入对话引用'}
+                                    title={!citationAttachable
+                                      ? citationUnavailableReason
+                                      : isReferenced
+                                        ? '已选择，发送时由服务器核验'
+                                        : '把这份文件加入对话引用'}
                                   >
                                     <ArrowLeft size={16} />
                                   </button>
+                                  {!citationAttachable && (
+                                    <span className="text-[10px] text-amber-600">{citationUnavailableReason}</span>
+                                  )}
                                   <button
                                     type="button"
                                     disabled={!canOpen}
                                     onClick={() => {
-                                      markDocumentAsUsed({ documentId: card.primarySnippet.documentId || '', title: fileLabel, path: openPath });
-                                      void openPathBridge(openPath).then((opened) => {
-                                        if (!opened) flash('error', '原文路径不存在或当前无法打开');
+                                      void openAuthoritativeDocument({
+                                        documentId: referencedDocId,
+                                        title: fileLabel,
+                                        purpose: 'original_open',
                                       });
                                     }}
                                     className={`rounded-lg p-1.5 transition-colors ${
@@ -28806,25 +31303,16 @@ export default function App() {
                                         ? 'text-slate-500 hover:text-[#5B7BFE] hover:bg-blue-50'
                                         : 'text-slate-300 cursor-not-allowed'
                                     }`}
-                                    title={canOpen ? '用默认应用打开原文件' : 'AI 生成内容，无可打开的原文件'}
+                                    title={canOpen ? '由服务器核验后打开原文件' : '缺少稳定资料编号，无法打开原文件'}
                                   >
                                     <ExternalLink size={16} />
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={!canOpen}
-                                    onClick={() => {
-                                      markDocumentAsUsed({ documentId: card.primarySnippet.documentId || '', title: fileLabel, path: openPath });
-                                      void revealInFinderBridge(openPath).then((opened) => {
-                                        if (!opened) flash('error', '无法在 Finder 中显示该文件');
-                                      });
-                                    }}
-                                    className={`rounded-lg p-1.5 transition-colors ${
-                                      canOpen
-                                        ? 'text-slate-500 hover:text-[#5B7BFE] hover:bg-blue-50'
-                                        : 'text-slate-300 cursor-not-allowed'
-                                    }`}
-                                    title={canOpen ? '在 Finder 中显示所在文件夹' : 'AI 生成内容，无文件夹位置'}
+                                    disabled
+                                    onClick={() => flash('info', '检索结果的权威文件定位接口正在接通，请先使用“打开原文”')}
+                                    className="rounded-lg p-1.5 text-slate-300 cursor-not-allowed"
+                                    title="权威文件定位接口尚未接通，已禁止按检索结果旧路径定位"
                                   >
                                     <FolderOpen size={16} />
                                   </button>
@@ -28864,28 +31352,35 @@ export default function App() {
                       onClick={(e) => {
                         const downedHere = backdropMouseDownRef.current;
                         backdropMouseDownRef.current = false;
-                        if (downedHere && e.target === e.currentTarget && !isDeletingDocument) setPendingDeleteDocument(null);
+                        if (downedHere && e.target === e.currentTarget) closeDocumentDeleteConfirm();
                       }}
                     >
-                      <div className="w-full max-w-md rounded-2xl bg-white shadow-2xl">
+                      <div
+                        ref={documentDeleteDialogRef}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label="撤销文件并放入回收站"
+                        className="w-full max-w-md rounded-2xl bg-white shadow-2xl"
+                      >
                         <div className="px-5 py-4 border-b border-gray-100 flex items-center gap-2">
                           <div className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded-full bg-rose-50">
                             <Trash2 size={16} className="text-rose-600" />
                           </div>
-                          <h3 className="text-[14px] font-bold text-gray-900">删除文件并清空数据中心</h3>
+                          <h3 className="text-[14px] font-bold text-gray-900">撤销文件并放入回收站</h3>
                         </div>
                         <div className="px-5 py-4 space-y-2">
                           <p className="text-[12px] text-gray-700 leading-5">
                             确认将文件「<span className="font-bold text-gray-900">{pendingDeleteDocument.fileName}</span>」放入回收站？
                           </p>
                           <p className="text-[11px] text-gray-500 leading-5">
-                            将一并删除该文件在数据中心的解析数据（章节 / 切片 / 索引）。文件本身保留在回收站 30 天内可恢复。
+                            文件及其资料关联会立即停止参与检索；稳定编号与来源链在服务器保留期内继续保留，恢复后沿用原有关联。确切截止时间以回收站显示为准。
                           </p>
                         </div>
                         <div className="px-5 py-3 border-t border-gray-100 flex items-center justify-end gap-2">
                           <button
                             type="button"
-                            onClick={() => setPendingDeleteDocument(null)}
+                            ref={documentDeleteCancelButtonRef}
+                            onClick={closeDocumentDeleteConfirm}
                             disabled={isDeletingDocument}
                             className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[12px] font-bold text-gray-600 hover:bg-gray-50 disabled:opacity-50"
                           >
@@ -28893,12 +31388,86 @@ export default function App() {
                           </button>
                           <button
                             type="button"
+                            data-testid={pendingDeleteDocument.documentId ? `workspace-delete-confirm-${pendingDeleteDocument.documentId}` : undefined}
                             onClick={() => void handleConfirmDeleteDocument()}
                             disabled={isDeletingDocument}
                             className="rounded-lg bg-rose-500 text-white px-3 py-1.5 text-[12px] font-bold hover:bg-rose-600 disabled:opacity-60"
                           >
                             {isDeletingDocument ? '删除中…' : '确认删除'}
                           </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  {isDocumentTrashOpen && (
+                    <div
+                      className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/40 px-6"
+                      onMouseDown={(e) => { backdropMouseDownRef.current = (e.target === e.currentTarget); }}
+                      onClick={(e) => {
+                        const downedHere = backdropMouseDownRef.current;
+                        backdropMouseDownRef.current = false;
+                        if (downedHere && e.target === e.currentTarget) closeDocumentTrash();
+                      }}
+                    >
+                      <div
+                        ref={documentTrashDialogRef}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label="文件回收站"
+                        className="w-full max-w-lg rounded-2xl bg-white shadow-2xl"
+                      >
+                        <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2">
+                            <div className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded-full bg-slate-100">
+                              <Trash2 size={16} className="text-slate-600" />
+                            </div>
+                            <div>
+                              <h3 className="text-[14px] font-bold text-gray-900">文件回收站</h3>
+                              <p className="text-[10px] text-gray-500 mt-0.5">只显示当前组织、当前工作空间与当前客户的可恢复文件</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            ref={documentTrashCloseButtonRef}
+                            onClick={closeDocumentTrash}
+                            disabled={Boolean(restoringDocumentId)}
+                            className="rounded-full p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 disabled:opacity-50"
+                            aria-label="关闭回收站"
+                          >
+                            <X size={16} />
+                          </button>
+                        </div>
+                        <div className="max-h-[55vh] overflow-y-auto px-5 py-4">
+                          {isLoadingDocumentTrash ? (
+                            <p className="py-8 text-center text-[12px] text-gray-500">正在核对可恢复文件…</p>
+                          ) : recoverableDocuments.length === 0 ? (
+                            <p className="py-8 text-center text-[12px] text-gray-500">当前没有可恢复文件</p>
+                          ) : (
+                            <div className="space-y-2">
+                              {recoverableDocuments.map((item) => {
+                                const isRestoring = restoringDocumentId === item.documentId;
+                                return (
+                                  <div key={item.revokeCommandId} className="flex items-center justify-between gap-3 rounded-xl border border-gray-200 px-3 py-2.5">
+                                    <div className="min-w-0">
+                                      <p className="truncate text-[12px] font-bold text-gray-800">{item.fileName}</p>
+                                      <p className="mt-1 text-[10px] text-gray-500">
+                                        {item.restorable ? `保留至 ${new Date(item.retentionUntil).toLocaleString('zh-CN')}` : '原件处理尚未完成，请稍后重试'}
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      data-testid={`client-document-trash-restore-${item.documentId}`}
+                                      onClick={() => void handleRestoreDocument(item)}
+                                      disabled={!item.restorable || Boolean(restoringDocumentId)}
+                                      className="shrink-0 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                      {isRestoring ? '恢复中…' : '恢复'}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -29087,7 +31656,11 @@ export default function App() {
                 </div>
                 <div className="bg-gray-50 rounded-2xl p-3.5">
                   <p className="text-[11px] font-bold text-gray-400 mb-1">资料</p>
-                  <p className="text-[13px] font-bold text-gray-800">{workspace?.documentCards?.length || 0} 份文档 · {knowledgeStatus?.totalChunks || 0} 个分块</p>
+                  <p className="text-[13px] font-bold text-gray-800">
+                    {workspaceDocumentTruth.visibleUserDocuments.length} 份用户文档
+                    {workspaceDocumentTruth.systemOverviewCount > 0 ? ` · ${workspaceDocumentTruth.systemOverviewCount} 份系统概览` : ''}
+                    {` · ${knowledgeStatus?.totalChunks || 0} 个分块`}
+                  </p>
                 </div>
                 <div className="bg-gray-50 rounded-2xl p-3.5">
                   <p className="text-[11px] font-bold text-gray-400 mb-1">事件线</p>
@@ -29222,37 +31795,23 @@ export default function App() {
                         </p>
                         <div className="mt-3 flex items-center justify-between gap-2">
                           <span className="text-[10px] text-gray-400">{(card.updatedAt || card.createdAt || '').slice(0, 10)}</span>
-                          {card.surrogateMdPath && (
+                          {card.documentId ? (
                             <button
-                              disabled={clientWorkspaceInlineEditor !== null}
-                              className={`rounded-lg px-2.5 py-1.5 text-[10px] font-bold shadow-sm ${
-                                clientWorkspaceInlineEditor !== null
-                                  ? 'bg-gray-50 text-gray-300 cursor-not-allowed'
-                                  : 'bg-white text-gray-600 hover:text-[#5B7BFE]'
-                              }`}
-                              title={clientWorkspaceInlineEditor !== null ? '当前有智能编辑器在打开,请先关闭再用此入口' : '用智能编辑器打开'}
-                              onClick={async () => {
-                                // 用智能编辑器（client_workspace_inline_editor）打开收藏的 MD,
-                                // 走和工具页"粘贴生成文档"同一条编辑器路径，进去后能直接用 AI 改写/扩写/翻译。
-                                if (!currentClientId) {
-                                  flash('error', '请先选择项目');
-                                  return;
-                                }
-                                try {
-                                  const content = await window.yiyuWorkbench.readTextFile(card.surrogateMdPath);
-                                  setClientWorkspaceInlineEditor({
-                                    clientId: currentClientId,
-                                    title: memoryTitle,
-                                    content: content || '',
-                                    titleEdited: true,
-                                  });
-                                } catch (error) {
-                                  flash('error', error instanceof Error ? `无法读取该收藏：${error.message}` : '无法读取该收藏');
-                                }
-                              }}
+                              type="button"
+                              onClick={() => { void handleOpenMemoryCard(card); }}
+                              className="rounded-lg bg-white px-2.5 py-1.5 text-[10px] font-bold text-purple-700 shadow-sm hover:bg-purple-100"
+                              title="通过权威文档编号核验并打开收藏原文"
                             >
-                              <PenTool size={12} className="mr-1 inline" /> 用智能编辑器打开
+                              <ExternalLink size={12} className="mr-1 inline" /> 打开原文
                             </button>
+                          ) : (
+                            <span
+                              role="status"
+                              className="rounded-lg bg-gray-50 px-2.5 py-1.5 text-[10px] font-bold text-gray-400"
+                              title="这条旧收藏缺少可核验的权威文档编号，已禁止按路径猜测打开"
+                            >
+                              原文身份待修复
+                            </span>
                           )}
                         </div>
                       </div>
@@ -29869,7 +32428,12 @@ export default function App() {
                             <button
                               type="button"
                               className="rounded-full border border-blue-100 bg-blue-50 px-3 py-1 text-[11px] font-bold text-[#4166F5]"
-                              onClick={() => void openPathBridge(clientLinkMaterialRun.documentPath || '').catch(() => undefined)}
+                              disabled={!clientLinkMaterialRun.documentId}
+                              onClick={() => void openAuthoritativeDocument({
+                                documentId: clientLinkMaterialRun.documentId || '',
+                                title: clientLinkMaterialRun.title || '链接转写',
+                                purpose: 'original_open',
+                              })}
                             >
                               打开 Markdown
                             </button>
@@ -29908,10 +32472,27 @@ export default function App() {
                 {clientOverlayMode === 'dna' && (
                   <div className="space-y-5">
                     <div className="rounded-2xl border border-blue-100 bg-blue-50/40 px-4 py-3">
-                      <p className="text-[13px] font-semibold text-[#33449a]">客户 DNA 四文档</p>
-                      <p className="mt-1 text-[12px] leading-6 text-[#5d6aa6]">
-                        组织介绍、项目介绍、团队介绍、市场背景介绍会在问答时先作为背景底稿进入思考过程，用来帮助理解客户，但不会作为正式引证。
-                      </p>
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                        <div>
+                          <p className="text-[13px] font-semibold text-[#33449a]">客户 DNA 四文档</p>
+                          <p className="mt-1 text-[12px] leading-6 text-[#5d6aa6]">
+                            组织介绍、项目介绍、团队介绍、市场背景介绍会在问答时先作为背景底稿进入思考过程，用来帮助理解客户，但不会作为正式引证。
+                          </p>
+                        </div>
+                        <Button
+                          primary
+                          data-testid={currentClientId ? `workspace-candidate-generate-${currentClientId}` : undefined}
+                          className="shrink-0"
+                          disabled={
+                            !currentClientId
+                            || Boolean((knowledgeStatus?.pendingJobs || 0) + (knowledgeStatus?.runningJobs || 0))
+                          }
+                          onClick={() => void handleGenerateClientDnaCandidates()}
+                        >
+                          <Sparkles size={16} />
+                          依据当前资料生成候选
+                        </Button>
+                      </div>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {CLIENT_DNA_MODULES.map((meta) => {
@@ -29924,7 +32505,9 @@ export default function App() {
                                 <p className="mt-1 text-[12px] leading-5 text-gray-500">{meta.helper}</p>
                               </div>
                               <span className={`text-[10px] font-bold px-2 py-1 rounded-full ${module?.hasDocument ? 'bg-emerald-50 text-emerald-600' : 'bg-gray-100 text-gray-500'}`}>
-                                {module?.hasDocument ? '已上传' : '未上传'}
+                                {module?.hasDocument
+                                  ? (module.sourceKind === 'generated' ? '已有候选稿' : '手动已上传')
+                                  : '当前不可用'}
                               </span>
                             </div>
                             <div className="mt-3 rounded-2xl bg-gray-50 border border-gray-100 p-3">
@@ -30271,7 +32854,12 @@ export default function App() {
           defaultReviewScope: taskSettingsDraft.defaultReviewScope,
           autoAssignSelf: taskSettingsDraft.autoAssignSelf,
         });
+        // A GET that began before this save may return after the authoritative POST
+        // and otherwise overwrite the new settings in memory with an older snapshot.
+        taskSettingsRequestSequenceRef.current += 1;
         setTaskSettingsState(next);
+        setTaskSettingsDraft(next);
+        setIsTaskSettingsDraftDirty(false);
         await loadTaskBlock();
         flash('success', '任务与日程设置已保存');
       } catch (error) {
@@ -30467,8 +33055,13 @@ export default function App() {
           if (value) acc[profileKey] = value;
           return acc;
         }, {} as Partial<Record<AiModelProfileKey, string>>);
+        if (configuredCloudApiUrlInputIsInvalid(draft.cloudApiUrl)) {
+          flash('error', '云端地址格式无效；请先修正云端地址，再保存设置。');
+          return;
+        }
+        const normalizedCloudApiUrl = configuredCloudApiUrlFromHost(draft.cloudApiUrl);
         const updateResponse = await updateSettings({
-          cloudApiUrl: cloudApiUrlFromHost(draft.cloudApiUrl),
+          cloudApiUrl: normalizedCloudApiUrl,
           aiProvider: providerForSave,
           aiProviderLabel: providerLabelForSave,
           aiBaseUrl: baseUrlForSave,
@@ -30659,9 +33252,14 @@ export default function App() {
     const handleSaveTopicsSettings = async () => {
       try {
         const next = await updateTopicsSettings(topicsDraft);
+        topicsSettingsRequestSequenceRef.current += 1;
         setTopicsSettingsState(next);
-        await Promise.all([loadLogsBlock(), loadTopicsBlock()]);
+        setTopicsDraft(next);
+        setIsTopicsSettingsDraftDirty(false);
         flash('success', '资讯情报站设置已保存');
+        void Promise.all([loadLogsBlock(), loadTopicsBlock()]).catch((error) => {
+          console.warn('[topics-settings] post-save refresh failed', error);
+        });
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '保存失败');
       }
@@ -30676,9 +33274,17 @@ export default function App() {
           allowAnalysisSource: handbookDraft.allowAnalysisSource,
           visibilityBoundary: handbookDraft.visibilityBoundary,
         });
+        handbookSettingsRequestSequenceRef.current += 1;
         setHandbookSettingsState(next);
-        await loadLogsBlock();
+        setHandbookDraft({
+          ...next,
+          defaultTagsText: next.defaultTags.join(', '),
+        });
+        setIsHandbookSettingsDraftDirty(false);
         flash('success', '成长手册设置已保存');
+        void loadLogsBlock().catch((error) => {
+          console.warn('[handbook-settings] post-save log refresh failed', error);
+        });
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '保存失败');
       }
@@ -31218,7 +33824,10 @@ export default function App() {
     };
 
     const renderOverviewSection = () => {
-      const cloudConfigured = Boolean(draft.cloudApiUrl.trim());
+      const activeWorkspace = workspacesState?.workspaces.find((item) => item.id === workspacesState.activeSandboxId) || null;
+      const effectiveCloudApiUrl = activeWorkspace?.cloudApiUrl?.trim() || draft.cloudApiUrl.trim();
+      const cloudApiUrlInputValue = canManageSensitiveSettings ? draft.cloudApiUrl : effectiveCloudApiUrl;
+      const cloudConfigured = Boolean(effectiveCloudApiUrl);
       const organizationDirectReady = orgAiRuntimeStatus?.state === 'ready_direct';
       const textModelReady = organizationDirectReady || (draft.aiProvider !== 'mock' && Boolean(draft.aiBaseUrl));
       const primaryReady = cloudConfigured && textModelReady;
@@ -31233,7 +33842,6 @@ export default function App() {
           : orgFeishuIntegrationState?.enabled
             ? { text: '未完全接通', tone: 'warning' }
             : { text: '未接通', tone: 'neutral' };
-      const activeWorkspace = workspacesState?.workspaces.find((item) => item.id === workspacesState.activeSandboxId) || null;
       const workspaceOrgLabel = activeWorkspace?.organizationName || activeWorkspace?.organizationId || (localDraftSummary?.active ? '未连接组织，本机草稿中' : '尚未绑定组织');
 
       const accentLine = (accent: 'success' | 'warning' | 'danger' | 'neutral') =>
@@ -31276,7 +33884,7 @@ export default function App() {
             <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-x-10 gap-y-6">
               {renderStatusBlock({
                 label: '云端',
-                valueText: cloudConfigured ? (cloudApiHostValue(draft.cloudApiUrl) || '已配置') : '未配置',
+                valueText: cloudConfigured ? (cloudApiHostValue(effectiveCloudApiUrl) || '已配置') : '未配置',
                 accent: cloudConfigured ? 'success' : 'neutral',
                 helper: cloudConfigured ? '组织数据库已接入' : '留空时只跑本机',
               })}
@@ -31314,6 +33922,7 @@ export default function App() {
                 </p>
                 <button
                   type="button"
+                  ref={workspaceManagerTriggerRef}
                   onClick={() => setWorkspaceManagerOpen(true)}
                   className="mt-3 rounded-xl border border-blue-200 bg-white/80 px-3 py-1.5 text-[12px] font-semibold text-blue-700 hover:bg-white"
                 >
@@ -31349,18 +33958,24 @@ export default function App() {
                   <div>
                     <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-gray-500 mb-2">云端服务地址</p>
                     <div className="flex items-center overflow-hidden rounded-xl border border-gray-200 bg-white focus-within:border-[#5B7BFE]">
-                      <span className="shrink-0 border-r border-gray-200 px-3 py-2.5 text-[12px] font-medium text-gray-400">
-                        {CLOUD_API_URL_PREFIX}
-                      </span>
                       <input
-                        value={cloudApiHostValue(draft.cloudApiUrl)}
-                        onChange={(event) => setDraft((prev) => ({ ...prev, cloudApiUrl: cloudApiUrlFromHost(event.target.value) }))}
-                        placeholder="例如 118.145.244.188 或 cloud.example.com"
+                        value={cloudApiUrlInputValue}
+                        onChange={(event) => setDraft((prev) => ({ ...prev, cloudApiUrl: event.target.value }))}
+                        placeholder="例如 https://cloud.example.com"
                         className="min-w-0 flex-1 bg-transparent px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none placeholder:text-gray-400"
                         disabled={!canManageSensitiveSettings}
                       />
                     </div>
-                    <p className="mt-1.5 text-[11px] text-gray-400">只填公网 IP 或域名。留空时不连接任何云端数据库。</p>
+                    {configuredCloudApiUrlInputIsInvalid(cloudApiUrlInputValue) && (
+                      <p className="mt-1.5 text-[11px] font-medium text-amber-700">
+                        当前地址不是安全的公网 HTTPS 地址，已阻止保存和凭据发送。请改为完整 HTTPS 地址。
+                      </p>
+                    )}
+                    <p className="mt-1.5 text-[11px] text-gray-400">
+                      {allowInsecurePublicCloudHttpForTests()
+                        ? '当前隔离功能测试按 HTTP 连接组织云；留空时不连接云端。'
+                        : '公网请填写完整 HTTPS 地址；仅本机 localhost / 127.0.0.1 可使用 HTTP。留空时不连接云端。'}
+                    </p>
                   </div>
 
                   <div>
@@ -31709,7 +34324,10 @@ export default function App() {
         <div className="space-y-5">
           <div>
             {renderFieldLabel('默认清单')}
-            <select value={taskDefaultDestinationLists.some((list) => list.id === taskSettingsDraft.defaultListId) ? taskSettingsDraft.defaultListId || '' : taskDefaultDestinationLists[0]?.id || ''} onChange={(event) => setTaskSettingsDraft((prev) => ({ ...prev, defaultListId: event.target.value || null }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings || taskDefaultDestinationLists.length === 0}>
+            <select value={taskDefaultDestinationLists.some((list) => list.id === taskSettingsDraft.defaultListId) ? taskSettingsDraft.defaultListId || '' : taskDefaultDestinationLists[0]?.id || ''} onChange={(event) => {
+              setIsTaskSettingsDraftDirty(true);
+              setTaskSettingsDraft((prev) => ({ ...prev, defaultListId: event.target.value || null }));
+            }} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings || taskDefaultDestinationLists.length === 0}>
               {taskDefaultDestinationLists.map((list) => (
                 <option key={list.id} value={list.id}>{taskDefaultDestinationOptionLabel(list)}</option>
               ))}
@@ -31718,7 +34336,10 @@ export default function App() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               {renderFieldLabel('默认优先级')}
-              <select value={taskSettingsDraft.defaultPriority} onChange={(event) => setTaskSettingsDraft((prev) => ({ ...prev, defaultPriority: event.target.value as TaskSettings['defaultPriority'] }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
+              <select value={taskSettingsDraft.defaultPriority} onChange={(event) => {
+                setIsTaskSettingsDraftDirty(true);
+                setTaskSettingsDraft((prev) => ({ ...prev, defaultPriority: event.target.value as TaskSettings['defaultPriority'] }));
+              }} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
                 <option value="low">低</option>
                 <option value="normal">普通</option>
                 <option value="high">高</option>
@@ -31726,24 +34347,28 @@ export default function App() {
             </div>
             <div>
               {renderFieldLabel('默认日期')}
-              <select value={taskSettingsDraft.defaultDueDatePreset} onChange={(event) => setTaskSettingsDraft((prev) => ({ ...prev, defaultDueDatePreset: event.target.value as TaskSettings['defaultDueDatePreset'] }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
+              <select value={taskSettingsDraft.defaultDueDatePreset} onChange={(event) => {
+                setIsTaskSettingsDraftDirty(true);
+                setTaskSettingsDraft((prev) => ({ ...prev, defaultDueDatePreset: event.target.value as TaskSettings['defaultDueDatePreset'] }));
+              }} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
                 <option value="today">今天</option>
                 <option value="none">无日期</option>
               </select>
             </div>
             <div>
-              {renderFieldLabel('周复盘入口')}
-              <select value={taskSettingsDraft.defaultReviewScope} onChange={(event) => setTaskSettingsDraft((prev) => ({ ...prev, defaultReviewScope: event.target.value as TaskSettings['defaultReviewScope'] }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
-                <option value="work">组织复盘</option>
-                <option value="personal">成长复盘</option>
-              </select>
-            </div>
-            <div>
               {renderFieldLabel('未选协作者时')}
-              <select value={taskSettingsDraft.autoAssignSelf ? 'self' : 'empty'} onChange={(event) => setTaskSettingsDraft((prev) => ({ ...prev, autoAssignSelf: event.target.value === 'self' }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
+              <select value={taskSettingsDraft.autoAssignSelf ? 'self' : 'empty'} onChange={(event) => {
+                setIsTaskSettingsDraftDirty(true);
+                setTaskSettingsDraft((prev) => ({ ...prev, autoAssignSelf: event.target.value === 'self' }));
+              }} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings || !taskWriteSessionUser}>
                 <option value="self">默认给自己</option>
                 <option value="empty">先留空</option>
               </select>
+              {!taskWriteSessionUser && (
+                <p className="mt-1.5 text-[11px] leading-5 text-amber-700">
+                  本机草稿没有组织成员身份，负责人会留空；连接组织后才按这项设置自动指派。
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -31754,8 +34379,8 @@ export default function App() {
       <div className="space-y-8 max-w-[860px]">
         {renderSectionHeading(
           'TOPICS · 资讯情报站',
-          '抓取与转任务规则',
-          '集中管理抓取中文化、解析 gating、默认时间窗、任务指派策略。改完立刻影响下一次抓取行为。',
+          '核验与转任务规则',
+          '集中管理转任务前置核验和负责人预填。抓取周期、监测对象与关注范围由资讯情报站内的实时控件管理。',
           <Button primary onClick={() => void handleSaveTopicsSettings()} disabled={!canEditBusinessSettings}>
             <Settings size={14} /> 保存
           </Button>,
@@ -31767,44 +34392,33 @@ export default function App() {
         )}
         <div className="space-y-5">
           <div className="space-y-3 border-t border-gray-100 pt-5">
-            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">抓取行为</p>
+            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">转任务前置条件</p>
             <label className="flex items-center justify-between gap-4 py-2">
               <div>
-                <p className="text-[13px] font-medium text-gray-900">抓回内容默认中文化</p>
-                <p className="text-[11px] text-gray-500 mt-0.5">非中文资讯会自动翻译。</p>
+                <p className="text-[13px] font-medium text-gray-900">来源核验完成前禁止转任务</p>
+                <p className="text-[11px] text-gray-500 mt-0.5">前台按钮与服务器写入口都会拦截，避免把未核验线索变成正式任务。</p>
               </div>
-              <input type="checkbox" checked={topicsDraft.chineseOnly} onChange={(event) => setTopicsDraft((prev) => ({ ...prev, chineseOnly: event.target.checked }))} disabled={!canEditBusinessSettings} />
-            </label>
-            <label className="flex items-center justify-between gap-4 py-2">
-              <div>
-                <p className="text-[13px] font-medium text-gray-900">解析完成前禁止操作</p>
-                <p className="text-[11px] text-gray-500 mt-0.5">未解析完不能看解析、不能转任务。</p>
-              </div>
-              <input type="checkbox" checked={topicsDraft.requireInsightBeforeActions} onChange={(event) => setTopicsDraft((prev) => ({ ...prev, requireInsightBeforeActions: event.target.checked }))} disabled={!canEditBusinessSettings} />
+              <input type="checkbox" checked={topicsDraft.requireInsightBeforeActions} onChange={(event) => { setIsTopicsSettingsDraftDirty(true); setTopicsDraft((prev) => ({ ...prev, requireInsightBeforeActions: event.target.checked })); }} disabled={!canEditBusinessSettings} />
             </label>
           </div>
           <div className="space-y-3 border-t border-gray-100 pt-5">
-            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">默认参数</p>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">任务草案默认值</p>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <div>
-                {renderFieldLabel('时间窗')}
-                <select value={topicsDraft.defaultTimeRange} onChange={(event) => setTopicsDraft((prev) => ({ ...prev, defaultTimeRange: event.target.value }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
-                  <option value="1_day">1 天</option>
-                  <option value="3_days">3 天</option>
-                  <option value="7_days">7 天</option>
-                  <option value="14_days">14 天</option>
+                {renderFieldLabel('负责人预填')}
+                <select value={topicsDraft.defaultTaskOwnerMode} onChange={(event) => { setIsTopicsSettingsDraftDirty(true); setTopicsDraft((prev) => ({ ...prev, defaultTaskOwnerMode: event.target.value as TopicsSettings['defaultTaskOwnerMode'] })); }} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
+                  <option value="self">预填当前本人</option>
+                  <option value="empty">不预填，由创建人明确选择</option>
                 </select>
+                <p className="mt-1.5 text-[11px] leading-5 text-gray-500">
+                  任务合同不允许无负责人落库；“不预填”只取消默认选择，创建前仍必须明确负责人。
+                </p>
               </div>
-              <div>
-                {renderFieldLabel('转任务负责人')}
-                <select value={topicsDraft.defaultTaskOwnerMode} onChange={(event) => setTopicsDraft((prev) => ({ ...prev, defaultTaskOwnerMode: event.target.value as TopicsSettings['defaultTaskOwnerMode'] }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
-                  <option value="self">默认给自己</option>
-                  <option value="empty">不带负责人</option>
-                </select>
-              </div>
-              <div className="md:col-span-2">
-                {renderFieldLabel('默认来源策略')}
-                <input value={topicsDraft.defaultSourceStrategy} onChange={(event) => setTopicsDraft((prev) => ({ ...prev, defaultSourceStrategy: event.target.value }))} placeholder="例如:优先抓官方公告、过滤站外转载" className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE]" disabled={!canEditBusinessSettings} />
+              <div className="rounded-xl border border-blue-100 bg-blue-50 px-4 py-3 text-[11px] leading-5 text-blue-900">
+                <p className="font-bold">抓取设置已迁入实时工作台</p>
+                <p className="mt-1">
+                  默认周期在“时效情报”页直接调整；监测对象、来源取舍与排除项在“我重点关注什么”中维护。旧版时间窗和来源策略不再作为当前抓取入口。
+                </p>
               </div>
             </div>
           </div>
@@ -31833,11 +34447,11 @@ export default function App() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
                 {renderFieldLabel('默认标签')}
-                <input value={handbookDraft.defaultTagsText} onChange={(event) => setHandbookDraft((prev) => ({ ...prev, defaultTagsText: event.target.value }))} placeholder="逗号分隔,如:复盘,洞察,案例" className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE]" disabled={!canEditBusinessSettings} />
+                <input value={handbookDraft.defaultTagsText} onChange={(event) => { setIsHandbookSettingsDraftDirty(true); setHandbookDraft((prev) => ({ ...prev, defaultTagsText: event.target.value })); }} placeholder="逗号分隔,如:复盘,洞察,案例" className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE]" disabled={!canEditBusinessSettings} />
               </div>
               <div>
                 {renderFieldLabel('默认分类')}
-                <input value={handbookDraft.defaultCategory} onChange={(event) => setHandbookDraft((prev) => ({ ...prev, defaultCategory: event.target.value }))} placeholder="例如:工作方法、行业洞察" className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE]" disabled={!canEditBusinessSettings} />
+                <input value={handbookDraft.defaultCategory} onChange={(event) => { setIsHandbookSettingsDraftDirty(true); setHandbookDraft((prev) => ({ ...prev, defaultCategory: event.target.value })); }} placeholder="例如:工作方法、行业洞察" className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE]" disabled={!canEditBusinessSettings} />
               </div>
             </div>
           </div>
@@ -31848,22 +34462,22 @@ export default function App() {
                 <p className="text-[13px] font-medium text-gray-900">允许从任务沉淀</p>
                 <p className="text-[11px] text-gray-500 mt-0.5">任务完成时可直接沉淀到手册。</p>
               </div>
-              <input type="checkbox" checked={handbookDraft.allowTaskSource} onChange={(event) => setHandbookDraft((prev) => ({ ...prev, allowTaskSource: event.target.checked }))} disabled={!canEditBusinessSettings} />
+              <input type="checkbox" checked={handbookDraft.allowTaskSource} onChange={(event) => { setIsHandbookSettingsDraftDirty(true); setHandbookDraft((prev) => ({ ...prev, allowTaskSource: event.target.checked })); }} disabled={!canEditBusinessSettings} />
             </label>
             <label className="flex items-center justify-between gap-4 py-2">
               <div>
                 <p className="text-[13px] font-medium text-gray-900">允许从分析结论沉淀</p>
                 <p className="text-[11px] text-gray-500 mt-0.5">AI 分析结论可一键收入手册。</p>
               </div>
-              <input type="checkbox" checked={handbookDraft.allowAnalysisSource} onChange={(event) => setHandbookDraft((prev) => ({ ...prev, allowAnalysisSource: event.target.checked }))} disabled={!canEditBusinessSettings} />
+              <input type="checkbox" checked={handbookDraft.allowAnalysisSource} onChange={(event) => { setIsHandbookSettingsDraftDirty(true); setHandbookDraft((prev) => ({ ...prev, allowAnalysisSource: event.target.checked })); }} disabled={!canEditBusinessSettings} />
             </label>
           </div>
           <div className="space-y-3 border-t border-gray-100 pt-5">
             <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">显示边界</p>
             <div>
               {renderFieldLabel('组织 / 个人沉淀的展示顺序')}
-              <select value={handbookDraft.visibilityBoundary} onChange={(event) => setHandbookDraft((prev) => ({ ...prev, visibilityBoundary: event.target.value }))} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
-                <option value="organization_and_personal">分开展示</option>
+              <select value={handbookDraft.visibilityBoundary} onChange={(event) => { setIsHandbookSettingsDraftDirty(true); setHandbookDraft((prev) => ({ ...prev, visibilityBoundary: event.target.value })); }} className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-[13px] font-medium text-gray-900 outline-none focus:border-[#5B7BFE] disabled:opacity-60" disabled={!canEditBusinessSettings}>
+                <option value="organization_and_personal">按时间混合展示</option>
                 <option value="organization_first">优先组织沉淀</option>
                 <option value="personal_first">优先个人沉淀</option>
               </select>
@@ -32274,7 +34888,17 @@ export default function App() {
           {isCloud && canEditOrganizationStructure && (
             <div className="mt-8">
               <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400 mb-4">BOT MEMBERS · 机器人成员管理</p>
-              <BotMembersPanel />
+              <BotMembersPanel
+                departments={orgModelDraft.departments
+                  .filter((department) => department.active !== false)
+                  .map((department) => ({
+                    id: department.id,
+                    name: department.name,
+                    color: department.color,
+                  }))}
+                currentUserId={currentSessionUser?.id || undefined}
+                currentUserName={currentSessionUser?.fullName || undefined}
+              />
             </div>
           )}
 
@@ -32307,6 +34931,27 @@ export default function App() {
 
     const renderSectionContent = () => {
       if (!settingsSectionLoaded[settingsSection] && !['overview', 'account', 'tasks', 'system_logs'].includes(settingsSection)) {
+        const loadError = settingsSectionLoadErrors[settingsSection];
+        if (loadError) {
+          return (
+            <div className="rounded-3xl border border-rose-100 bg-white p-8 shadow-sm">
+              <p className="text-[13px] font-medium text-rose-700">该模块设置暂时无法加载</p>
+              <p className="mt-2 text-[12px] leading-6 text-gray-500">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadSettingsSectionBlock(settingsSection, true).catch((error) => {
+                    flash('error', error instanceof Error ? error.message : '系统设置加载失败');
+                  });
+                }}
+                className="mt-4 inline-flex items-center gap-2 rounded-xl border border-gray-200 px-3 py-2 text-[12px] font-medium text-gray-700 hover:bg-gray-50"
+              >
+                <RefreshCw size={14} />
+                重新加载
+              </button>
+            </div>
+          );
+        }
         return (
           <div className="bg-white border border-gray-100 rounded-3xl p-8 shadow-sm text-[13px] text-gray-500 flex items-center gap-3">
             <RefreshCw size={16} className="animate-spin" />
@@ -32416,7 +35061,18 @@ export default function App() {
                   title: '本地 → 云端同步状态',
                   helper: '本地解析的文档同步到云端 team_documents, 让团队其他成员可以按 content_hash 复用同份解析结果。',
                   tint: true,
-                  children: <TeamSyncPanel flash={flash} />,
+                  children: isCloudSession ? (
+                    <TeamSyncPanel flash={flash} />
+                  ) : (
+                    <section className="rounded-xl border border-blue-100 bg-blue-50/60 px-6 py-5">
+                      <h3 className="text-[18px] font-light tracking-tight text-gray-900">
+                        团队同步未启用
+                      </h3>
+                      <p className="mt-2 text-[12px] leading-6 text-blue-800">
+                        当前是本机草稿，尚未连接组织。加入或创建组织后，这里才会读取云端同步队列并提供推送操作。
+                      </p>
+                    </section>
+                  ),
                 })}
                 {renderFoldable({
                   key: 'runtime-logs',
@@ -32676,12 +35332,12 @@ export default function App() {
           void refreshWorkspace(clientId);
 	        }}
 	        onCreateTaskFromThought={(payload) => {
+	          queuedStrategicTaskDraftRef.current = payload;
 	          setActiveTab('tasks');
-	          window.setTimeout(() => openStrategicTaskDraftRef.current(payload), 0);
 	        }}
         onPromoteTodo={(todo) => {
+          queuedUnifiedTodoPromotionRef.current = todo;
           setActiveTab('tasks');
-          window.setTimeout(() => promoteUnifiedTodoRef.current(todo), 0);
         }}
         flash={flash}
       />
@@ -32689,22 +35345,74 @@ export default function App() {
     topics_management: (
       <IntelligenceStationView
         key={`intelligence-${businessWorkspaceResetKey}`}
+        workspaceSandboxId={workspacesState?.activeSandboxId || ''}
+        workspaceOrganizationId={activeWorkspaceRecord?.organizationId || ''}
         activeTaskLists={activeTaskLists}
         effectiveTaskSettings={effectiveTaskSettings}
+        topicsSettings={topicsSettingsState}
         currentSessionUser={currentSessionUser}
-        currentOperatorName={currentOperatorName}
+        currentOperatorId={settingsState?.currentOperatorId || ''}
+        currentOperatorName={
+          currentSessionUser?.fullName
+          || operators.find((operator) => operator.id === settingsState?.currentOperatorId)?.name
+          || currentOperatorName
+        }
         flash={flash}
         onTasksReload={loadTaskBlock}
       />
     ),
     growth_handbook: (
-      <GrowthCenterView key={`growth-${businessWorkspaceResetKey}`} />
+      <GrowthCenterView
+        key={`growth-${businessWorkspaceResetKey}`}
+        handbookSettings={handbookSettingsState}
+        handbookEntries={handbookEntries}
+        currentClientId={currentClientId}
+        tasks={tasks}
+        onCreateEntry={async (payload) => {
+          const entry = await createHandbook(payload);
+          await loadHandbookBlock();
+          notifyGrowthRefresh();
+          return entry;
+        }}
+        onTasksReload={loadTaskBlock}
+        onNavigate={(tab) => setActiveTab(tab as NavKey)}
+        onOpenContext={requestGrowthContextJump}
+        onAppendChecklistToTask={async (taskId, phase, checklistItems) => {
+          // The workbench snapshot and the board summary load independently.
+          // Resolve the scoped detail when the summary has not caught up yet,
+          // instead of turning a valid task into a false "not found".
+          const targetTask = tasks.find((task) => task.id === taskId)
+            || await getTaskDetail(taskId);
+          const marker = `<!-- growth-learning-checklist:${phase} -->`;
+          if ((targetTask.desc || '').includes(marker)) {
+            return { applied: false };
+          }
+          const checklistBlock = [
+            `## 学习导航清单 · ${phase}`,
+            ...checklistItems.map((item) => `- [ ] ${item}`),
+            marker,
+          ].join('\n');
+          const nextDesc = [(targetTask.desc || '').trim(), checklistBlock].filter(Boolean).join('\n\n');
+          await updateTask(
+            taskId,
+            { desc: nextDesc },
+            {
+              sandboxId: currentActiveSandboxId(),
+              idempotencyKey: `growth-learning-checklist:${taskId}:${encodeURIComponent(phase)}`,
+            },
+          );
+          await loadTaskBlock();
+          return { applied: true };
+        }}
+        flash={flash}
+      />
     ),
-    plan_workshop: (
+    plan_workshop: authState.sessionMode === 'cloud' ? (
       <PlanWorkshopView
         key={`plan-workshop-${businessWorkspaceResetKey}`}
         value={orgModelDraft}
         currentUser={currentSessionUser}
+        taskRefreshRevision={planWorkshopTaskRefreshRevision}
         onSavePlan={handleSavePlanFromWorkshop}
         onOpenTask={(t) => {
           setActiveTab('tasks');
@@ -32717,6 +35425,8 @@ export default function App() {
           setPendingPlanItemAction({ kind: 'generate-from-plan-item', planItem, scopeName });
         }}
       />
+    ) : (
+      <OrganizationPlanConnectionBoundary onConnect={() => openCloudAuthModal('login')} />
     ),
     settings: (
       <React.Fragment key={`settings-${businessWorkspaceResetKey}`}>
@@ -32916,27 +35626,60 @@ export default function App() {
       flash('info', workspaceRuntimeMessage || '工作空间正在切换或需要重新登录，暂时不能调整任务时间。');
       return;
     }
+    const sandboxId = currentTaskSandboxId();
+    if (!sandboxId) {
+      flash('error', '无法确认当前工作空间，已停止调整任务时间。');
+      return;
+    }
     const task = tasks.find((t) => t.id === taskId);
-    if (!task) return;
-    if (task.scheduledStartAt) {
-      // 有计划时间:挪到新日期、保留原时刻,按时长重算结束(裸本地时间,不带 Z)
-      const startParts = splitTaskDueDateTime(task.scheduledStartAt);
-      const nextStart = combineTaskDueDateTime(dateIso, startParts.time);
-      const durationMin = Math.max(15, task.durationMinutes || 60);
-      const end = new Date(new Date(nextStart).getTime() + durationMin * 60_000);
-      const pad = (n: number) => String(n).padStart(2, '0');
-      const nextEnd = `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T${pad(end.getHours())}:${pad(end.getMinutes())}`;
-      try {
-        await updateTaskWithOverlay(task, { scheduledStartAt: nextStart, scheduledEndAt: nextEnd });
-      } catch (error) {
-        flash('error', error instanceof Error ? error.message : '任务调整失败');
+    if (!task) {
+      flash('error', '这条任务已失效或不在当前工作空间，请刷新后重试。');
+      return;
+    }
+    if (!task.viewerCapabilities?.includes('edit')) {
+      flash('info', '当前身份不能调整这条任务的时间。');
+      return;
+    }
+    const pendingKey = `${sandboxId}:${taskId}`;
+    if (miniTaskMutationPendingRef.current.has(pendingKey)) return;
+    miniTaskMutationPendingRef.current.add(pendingKey);
+    setMiniTaskPendingIds(new Set(
+      [...miniTaskMutationPendingRef.current]
+        .filter((key) => key.startsWith(`${sandboxId}:`))
+        .map((key) => key.slice(sandboxId.length + 1)),
+    ));
+    try {
+      if (task.scheduledStartAt) {
+        // 有计划时间:挪到新日期、保留原时刻,按时长重算结束(裸本地时间,不带 Z)
+        const startParts = splitTaskDueDateTime(task.scheduledStartAt);
+        const nextStart = combineTaskDueDateTime(dateIso, startParts.time);
+        const durationMin = Math.max(15, task.durationMinutes || 60);
+        const end = new Date(new Date(nextStart).getTime() + durationMin * 60_000);
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const nextEnd = `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T${pad(end.getHours())}:${pad(end.getMinutes())}`;
+        await updateTaskWithOverlay(
+          task,
+          { scheduledStartAt: nextStart, scheduledEndAt: nextEnd },
+          { sandboxId },
+        );
+      } else {
+        // 纯截止/待办:改截止日为那天
+        await updateTaskWithOverlay(
+          task,
+          { dueDate: dateIso, deadlineAt: dateIso },
+          { sandboxId },
+        );
       }
-    } else {
-      // 纯截止/待办:改截止日为那天
-      try {
-        await updateTaskWithOverlay(task, { dueDate: dateIso, deadlineAt: dateIso });
-      } catch (error) {
-        flash('error', error instanceof Error ? error.message : '任务调整失败');
+    } catch (error) {
+      flash('error', error instanceof Error ? error.message : '任务调整失败，已恢复原时间。');
+    } finally {
+      miniTaskMutationPendingRef.current.delete(pendingKey);
+      if (sandboxId === currentTaskSandboxId()) {
+        setMiniTaskPendingIds(new Set(
+          [...miniTaskMutationPendingRef.current]
+            .filter((key) => key.startsWith(`${sandboxId}:`))
+            .map((key) => key.slice(sandboxId.length + 1)),
+        ));
       }
     }
   };
@@ -32947,6 +35690,7 @@ export default function App() {
         markedDates={miniData.markedDates}
         getDay={miniData.getDay}
         onToggleTask={handleMiniToggleTask}
+        pendingTaskIds={miniTaskPendingIds}
         onQuickAdd={handleMiniQuickAdd}
         onOpenTask={handleMiniOpenTask}
         onOpenEvent={handleMiniOpenTask}
@@ -33224,6 +35968,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  ref={feedbackTriggerRef}
                   aria-label="反馈与建议"
                   onClick={() => setIsFeedbackModalOpen(true)}
                   className="group relative mt-1 w-full flex items-center justify-center py-3 rounded-md text-gray-400 transition-colors duration-150 hover:bg-gray-50/60 hover:text-[#5B7BFE]"
@@ -33271,6 +36016,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  ref={feedbackTriggerRef}
                   aria-label="反馈与建议"
                   onClick={() => setIsFeedbackModalOpen(true)}
                   className="group relative mt-1 w-full flex items-center border-l-2 border-transparent py-2.5 pl-4 pr-3 text-gray-500 transition-colors duration-150 hover:bg-gray-50/50 hover:text-gray-800"
@@ -33285,6 +36031,7 @@ export default function App() {
                 <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400 mb-1">CURRENT · 当前登录</p>
                 <button
                   type="button"
+                  ref={workspaceManagerTriggerRef}
                   onClick={() => setWorkspaceManagerOpen(true)}
                   className="mb-1 block max-w-full truncate text-left text-[10.5px] font-semibold text-[#5B7BFE] hover:text-[#425fe8]"
                   title={hasActiveOrganizationWorkspace ? (activeWorkspaceRecord?.name || '工作空间') : '连接组织'}
@@ -33296,15 +36043,7 @@ export default function App() {
 	                </p>
                 <p className="text-[10.5px] text-gray-500 truncate mt-0.5">{sidebarOrgUnitLabel}</p>
 	                <p className="text-[10.5px] text-gray-400 truncate mt-0.5">{sidebarConnectionLabel}</p>
-                {!hasSidebarSessionIdentity || isLocalSession ? (
-                  <button
-                    type="button"
-                    className="mt-1.5 text-[10.5px] text-gray-400 hover:text-[#5B7BFE] transition-colors"
-                    onClick={() => openCloudAuthModal('login')}
-                  >
-                    {hasActiveOrganizationWorkspace ? '重新登录组织 →' : '登录 / 加入组织 →'}
-                  </button>
-                ) : (
+                {hasSidebarSessionIdentity && !isLocalSession ? (
                   <button
                     type="button"
                     className="mt-1.5 text-[10.5px] text-gray-400 hover:text-rose-500 transition-colors"
@@ -33320,7 +36059,31 @@ export default function App() {
                   >
                     退出登录 →
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="mt-1.5 text-[10.5px] text-[#5B7BFE] transition-colors hover:text-[#425fe8]"
+                    onClick={() => openCloudAuthModal('login', { cloudApiUrl: activeWorkspaceRecord?.cloudApiUrl || '' })}
+                  >
+                    登录组织 →
+                  </button>
                 )}
+                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    className="rounded-md border border-gray-200 px-2 py-1.5 text-left text-[10.5px] text-gray-500 transition-colors hover:border-blue-200 hover:text-[#425fe8]"
+                    onClick={() => openCloudAuthModal('join')}
+                  >
+                    加入组织
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-md border border-gray-200 px-2 py-1.5 text-left text-[10.5px] text-gray-500 transition-colors hover:border-blue-200 hover:text-[#425fe8]"
+                    onClick={() => openCloudAuthModal('create')}
+                  >
+                    创建组织
+                  </button>
+                </div>
               </div>
             </div>
           );
@@ -33350,9 +36113,10 @@ export default function App() {
       {isFeedbackModalOpen && (
         <div
           className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/35 px-5 py-8 animate-in fade-in"
-          onClick={() => setIsFeedbackModalOpen(false)}
+          onClick={closeFeedbackModal}
         >
           <div
+            ref={feedbackDialogRef}
             role="dialog"
             aria-modal="true"
             aria-label="反馈与建议"
@@ -33361,8 +36125,9 @@ export default function App() {
           >
             <button
               type="button"
+              ref={feedbackCloseButtonRef}
               aria-label="关闭反馈与建议"
-              onClick={() => setIsFeedbackModalOpen(false)}
+              onClick={closeFeedbackModal}
               className="absolute right-5 top-5 z-10 rounded-full p-1.5 text-gray-300 transition-colors hover:bg-gray-50 hover:text-gray-600"
             >
               <X size={16} />
@@ -33407,8 +36172,15 @@ export default function App() {
       {renderWorkspaceManagerModal()}
       {renderCloudAuthModal()}
       {attachmentDeleteConfirm && (
-        <div className="fixed inset-0 bg-black/35 z-[60] flex items-center justify-center animate-in fade-in">
+        <div
+          className="fixed inset-0 bg-black/35 z-[60] flex items-center justify-center animate-in fade-in"
+          onClick={closeAttachmentDeleteConfirm}
+        >
           <div
+            ref={attachmentDeleteDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认删除附件"
             className="w-[440px] rounded-[24px] bg-white border border-rose-100 shadow-[0_24px_80px_rgba(0,0,0,0.18)] overflow-hidden"
             onClick={(event) => event.stopPropagation()}
           >
@@ -33422,28 +36194,35 @@ export default function App() {
               <p className="text-[13px] text-gray-700">
                 附件：<span className="font-mono text-gray-900 break-all">{attachmentDeleteConfirm.title}</span>
               </p>
-              <label className="flex items-start gap-2 text-[13px] text-gray-700 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={attachmentDeleteConfirm.syncKnowledge}
-                  onChange={(event) =>
-                    setAttachmentDeleteConfirm((prev) =>
-                      prev ? { ...prev, syncKnowledge: event.target.checked } : prev,
-                    )
-                  }
-                />
-                <span>
-                  同步删除数据中心里的这份文件
-                  <span className="block text-[11px] text-gray-400 mt-0.5">勾选后会一并清理知识库记录和物理文件</span>
-                </span>
-              </label>
+              {attachmentDeleteConfirm.pending ? (
+                <p className="text-[12px] leading-5 text-gray-500">
+                  这份附件尚未保存；确认后只会从当前编辑草稿中移除。
+                </p>
+              ) : (
+                <label className="flex items-start gap-2 text-[13px] text-gray-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={attachmentDeleteConfirm.syncKnowledge}
+                    onChange={(event) =>
+                      setAttachmentDeleteConfirm((prev) =>
+                        prev ? { ...prev, syncKnowledge: event.target.checked } : prev,
+                      )
+                    }
+                  />
+                  <span>
+                    同步从数据中心撤销这份文件
+                    <span className="block text-[11px] text-gray-400 mt-0.5">勾选后会停止检索并移入回收保留期，保留期内可恢复</span>
+                  </span>
+                </label>
+              )}
             </div>
             <div className="px-7 py-4 bg-gray-50 flex justify-end gap-2">
               <button
                 type="button"
+                ref={attachmentDeleteCancelButtonRef}
                 className="px-4 py-2 rounded-xl text-[12px] font-bold text-gray-600 bg-white border border-gray-200 hover:border-gray-300"
-                onClick={() => setAttachmentDeleteConfirm(null)}
+                onClick={closeAttachmentDeleteConfirm}
               >
                 取消
               </button>
@@ -33453,11 +36232,32 @@ export default function App() {
                 onClick={async () => {
                   const confirm = attachmentDeleteConfirm;
                   if (!confirm) return;
-                  try {
-                    await deleteTaskAttachment(confirm.taskId, confirm.attachmentId, confirm.syncKnowledge);
+                  if (confirm.pending) {
+                    confirm.onConfirmPending?.();
                     setAttachmentDeleteConfirm(null);
-                    flash('success', confirm.syncKnowledge ? '附件和数据中心记录已删除' : '附件已删除');
+                    flash('success', `已从草稿移除附件「${confirm.title}」`);
+                    window.setTimeout(() => attachmentDeleteTriggerRef.current?.focus(), 0);
+                    return;
+                  }
+                  try {
+                    const result = await deleteTaskAttachment(
+                      confirm.taskId,
+                      confirm.attachmentId,
+                      confirm.syncKnowledge,
+                    );
+                    setAttachmentDeleteConfirm(null);
+                    if (confirm.syncKnowledge && result.knowledgeDeleted) {
+                      const retentionLabel = result.retentionUntil
+                        ? `，可在 ${new Date(result.retentionUntil).toLocaleDateString('zh-CN')} 前恢复`
+                        : '，保留期内可恢复';
+                      flash('success', `附件已删除，数据中心来源已撤销${retentionLabel}`);
+                    } else if (confirm.syncKnowledge && result.knowledgeRetainedReason) {
+                      flash('success', '附件已删除；共享的数据中心文件仍保留');
+                    } else {
+                      flash('success', '附件已删除');
+                    }
                     void loadTaskBlock();
+                    window.setTimeout(() => attachmentDeleteTriggerRef.current?.focus(), 0);
                   } catch (err) {
                     const msg = err instanceof Error ? err.message : String(err);
                     flash('error', `删除失败：${msg}`);

@@ -6,6 +6,7 @@ import {
   buildBatchEventLinePlan,
   canSubmitBatchImport,
   buildBatchEventLineIdempotencyKey,
+  buildBatchTaskIdempotencyKey,
   resolveEventLineIdForSave,
   type BatchEventLineCandidate,
 } from './batchEventLinePlan.ts';
@@ -174,6 +175,15 @@ test('批量新建幂等键在同一会话同名稳定，不同名不会冲突',
   assert.equal(first, buildBatchEventLineIdempotencyKey('session-1', '长期建设（一期）'));
   assert.notEqual(first, buildBatchEventLineIdempotencyKey('session-1', '长期建设（二期）'));
   assert.notEqual(first, buildBatchEventLineIdempotencyKey('session-2', '长期建设（一期）'));
+  assert.ok(first.length <= 255);
+});
+
+test('批量任务幂等键按同一批次同一行稳定，跨批次或跨行隔离', () => {
+  const first = buildBatchTaskIdempotencyKey('session-1', 'batch-0-2026-07-02');
+  assert.equal(first, buildBatchTaskIdempotencyKey('session-1', 'batch-0-2026-07-02'));
+  assert.notEqual(first, buildBatchTaskIdempotencyKey('session-1', 'batch-1-2026-07-02'));
+  assert.notEqual(first, buildBatchTaskIdempotencyKey('session-2', 'batch-0-2026-07-02'));
+  assert.match(first, /^batch-task:/);
   assert.ok(first.length <= 255);
 });
 

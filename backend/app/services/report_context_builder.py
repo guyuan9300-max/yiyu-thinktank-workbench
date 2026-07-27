@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.db import Database
+from app.services.event_line_access import event_line_is_shared_memory_eligible
+from app.services.derived_projection_access import (
+    ORGANIZATION_NOTEBOOK_SNAPSHOT,
+    authorize_derived_projection,
+)
+from app.services.shared_document_lineage import eligible_shared_document_source_ids
 
 
 def _row_value(row: sqlite3.Row | None, key: str, default: Any = "") -> Any:
@@ -295,6 +301,8 @@ def build_report_prompt_context(
     db: Database,
     *,
     client_id: str,
+    sandbox_id: str,
+    organization_id: str = "",
     event_line_id: str | None = None,
     period_start: str = "",
     period_end: str = "",
@@ -311,9 +319,21 @@ def build_report_prompt_context(
     """
     if not client_id:
         raise ValueError("client_id 是必填")
+    if not sandbox_id:
+        raise ValueError("sandbox_id 是必填")
+    if event_line_id and not organization_id:
+        raise ValueError("共享事件线报告的 organization_id 是必填")
 
     client_row = db.fetchone(
-        "SELECT * FROM clients WHERE id = ?", (client_id,)
+        """
+        SELECT c.*
+        FROM clients c
+        JOIN sandboxes s ON s.id = c.sandbox_id
+        WHERE c.id = ?
+          AND COALESCE(c.sandbox_id, '') = ?
+          AND (? = '' OR COALESCE(s.organization_id, '') = ?)
+        """,
+        (client_id, sandbox_id, organization_id, organization_id),
     )
     if client_row is None:
         raise ValueError(f"客户不存在: {client_id}")
@@ -321,10 +341,29 @@ def build_report_prompt_context(
     event_line_row: sqlite3.Row | None = None
     if event_line_id:
         event_line_row = db.fetchone(
-            "SELECT * FROM event_lines WHERE id = ?", (event_line_id,)
+            """
+            SELECT e.*
+            FROM event_lines e
+            JOIN sandboxes s ON s.id = e.sandbox_id
+            WHERE e.id = ?
+              AND e.sandbox_id = ?
+              AND s.organization_id = ?
+              AND COALESCE(e.organization_id, '') IN ('', ?)
+              AND e.visibility_scope = 'project_public'
+              AND e.primary_client_id = ?
+            """,
+            (
+                event_line_id,
+                sandbox_id,
+                organization_id,
+                organization_id,
+                client_id,
+            ),
         )
         if event_line_row is None:
             raise ValueError(f"事件线不存在: {event_line_id}")
+        if not event_line_is_shared_memory_eligible(event_line_row):
+            raise ValueError("共享报告只能使用明确标记为项目公开的事件线")
 
     entries: list[dict[str, Any]] = []
     entries_truncated = False
@@ -339,21 +378,34 @@ def build_report_prompt_context(
             where_extra += " AND happened_at <= ?"
             sql_params = sql_params + (period_end,)
 
-        count_row = db.fetchone(
-            "SELECT COUNT(1) AS n FROM event_line_activities "
-            f"WHERE event_line_id = ?{where_extra}",
-            sql_params,
-        )
-        total_activities = int(_row_value(count_row, "n", 0) or 0)
-
         rows = db.fetchall(
-            "SELECT id, happened_at, actor_name, source_type, title, "
+            "SELECT id, happened_at, actor_name, source_type, source_id, title, "
             "summary, is_key "
             "FROM event_line_activities "
             f"WHERE event_line_id = ?{where_extra} "
             "ORDER BY happened_at ASC",
             sql_params,
         )
+
+        document_source_ids = {
+            str(_row_value(row, "source_id", "") or "")
+            for row in rows
+            if str(_row_value(row, "source_type", "") or "") == "document_ingest"
+        }
+        eligible_document_sources = eligible_shared_document_source_ids(
+            db,
+            source_registry_ids=document_source_ids,
+            client_id=client_id,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        )
+        rows = [
+            row
+            for row in rows
+            if str(_row_value(row, "source_type", "") or "") != "document_ingest"
+            or str(_row_value(row, "source_id", "") or "") in eligible_document_sources
+        ]
+        total_activities = len(rows)
 
         if len(rows) > max_entries:
             rows = rows[-max_entries:]
@@ -376,10 +428,26 @@ def build_report_prompt_context(
                 }
             )
 
-    org_row = db.fetchone(
-        "SELECT * FROM organization_notebook_snapshots WHERE client_id = ?",
-        (client_id,),
-    )
+    # The notebook is a derived cache, never an authority.  A report read must
+    # remain read-only: it may use an already-built snapshot only after its
+    # generic dependency snapshot is reauthorized.  Rebuilds belong to
+    # explicit write/background paths.  Missing or stale lineage fails closed.
+    try:
+        org_row = db.fetchone(
+            "SELECT * FROM organization_notebook_snapshots WHERE client_id = ?",
+            (client_id,),
+        )
+        if org_row is not None:
+            authorization = authorize_derived_projection(
+                db,
+                projection_type=ORGANIZATION_NOTEBOOK_SNAPSHOT,
+                projection_id=str(_row_value(org_row, "id", "") or ""),
+                client_id=client_id,
+            )
+            if not authorization.allowed:
+                org_row = None
+    except Exception:
+        org_row = None
 
     snapshot_row: sqlite3.Row | None = None
     if event_line_id:

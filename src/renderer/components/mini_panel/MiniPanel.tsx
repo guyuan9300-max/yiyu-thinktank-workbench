@@ -13,6 +13,8 @@ export type MiniTask = {
   id: string;
   title: string;
   done: boolean;
+  canToggle: boolean;
+  canReschedule: boolean;
   dueLabel?: string;
   clientName?: string;
   overdue?: boolean;
@@ -24,9 +26,10 @@ export interface MiniPanelProps {
   markedDates?: string[];
   getDay?: (isoDate: string) => MiniDay | undefined;
   onToggleTask?: (taskId: string) => void;
+  pendingTaskIds?: ReadonlySet<string>;
   onOpenTask?: (taskId: string) => void;
   onOpenEvent?: (eventId: string) => void;
-  onQuickAdd?: (text: string) => void;
+  onQuickAdd?: (text: string) => boolean | void | Promise<boolean | void>;
   onRestore?: () => void;
   /** 日历视图:把任务拖到某个日期格子→改期到那天(5/29) */
   onRescheduleTask?: (taskId: string, dateIso: string) => void;
@@ -41,7 +44,12 @@ function fmtDateHeader(iso: string): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 · ${wd}`;
 }
 function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, '0'),
+    String(d.getDate()).padStart(2, '0'),
+  ].join('-');
 }
 
 // 极简小节标题:仅一行轻量文字,无色块无 accent 条
@@ -96,12 +104,14 @@ function MiniHeader({
 function DayAgenda({
   day,
   onToggleTask,
+  pendingTaskIds,
   onOpenTask,
   onOpenEvent,
   onTaskDragStart,
 }: {
   day: MiniDay;
   onToggleTask?: (id: string) => void;
+  pendingTaskIds?: ReadonlySet<string>;
   onOpenTask?: (id: string) => void;
   onOpenEvent?: (id: string) => void;
   /** 传入即表示任务可拖拽(仅日历视图);用于把任务拖到日期格子改期 */
@@ -141,7 +151,7 @@ function DayAgenda({
             {[...pending, ...done].map((t) => (
               <li
                 key={t.id}
-                draggable={!!onTaskDragStart}
+                draggable={!!onTaskDragStart && t.canReschedule && !pendingTaskIds?.has(t.id)}
                 onDragStart={onTaskDragStart ? (e) => {
                   e.dataTransfer.setData('text/plain', t.id);
                   e.dataTransfer.effectAllowed = 'move';
@@ -151,11 +161,14 @@ function DayAgenda({
               >
                 <button
                   type="button"
+                  disabled={!t.canToggle || pendingTaskIds?.has(t.id)}
                   onClick={() => onToggleTask?.(t.id)}
                   aria-label={t.done ? '标为未完成' : '标为完成'}
+                  aria-busy={pendingTaskIds?.has(t.id) || undefined}
+                  title={t.canToggle ? undefined : '当前身份不能更新这条任务'}
                   className={`flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
                     t.done ? 'border-[#5B7BFE] bg-[#5B7BFE] text-white' : 'border-slate-300 group-hover:border-slate-400'
-                  }`}
+                  } disabled:cursor-wait disabled:opacity-50`}
                 >
                   {t.done && <Check size={11} strokeWidth={3} />}
                 </button>
@@ -178,18 +191,25 @@ function DayAgenda({
 function TodayCard({
   today,
   onToggleTask,
+  pendingTaskIds,
   onOpenTask,
   onOpenEvent,
   onQuickAdd,
-}: Pick<MiniPanelProps, 'today' | 'onToggleTask' | 'onOpenTask' | 'onOpenEvent' | 'onQuickAdd'>) {
+}: Pick<MiniPanelProps, 'today' | 'onToggleTask' | 'pendingTaskIds' | 'onOpenTask' | 'onOpenEvent' | 'onQuickAdd'>) {
   const [draft, setDraft] = useState('');
+  const [quickAdding, setQuickAdding] = useState(false);
   const total = today.tasks.length;
   const doneN = today.tasks.filter((t) => t.done).length;
-  const submit = () => {
+  const submit = async () => {
     const text = draft.trim();
-    if (!text) return;
-    onQuickAdd?.(text);
-    setDraft('');
+    if (!text || quickAdding || !onQuickAdd) return;
+    setQuickAdding(true);
+    try {
+      const result = await onQuickAdd?.(text);
+      if (result !== false) setDraft('');
+    } finally {
+      setQuickAdding(false);
+    }
   };
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -198,7 +218,7 @@ function TodayCard({
         {total > 0 && <span className="text-[12px] text-slate-300">{doneN}/{total}</span>}
       </div>
       <div className="workspace-thin-scroll min-h-0 flex-1 overflow-y-auto px-3 pb-2">
-        <DayAgenda day={today} onToggleTask={onToggleTask} onOpenTask={onOpenTask} onOpenEvent={onOpenEvent} />
+        <DayAgenda day={today} onToggleTask={onToggleTask} pendingTaskIds={pendingTaskIds} onOpenTask={onOpenTask} onOpenEvent={onOpenEvent} />
       </div>
       {/* 快速添加:发丝上分隔 + 极简输入 */}
       <div className="window-no-drag flex items-center gap-2.5 border-t border-slate-100 px-4 py-3">
@@ -206,9 +226,12 @@ function TodayCard({
         <input
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && submit()}
-          placeholder="添加任务"
-          className="min-w-0 flex-1 bg-transparent text-[13px] text-slate-700 placeholder:text-slate-300 outline-none"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void submit();
+          }}
+          disabled={quickAdding}
+          placeholder={quickAdding ? '正在添加…' : '添加任务'}
+          className="min-w-0 flex-1 bg-transparent text-[13px] text-slate-700 placeholder:text-slate-300 outline-none disabled:cursor-wait disabled:opacity-60"
         />
       </div>
     </div>
@@ -220,10 +243,11 @@ function CalendarCard({
   getDay,
   today,
   onToggleTask,
+  pendingTaskIds,
   onOpenTask,
   onOpenEvent,
   onRescheduleTask,
-}: Pick<MiniPanelProps, 'markedDates' | 'getDay' | 'today' | 'onToggleTask' | 'onOpenTask' | 'onOpenEvent' | 'onRescheduleTask'>) {
+}: Pick<MiniPanelProps, 'markedDates' | 'getDay' | 'today' | 'onToggleTask' | 'pendingTaskIds' | 'onOpenTask' | 'onOpenEvent' | 'onRescheduleTask'>) {
   const tIso = todayIso();
   const [cursor, setCursor] = useState(() => {
     const d = new Date(`${today.date}T00:00:00`);
@@ -302,7 +326,7 @@ function CalendarCard({
       </div>
       <div className="workspace-thin-scroll mt-3 min-h-0 flex-1 overflow-y-auto border-t border-slate-100 px-3 pb-2 pt-3">
         <div className="px-1 pb-2 text-[13px] font-semibold tracking-tight text-slate-700">{fmtDateHeader(selected)}</div>
-        <DayAgenda day={selectedDay} onToggleTask={onToggleTask} onOpenTask={onOpenTask} onOpenEvent={onOpenEvent} onTaskDragStart={onRescheduleTask ? (() => undefined) : undefined} />
+        <DayAgenda day={selectedDay} onToggleTask={onToggleTask} pendingTaskIds={pendingTaskIds} onOpenTask={onOpenTask} onOpenEvent={onOpenEvent} onTaskDragStart={onRescheduleTask ? (() => undefined) : undefined} />
       </div>
     </div>
   );
@@ -315,42 +339,10 @@ export function MiniPanel(props: MiniPanelProps) {
       <MiniHeader view={view} onView={setView} onRestore={props.onRestore} />
       <div className="min-h-0 flex-1">
         {view === 'today' ? (
-          <TodayCard today={props.today} onToggleTask={props.onToggleTask} onOpenTask={props.onOpenTask} onOpenEvent={props.onOpenEvent} onQuickAdd={props.onQuickAdd} />
+          <TodayCard today={props.today} onToggleTask={props.onToggleTask} pendingTaskIds={props.pendingTaskIds} onOpenTask={props.onOpenTask} onOpenEvent={props.onOpenEvent} onQuickAdd={props.onQuickAdd} />
         ) : (
-          <CalendarCard markedDates={props.markedDates} getDay={props.getDay} today={props.today} onToggleTask={props.onToggleTask} onOpenTask={props.onOpenTask} onOpenEvent={props.onOpenEvent} onRescheduleTask={props.onRescheduleTask} />
+          <CalendarCard markedDates={props.markedDates} getDay={props.getDay} today={props.today} onToggleTask={props.onToggleTask} pendingTaskIds={props.pendingTaskIds} onOpenTask={props.onOpenTask} onOpenEvent={props.onOpenEvent} onRescheduleTask={props.onRescheduleTask} />
         )}
-      </div>
-    </div>
-  );
-}
-
-// ── 样例数据 + Demo ─────────────────────────────────────────────────────────
-const SAMPLE_TODAY: MiniDay = {
-  date: todayIso(),
-  events: [
-    { id: 'e1', time: '09:30', title: '测试机构A 战略对齐会', clientName: '测试机构A' },
-    { id: 'e2', time: '14:00', title: '测试论坛A 合同评审', clientName: '测试论坛A' },
-  ],
-  tasks: [
-    { id: 't1', title: '输出第一版价值观建议稿', done: false, dueLabel: '今天', clientName: '测试机构A' },
-    { id: 't2', title: '提交理事会汇报简版材料', done: false, dueLabel: '6/10', clientName: '测试机构A' },
-    { id: 't3', title: '提供更轻量的试点方案及风险控制说明', done: false, dueLabel: '逾期', overdue: true, clientName: '测试机构A' },
-    { id: 't4', title: '完成存量品牌素材评估', done: true, clientName: '测试机构A' },
-  ],
-};
-
-export function MiniPanelDemo() {
-  const [data, setData] = useState(SAMPLE_TODAY);
-  return (
-    <div className="flex h-screen items-center justify-center bg-slate-100 p-6">
-      <div style={{ width: 340, height: 460 }}>
-        <MiniPanel
-          today={data}
-          markedDates={[data.date]}
-          onToggleTask={(id) => setData((d) => ({ ...d, tasks: d.tasks.map((t) => (t.id === id ? { ...t, done: !t.done } : t)) }))}
-          onQuickAdd={(text) => setData((d) => ({ ...d, tasks: [...d.tasks, { id: `t${Date.now()}`, title: text, done: false, dueLabel: '今天' }] }))}
-          onRestore={() => undefined}
-        />
       </div>
     </div>
   );

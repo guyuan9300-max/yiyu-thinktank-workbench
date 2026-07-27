@@ -12,7 +12,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +82,23 @@ def _get_collection():
     return _chroma_collection
 
 
-def _doc_id(org_id: str, source: str, content: str) -> str:
+_LINEAGE_METADATA_FIELDS = (
+    "client_id",
+    "sandbox_id",
+    "cloud_instance_id",
+    "derivative_kind",
+    "derivative_id",
+    "snapshot_version",
+    "snapshot_hash",
+)
+
+
+def _doc_id(org_id: str, source: str, content: str, metadata: dict[str, str]) -> str:
     """Deterministic ID to avoid duplicates."""
-    h = hashlib.sha256(f"{org_id}:{source}:{content}".encode()).hexdigest()[:16]
+    lineage_identity = ":".join(metadata[field] for field in _LINEAGE_METADATA_FIELDS)
+    h = hashlib.sha256(
+        f"{org_id}:{source}:{lineage_identity}:{content}".encode()
+    ).hexdigest()[:16]
     return f"{org_id}-{source}-{h}"
 
 
@@ -105,10 +119,13 @@ def add_knowledge(
     if not content.strip():
         return False
 
-    doc_id = _doc_id(organization_id, source, content)
     meta = {"organization_id": organization_id, "source": source}
     if metadata:
         meta.update({k: str(v) for k, v in metadata.items() if v is not None})
+    if any(not str(meta.get(field) or "").strip() for field in _LINEAGE_METADATA_FIELDS):
+        logger.warning("Vector write rejected: durable derivative lineage is incomplete")
+        return False
+    doc_id = _doc_id(organization_id, source, content, meta)
 
     try:
         collection = _get_collection()
@@ -128,7 +145,8 @@ def query_knowledge(
     organization_id: str,
     query: str,
     n_results: int = 15,
-    client_id: str | None = None,
+    client_id: str,
+    lineage_guard: Callable[[dict[str, Any]], bool],
 ) -> list[str]:
     """Retrieve relevant knowledge snippets by semantic similarity.
 
@@ -140,23 +158,41 @@ def query_knowledge(
         if collection.count() == 0:
             return []
 
-        if client_id:
-            where_filter: dict[str, Any] = {
-                "$and": [
-                    {"organization_id": organization_id},
-                    {"client_id": client_id},
-                ]
-            }
-        else:
-            where_filter = {"organization_id": organization_id}
+        normalized_client_id = str(client_id or "").strip()
+        if not normalized_client_id or not callable(lineage_guard):
+            return []
+        where_filter: dict[str, Any] = {
+            "$and": [
+                {"organization_id": organization_id},
+                {"client_id": normalized_client_id},
+            ]
+        }
 
         results = collection.query(
             query_texts=[query],
-            n_results=min(n_results, 25),
+            n_results=min(max(int(n_results), 1) * 4, 100),
             where=where_filter,
+            include=["documents", "metadatas"],
         )
         documents = results.get("documents", [[]])[0]
-        return [doc for doc in documents if doc]
+        metadatas = results.get("metadatas", [[]])[0]
+        verified: list[str] = []
+        for document, metadata in zip(documents, metadatas):
+            if not document or not isinstance(metadata, dict):
+                continue
+            if (
+                str(metadata.get("organization_id") or "") != organization_id
+                or str(metadata.get("client_id") or "") != normalized_client_id
+            ):
+                continue
+            try:
+                if lineage_guard(metadata):
+                    verified.append(str(document))
+            except Exception as exc:
+                logger.warning("Vector lineage guard rejected candidate: %s", exc)
+            if len(verified) >= n_results:
+                break
+        return verified
     except Exception as exc:
         logger.error("ChromaDB query error: %s", exc)
         return []

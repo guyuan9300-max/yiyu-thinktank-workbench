@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "rootDir": "src",
+    "outDir": "tmp/task-list-tests"
+  },
+  "include": [
+    "src/shared/taskTime.ts",
+    "src/shared/taskListPresentation.ts",
+    "src/shared/taskListPresentation.test.ts"
+  ],
+  "exclude": []
+}

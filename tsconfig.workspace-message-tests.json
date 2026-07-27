@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": false,
+    "outDir": "tmp/workspace-message-tests",
+    "rootDir": "src"
+  },
+  "include": [
+    "src/shared/workspaceMessageProjection.ts",
+    "src/shared/workspaceMessageProjection.test.ts",
+    "src/shared/workspaceAnswerUsability.ts",
+    "src/shared/types.ts"
+  ],
+  "exclude": []
+}

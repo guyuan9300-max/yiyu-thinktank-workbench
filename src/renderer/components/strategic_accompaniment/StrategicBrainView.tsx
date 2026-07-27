@@ -10,8 +10,10 @@ import {
 } from 'lucide-react';
 import { FileTypeIcon } from '../FileTypeIcon';
 import { StrategicClarificationView } from './StrategicClarificationView';
+import { openAuthoritativeDocumentById } from '../../lib/documentAuthorityOpen';
 import {
   createAnalysisJob,
+  getAnalysisJob,
   getClientContradictions,
   getClientDigitalAssets,
   getClientDuplicateDocuments,
@@ -44,6 +46,10 @@ import {
   type StrategicPulseBlocker,
   type StrategicThought,
 } from '../../lib/api';
+import {
+  runStrategicRefresh,
+  strategicRefreshMessage,
+} from '../../../shared/strategicRefreshCoordinator';
 
 // Stage 3：战略陪伴信息架构 —— Karpathy 知识页式 5 tab。
 // 原本设计了 6 tab（含独立的「最近变化」），但发现客户档案 tab 里的 evolving_dna
@@ -1073,6 +1079,7 @@ function ThoughtCard({
   const normalizedInsight = _normalizeTextForUI(thought.insightText || thought.observation) || '系统发现一条值得关注的客户洞察。';
   const normalizedFuture = _normalizeTextForUI(thought.futureJudgment || thought.whyItMatters || '');
   const normalizedAction = _normalizeTextForUI(thought.recommendedAction || thought.suggestion) || '建议将这条洞察转成下一步行动。';
+  const isTaskCreated = thought.status === 'task_created' || thought.review?.status === 'task_created';
 
   const handleConfirm = async () => {
     setIsSubmitting(true);
@@ -1095,6 +1102,7 @@ function ThoughtCard({
   };
 
   const handleCreateTask = () => {
+    if (isTaskCreated) return;
     const today = new Date();
     const endOfWeek = new Date(today);
     endOfWeek.setDate(today.getDate() + (7 - today.getDay()));
@@ -1213,9 +1221,10 @@ function ThoughtCard({
               <button
                 type="button"
                 onClick={handleCreateTask}
-                className="rounded-md px-3 py-1.5 text-[11px] font-medium text-[#3652c9] ring-1 ring-inset ring-[#5B7BFE]/30 hover:bg-[#5B7BFE]/8 transition-colors"
+                disabled={isTaskCreated}
+                className="rounded-md px-3 py-1.5 text-[11px] font-medium text-[#3652c9] ring-1 ring-inset ring-[#5B7BFE]/30 hover:bg-[#5B7BFE]/8 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
               >
-                转为任务
+                {isTaskCreated ? '已转任务' : '转为任务'}
               </button>
               <button
                 type="button"
@@ -1240,10 +1249,11 @@ function ThoughtCard({
             <button
               type="button"
               onClick={handleCreateTask}
-              className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-[#5B7BFE]/8 px-4 py-2 text-[12px] font-medium text-[#3652c9] ring-1 ring-inset ring-[#5B7BFE]/30 hover:bg-[#5B7BFE]/12 transition-colors"
+              disabled={isTaskCreated}
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-[#5B7BFE]/8 px-4 py-2 text-[12px] font-medium text-[#3652c9] ring-1 ring-inset ring-[#5B7BFE]/30 hover:bg-[#5B7BFE]/12 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ClipboardList size={13} />
-              转为任务
+              {isTaskCreated ? '已转任务' : '转为任务'}
             </button>
           </div>
         )}
@@ -1640,9 +1650,14 @@ export function DuplicateDocumentsSection({
   };
 
   const handleOpenFile = async (doc: DuplicateDocumentItem) => {
-    const target = doc.originalPath || doc.managedPath;
-    if (!target) { flash?.('error', '文件路径缺失'); return; }
-    try { await window.yiyuWorkbench.openPath(target); }
+    if (!doc.documentId) { flash?.('error', '文件缺少文档稳定编号，无法核验后打开'); return; }
+    try {
+      await openAuthoritativeDocumentById({
+        clientId,
+        documentId: doc.documentId,
+        purpose: 'original_open',
+      });
+    }
     catch (e) { flash?.('error', e instanceof Error ? e.message : '打开失败'); }
   };
 
@@ -1981,6 +1996,8 @@ export function StrategicBrainView({
   // 兜底:让 AI 全面重新理解这个客户(同时跑 analysis_job + refresh strategic_thoughts)
   const [globalRefreshing, setGlobalRefreshing] = useState(false);
   const [globalRefreshMsg, setGlobalRefreshMsg] = useState<string | null>(null);
+  const [narrativeRefreshVersion, setNarrativeRefreshVersion] = useState(0);
+  const globalRefreshClientRef = useRef(thoughtClientId);
 
   const thoughtClientOptions = useMemo(() => {
     const map = new Map<string, { id: string; name: string }>();
@@ -2005,6 +2022,11 @@ export function StrategicBrainView({
     // 切到士平时, 这条 effect 期望把 thought 视图也切过去.
     setThoughtClientId((prev) => (prev === currentClientId ? prev : (currentClientId || '')));
   }, [currentClientId]);
+
+  useEffect(() => {
+    globalRefreshClientRef.current = thoughtClientId;
+    setGlobalRefreshMsg(null);
+  }, [thoughtClientId]);
 
   const loadThoughts = useCallback(async () => {
     setThoughtsLoading(true);
@@ -2044,39 +2066,47 @@ export function StrategicBrainView({
   // "刷新研判" 按钮 (空态/有数据态) 都收纳到顶部 "让 AI 重新理解" 全局按钮, 避免用户
   // 混淆 (顶部=全局 / tab内=仅研判) 的双入口困惑.
 
-  // 全局兜底"让 AI 重新理解":同时跑 analysis_job(写 evidence_cards)+ 刷新研判
+  // 全局兜底"让 AI 重新理解":三条支线分别取得真实完成状态。只有证据分析任务
+  // 已完成、客户档案已持久化、判断与思考已刷新时，页面才显示完整成功。
   const handleGlobalRefresh = useCallback(async () => {
     if (!thoughtClientId || globalRefreshing) return;
+    const refreshClientId = thoughtClientId;
     setGlobalRefreshing(true);
     setGlobalRefreshMsg(null);
     try {
-      // 入队 analysis_job(异步, worker 几秒内消费, 写入 evidence_cards)
-      await createAnalysisJob({
-        jobType: 'strategy_pack',
-        clientId: thoughtClientId,
-        scopeType: 'client',
-        scopeId: thoughtClientId,
-        triggerType: 'manual',
-        question: 'manual:全局刷新理解',
-        intentProfile: 'client_overview',
-      });
-      // 并行触发 narrative regenerate(客户档案/事实澄清 tab 看的)+ refresh thoughts(思考 tab)
-      // 这两个都跑 LLM, 各自独立,不阻塞彼此
-      const [thoughtsResult] = await Promise.allSettled([
-        refreshStrategicThoughts({ clientId: thoughtClientId, limit: 8 }),
-        regenerateClientNarrative(thoughtClientId, {
+      const result = await runStrategicRefresh({
+        clientId: refreshClientId,
+        createAnalysisJob: () => createAnalysisJob({
+          jobType: 'strategy_pack',
+          clientId: refreshClientId,
+          scopeType: 'client',
+          scopeId: refreshClientId,
+          triggerType: 'manual',
+          question: 'manual:全局刷新理解',
+          intentProfile: 'client_overview',
+        }),
+        getAnalysisJob,
+        refreshThoughts: () => refreshStrategicThoughts({ clientId: refreshClientId, limit: 8 }),
+        regenerateNarrative: () => regenerateClientNarrative(refreshClientId, {
           trigger: 'manual_global_refresh',
           force: true,
         }),
-      ]);
-      if (thoughtsResult.status === 'fulfilled') {
-        const items = thoughtsResult.value.items || [];
+        isCurrentClient: () => globalRefreshClientRef.current === refreshClientId,
+      });
+      if (result.stale) return;
+      if (result.thoughts.status === 'completed' && result.thoughts.value) {
+        const items = result.thoughts.value.items || [];
         setThoughts(items);
         if (items.length > 0) {
           setActiveTab('thoughts');
         }
       }
-      setGlobalRefreshMsg('✓ AI 理解已刷新,客户档案/思考 都已更新,刷新页面或切 tab 查看');
+      if (result.narrative.status === 'completed') {
+        // regenerate 已拿到持久化回执，但客户档案 tab 维护独立 state；
+        // 显式通知它重新 GET 本地镜像，避免后端成功而界面仍显示旧版。
+        setNarrativeRefreshVersion((version) => version + 1);
+      }
+      setGlobalRefreshMsg(strategicRefreshMessage(result));
       window.setTimeout(() => setGlobalRefreshMsg(null), 12000);
     } catch (error) {
       setGlobalRefreshMsg(error instanceof Error ? `请求失败:${error.message}` : '请求失败');
@@ -2208,6 +2238,7 @@ export function StrategicBrainView({
             <StrategicClarificationView
               clientOptions={thoughtClientOptions}
               selectedClientId={thoughtClientId}
+              refreshVersion={narrativeRefreshVersion}
               onClientChange={(id) => {
                 setThoughtClientId(id);
                 if (id) onClientChange?.(id);

@@ -12,6 +12,7 @@ from app.main import create_app  # noqa: E402
 from app.services.exp_wall_service import insert_quote, quotes_are_near_duplicate  # noqa: E402
 from app.services.local_memory import save_pending_quotes  # noqa: E402
 from app.services.sandbox_registry import DEFAULT_LOCAL_SANDBOX_ID  # noqa: E402
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 def make_client(tmp_path: Path) -> TestClient:
@@ -27,7 +28,17 @@ def create_workspace(client: TestClient, name: str) -> str:
         json={"kind": "organization", "name": name, "cloudApiUrl": f"https://{name}.example.test"},
     )
     assert response.status_code == 200, response.text
-    return str(response.json()["activeSandboxId"])
+    sandbox_id = str(response.json()["activeSandboxId"])
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id=f"org_{name.replace('-', '_')}",
+        user_id="op_qh",
+        full_name="庆华",
+        primary_role="admin",
+        online=False,
+    )
+    return sandbox_id
 
 
 def create_client_record(client: TestClient, name: str) -> str:

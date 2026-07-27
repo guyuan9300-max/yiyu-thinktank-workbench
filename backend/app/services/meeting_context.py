@@ -12,6 +12,7 @@ from app.services.analysis_context import (
     infer_page_intent,
 )
 from app.services.knowledge_v2 import retrieve_knowledge_bundle
+from app.services.data_center_access import DataCenterAccessContext
 from app.services.query_router import route_page_query
 from app.services.retrieval_model_settings import get_retrieval_model_settings, retrieval_embedding_signature
 
@@ -52,6 +53,7 @@ def build_meeting_page_context_pack(
     meeting_id: str,
     prompt: str = "",
     include_raw_evidence: bool = False,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> PageContextPackRecord:
     meeting_row = db.fetchone(
         """
@@ -138,12 +140,15 @@ def build_meeting_page_context_pack(
             intent=intent,
             include_raw_evidence=bool(include_raw_evidence or intent.requiresRawEvidence),
             workspace=None,
+            access_context=access_context,
         )
 
     raw_evidence: list[dict[str, Any]] = []
     should_pull_raw = bool(include_raw_evidence or intent.requiresRawEvidence)
     if should_pull_raw and client_id and str(prompt or "").strip():
-        bundle = retrieve_knowledge_bundle(db, data_dir, client_id, prompt)
+        bundle = retrieve_knowledge_bundle(
+            db, data_dir, client_id, prompt, access_context=access_context
+        )
         raw_evidence = [
             {
                 "title": item.title,

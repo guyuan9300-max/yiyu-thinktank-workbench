@@ -13,6 +13,7 @@ from app.services.workspace_answer_value_diagnostics import (
     build_workspace_answer_value_diagnostics,
     build_workspace_answer_value_summary,
 )
+from app.services.derived_projection_access import authorize_derived_projection
 
 
 def _now_iso() -> str:
@@ -89,9 +90,9 @@ def collect_kernel_primary_rollout_metrics(
     if since:
         where_since = "AND m.created_at >= ?"
         params.append(since)
-    rows = db.fetchall(
+    raw_rows = db.fetchall(
         f"""
-        SELECT m.failure_reason, m.timing_json, m.retrieval_summary_json
+        SELECT m.id, t.client_id, m.failure_reason, m.timing_json, m.retrieval_summary_json
         FROM chat_messages m
         JOIN chat_threads t ON t.id = m.thread_id
         WHERE t.client_id IN ({placeholders})
@@ -103,6 +104,16 @@ def collect_kernel_primary_rollout_metrics(
         """,
         tuple(params),
     )
+    rows = []
+    for row in raw_rows:
+        authorization = authorize_derived_projection(
+            db,
+            projection_type="chat_message",
+            projection_id=str(row["id"] or ""),
+            client_id=str(row["client_id"] or ""),
+        )
+        if authorization.allowed or authorization.reason == "legacy_projection_unverified":
+            rows.append(row)
 
     total_messages = len(rows)
     kernel_primary_used_count = 0

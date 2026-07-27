@@ -24,9 +24,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from app.db import Database
+from app.services.data_center_access import DataCenterAccessContext, normalize_access_context
 
 # ---- M2: 6 维度语义意图 query (不是固定关键词, 是"想知道什么") ----
 DIMENSION_SEMANTIC_QUERIES: dict[str, str] = {
@@ -135,6 +136,7 @@ def _semantic_chunks(
     query: str,
     *,
     top_k: int,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> tuple[list[RetrievedChunk], float, str | None]:
     """走 knowledge_v2.retrieve_knowledge_bundle 取语义最相关 chunk(5/28 切;见模块 docstring)。
 
@@ -147,7 +149,9 @@ def _semantic_chunks(
         return [], 0.0, f"import_failed: {exc}"
 
     try:
-        bundle = retrieve_knowledge_bundle(db, data_dir, client_id, query)
+        bundle = retrieve_knowledge_bundle(
+            db, data_dir, client_id, query, access_context=access_context
+        )
     except Exception as exc:
         return [], 0.0, f"retrieve_failed: {exc}"
 
@@ -185,13 +189,19 @@ def _like_chunks(
     limit: int,
     viewer_user_id: str,
     like_fallback_fn: LikeFallbackFn | None,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> list[RetrievedChunk]:
     """LIKE 兜底: 复用 narrative_collector 的 _retrieve_top_chunks (回调注入)。"""
     if like_fallback_fn is None or not keywords:
         return []
     try:
         rows = like_fallback_fn(
-            db, client_id, keywords, limit=limit, viewer_user_id=viewer_user_id
+            db,
+            client_id,
+            keywords,
+            limit=limit,
+            viewer_user_id=viewer_user_id,
+            access_context=access_context,
         )
     except Exception:
         return []
@@ -236,6 +246,7 @@ def retrieve_dimension(
     like_fallback_fn: LikeFallbackFn | None = None,
     data_dir: Path | None = None,
     semantic_enabled: bool | None = None,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> DimensionRetrieval:
     """单维度统一取材: 语义优先, 覆盖率低或失败时 LIKE 补面。
 
@@ -249,6 +260,15 @@ def retrieve_dimension(
     result = DimensionRetrieval(dimension=dimension, semantic_query=sem_query)
     result.semantic_enabled = enabled
 
+    # A client id and the legacy viewer argument are not an access grant.  Both
+    # semantic and fallback routes require the same frozen workspace subject.
+    frozen_access_context = normalize_access_context(access_context)
+    if not frozen_access_context.sandbox_id or not frozen_access_context.viewer_user_id:
+        result.retrieval_mode = "empty"
+        result.fallback_reason = "access_context_incomplete"
+        result.warnings.append("访问上下文不完整，语义与 LIKE 检索均已拒绝")
+        return result
+
     dd = data_dir or data_dir_for(db)
     semantic: list[RetrievedChunk] = []
     if not enabled:
@@ -259,7 +279,13 @@ def retrieve_dimension(
         result.warnings.append("data_dir 推导失败, 跳过语义检索直接 LIKE 兜底")
     else:
         semantic, coverage, failure = _semantic_chunks(
-            db, dd, client_id, dimension, sem_query, top_k=top_k
+            db,
+            dd,
+            client_id,
+            dimension,
+            sem_query,
+            top_k=top_k,
+            access_context=frozen_access_context,
         )
         result.coverage = coverage
         if failure:
@@ -278,6 +304,7 @@ def retrieve_dimension(
             db, client_id, dimension, like_keywords,
             limit=max(top_k - len(semantic), MIN_CHUNKS_PER_DIMENSION),
             viewer_user_id=viewer_user_id, like_fallback_fn=like_fallback_fn,
+            access_context=frozen_access_context,
         )
 
     merged = _dedup(semantic + like)

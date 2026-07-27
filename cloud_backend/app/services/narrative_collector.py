@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.db import Database
+from app.services.team_source_lifecycle_sync import derivative_lineage_is_active
 
 
 def _safe_json(raw: Any) -> Any:
@@ -166,6 +167,20 @@ def _merge_workspace_payload(rows: list[Any]) -> tuple[dict[str, Any], dict[str,
     return profile, coop
 
 
+def _mirror_row_is_active(
+    db: Database, row: Any, organization_id: str, client_id: str
+) -> bool:
+    return derivative_lineage_is_active(
+        db,
+        organization_id=organization_id,
+        derivative_kind=str(row["source_type"]),
+        derivative_id=str(row["source_id"]),
+        client_id=client_id,
+        snapshot_version=int(row["snapshot_version"]),
+        snapshot_hash=str(row["snapshot_hash"]),
+    )
+
+
 def collect_client_context(
     db: Database,
     organization_id: str,
@@ -183,16 +198,28 @@ def collect_client_context(
     if not client_row:
         raise ValueError(f"client not found: {client_id}")
 
-    workspace_rows = db.fetchall(
+    workspace_candidates = db.fetchall(
         """
-        SELECT payload_json, updated_at, source_id
+        SELECT payload_json, updated_at, source_type, source_id,
+               snapshot_version, snapshot_hash
         FROM cloud_client_workspace_snapshots
         WHERE organization_id = ? AND client_id = ?
         ORDER BY updated_at DESC
-        LIMIT 5
+        LIMIT 20
         """,
         (organization_id, client_id),
     )
+    workspace_rows = []
+    seen_workspace_sources: set[str] = set()
+    for row in workspace_candidates:
+        source_id = str(row["source_id"])
+        if source_id in seen_workspace_sources:
+            continue
+        seen_workspace_sources.add(source_id)
+        if _mirror_row_is_active(db, row, organization_id, client_id):
+            workspace_rows.append(row)
+        if len(workspace_rows) >= 5:
+            break
     profile, coop = _merge_workspace_payload(workspace_rows)
 
     # 加工层 Phase 1 · 项目档案 (cloud_client_strategic_profiles)
@@ -258,13 +285,17 @@ def collect_client_context(
 
     understanding_row = db.fetchone(
         """
-        SELECT payload_json
+        SELECT payload_json, source_type, source_id, snapshot_version, snapshot_hash
         FROM cloud_client_understanding_snapshots
         WHERE organization_id = ? AND client_id = ?
         ORDER BY updated_at DESC LIMIT 1
         """,
         (organization_id, client_id),
     )
+    if understanding_row and not _mirror_row_is_active(
+        db, understanding_row, organization_id, client_id
+    ):
+        understanding_row = None
     understanding_payload = (
         _safe_json(understanding_row["payload_json"]) if understanding_row else {}
     ) or {}

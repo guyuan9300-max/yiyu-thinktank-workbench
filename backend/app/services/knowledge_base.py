@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import RLock
 from typing import Any, Callable
 from xml.etree import ElementTree as ET
 
@@ -20,6 +21,7 @@ from app.db import Database, from_json, to_json
 from app.services.async_job_scope import resolve_client_workspace_context
 from app.services.embedding_provider import build_embedding_provider
 from app.services.retrieval_model_settings import get_retrieval_model_settings, retrieval_embedding_signature
+from app.services.workspace_answer_source_authority import workspace_answer_message_source_failure
 
 try:
     from fastembed import TextEmbedding
@@ -31,12 +33,22 @@ except Exception:  # pragma: no cover - import fallback
 
 try:
     from qdrant_client import QdrantClient
-    from qdrant_client.http.models import Distance, PointStruct, VectorParams
+    from qdrant_client.http.models import (
+        Distance,
+        FieldCondition,
+        Filter,
+        MatchAny,
+        PointStruct,
+        VectorParams,
+    )
 
     HAS_QDRANT = True
 except Exception:  # pragma: no cover - import fallback
     QdrantClient = None  # type: ignore[assignment]
     Distance = None  # type: ignore[assignment]
+    FieldCondition = None  # type: ignore[assignment]
+    Filter = None  # type: ignore[assignment]
+    MatchAny = None  # type: ignore[assignment]
     PointStruct = None  # type: ignore[assignment]
     VectorParams = None  # type: ignore[assignment]
     HAS_QDRANT = False
@@ -63,6 +75,18 @@ PRIMARY_CATEGORIES = [
 ONLINE_TRANSCRIPT_CATEGORY = "线上转写"
 SYSTEM_FOLDER_CATEGORIES = ["收件箱", ONLINE_TRANSCRIPT_CATEGORY, "待处理", "归档"]
 HUMAN_VISIBLE_CATEGORIES = [*PRIMARY_CATEGORIES, ONLINE_TRANSCRIPT_CATEGORY, "战略陪伴"]
+PUBLIC_KNOWLEDGE_JOB_STATUSES = (
+    "queued",
+    "running",
+    "completed",
+    "failed",
+    "canceled",
+)
+# These are durable orchestration roots, not user-facing processing jobs.  Keep
+# the type gate even though their current ``registered`` status is also outside
+# the public status allowlist: a future internal runner may transition them to
+# ``queued`` without making them suitable for the ordinary workspace timeline.
+INTERNAL_KNOWLEDGE_JOB_TYPES = ("import_batch_derivation_root_v1",)
 CATEGORY_KEYWORDS = {
     "财务与筹款": ["预算", "财务", "筹款", "捐赠", "基金", "募资", "现金流", "报表", "赞助"],
     "品牌与传播": ["传播", "品牌", "媒体", "公关", "公众号", "内容", "活动传播", "campaign", "社媒"],
@@ -279,6 +303,7 @@ QDRANT_VECTOR_SIZE = 256
 MASTER_VECTOR_CANDIDATE_THRESHOLD = 0.10
 CHUNK_VECTOR_CANDIDATE_THRESHOLD = 0.12
 _QDRANT_CLIENTS: dict[str, Any] = {}
+_QDRANT_CLIENTS_LOCK = RLock()
 _EMBEDDING_MODE_SETTING = os.getenv("YIYU_EMBEDDING_MODE", "auto").strip().lower()
 _FASTEMBED_MODEL_NAME = os.getenv("YIYU_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5").strip() or "BAAI/bge-small-zh-v1.5"
 _FASTEMBED_BATCH_SIZE = max(1, int(os.getenv("YIYU_EMBEDDING_BATCH_SIZE", "16")))
@@ -291,16 +316,28 @@ def now_iso() -> str:
     return datetime.now().replace(microsecond=0).isoformat()
 
 
+def close_qdrant_clients() -> None:
+    """Close every embedded client owned by this process.
+
+    Embedded Qdrant takes an exclusive lock on its storage directory.  Keep
+    close and create under the same lock so a concurrent request cannot open a
+    replacement before the previous client has actually released that lock.
+    """
+    with _QDRANT_CLIENTS_LOCK:
+        for client in list(_QDRANT_CLIENTS.values()):
+            try:
+                client.close()
+            except Exception:
+                pass
+        _QDRANT_CLIENTS.clear()
+
+
 def _close_qdrant_clients() -> None:
-    for client in list(_QDRANT_CLIENTS.values()):
-        try:
-            client.close()
-        except Exception:
-            pass
-    _QDRANT_CLIENTS.clear()
+    """Backward-compatible private alias used by older tests/callers."""
+    close_qdrant_clients()
 
 
-atexit.register(_close_qdrant_clients)
+atexit.register(close_qdrant_clients)
 
 
 @dataclass
@@ -1047,6 +1084,25 @@ def qdrant_store_root(data_dir: Path) -> Path:
     return data_dir / "vector_store" / "_qdrant"
 
 
+def _qdrant_store_key(data_dir: Path) -> str:
+    # ``strict=False`` keeps shutdown safe even if startup never reached the
+    # point where the vector directory was created.
+    return str(qdrant_store_root(data_dir).resolve(strict=False))
+
+
+def close_qdrant_client_for(data_dir: Path) -> None:
+    """Release only the embedded client owned by one application data dir."""
+    key = _qdrant_store_key(data_dir)
+    with _QDRANT_CLIENTS_LOCK:
+        client = _QDRANT_CLIENTS.pop(key, None)
+        if client is None:
+            return
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def collection_name(prefix: str, client_id: str, embedding_signature: str | None = None) -> str:
     normalized = re.sub(r"[^A-Za-z0-9_]+", "_", client_id)
     if not embedding_signature:
@@ -1068,17 +1124,21 @@ def qdrant_client_for(data_dir: Path) -> Any | None:
         return None
     root = qdrant_store_root(data_dir)
     root.mkdir(parents=True, exist_ok=True)
-    key = str(root)
-    existing = _QDRANT_CLIENTS.get(key)
-    if existing is not None:
-        return existing
-    try:
-        client = QdrantClient(path=key)
-    except Exception as exc:
-        logger.warning("Embedded Qdrant unavailable for %s: %s", key, exc)
-        return None
-    _QDRANT_CLIENTS[key] = client
-    return client
+    # Resolve aliases (for example ``data/../data``) before selecting the
+    # process-owned instance.  Qdrant itself locks the physical directory, not
+    # the spelling of the path.
+    key = _qdrant_store_key(data_dir)
+    with _QDRANT_CLIENTS_LOCK:
+        existing = _QDRANT_CLIENTS.get(key)
+        if existing is not None:
+            return existing
+        try:
+            client = QdrantClient(path=key)
+        except Exception as exc:
+            logger.warning("Embedded Qdrant unavailable for %s: %s", key, exc)
+            return None
+        _QDRANT_CLIENTS[key] = client
+        return client
 
 
 def qdrant_point_id(namespace: str, raw_id: str) -> str:
@@ -1547,7 +1607,13 @@ def search_master_index_qdrant(
     *,
     db: Database | None = None,
     ai_service: Any | None = None,
+    allowed_entry_ids: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, float]:
+    normalized_allowed_entry_ids = None if allowed_entry_ids is None else sorted({
+        str(item).strip() for item in allowed_entry_ids if str(item).strip()
+    })
+    if normalized_allowed_entry_ids == []:
+        return {}
     signature, dimension = _resolve_vector_runtime(db, data_dir=data_dir, client_id=client_id, ai_service=ai_service)
     client = ensure_qdrant_collections(
         data_dir,
@@ -1561,20 +1627,51 @@ def search_master_index_qdrant(
     active_name = collection_name("master_index", client_id, embedding_signature=signature)
     legacy_name = legacy_collection_name("master_index", client_id)
     target_collection = _pick_collection_with_fallback(client, active_name=active_name, legacy_name=legacy_name)
+    query_filter = None
+    if normalized_allowed_entry_ids is not None:
+        if Filter is not None and FieldCondition is not None and MatchAny is not None:
+            query_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="entry_id",
+                        match=MatchAny(any=normalized_allowed_entry_ids),
+                    )
+                ]
+            )
+        else:
+            # qdrant-client may be an optional/bundled runtime dependency.  Keep
+            # the authorization boundary explicit even when its model classes
+            # are not importable in this process (for example a thin test or
+            # adapter client); compatible clients accept the equivalent mapping.
+            query_filter = {
+                "must": [
+                    {
+                        "key": "entry_id",
+                        "match": {"any": normalized_allowed_entry_ids},
+                    }
+                ]
+            }
+    query_vector = vectors[0] if vectors else hashed_embedding(prompt, size=dimension)
     try:
-        results = client.search(
+        results = _query_qdrant_points_compat(
+            client,
             collection_name=target_collection,
-            query_vector=vectors[0] if vectors else hashed_embedding(prompt, size=dimension),
+            query_vector=query_vector,
+            query_filter=query_filter,
             limit=limit,
-            with_payload=True,
         )
     except Exception:
         return {}
     scores: dict[str, float] = {}
+    allowed_entry_id_set = (
+        set(normalized_allowed_entry_ids)
+        if normalized_allowed_entry_ids is not None
+        else None
+    )
     for item in results:
         payload = getattr(item, "payload", {}) or {}
         entry_id = str(payload.get("entry_id", ""))
-        if entry_id:
+        if entry_id and (allowed_entry_id_set is None or entry_id in allowed_entry_id_set):
             scores[entry_id] = float(getattr(item, "score", 0.0))
     return scores
 
@@ -1603,12 +1700,14 @@ def search_raw_chunks_qdrant(
     active_name = collection_name("raw_chunk", client_id, embedding_signature=signature)
     legacy_name = legacy_collection_name("raw_chunk", client_id)
     target_collection = _pick_collection_with_fallback(client, active_name=active_name, legacy_name=legacy_name)
+    query_vector = vectors[0] if vectors else hashed_embedding(prompt, size=dimension)
     try:
-        results = client.search(
+        results = _query_qdrant_points_compat(
+            client,
             collection_name=target_collection,
-            query_vector=vectors[0] if vectors else hashed_embedding(prompt, size=dimension),
+            query_vector=query_vector,
+            query_filter=None,
             limit=max(limit, 24),
-            with_payload=True,
         )
     except Exception:
         return scores
@@ -1625,6 +1724,45 @@ def search_raw_chunks_qdrant(
         if len(scores) >= limit:
             break
     return scores
+
+
+def _query_qdrant_points_compat(
+    client: Any,
+    *,
+    collection_name: str,
+    query_vector: list[float],
+    query_filter: Any,
+    limit: int,
+) -> list[Any]:
+    """Use the installed Qdrant API while keeping the bounded legacy window.
+
+    qdrant-client 1.17 removed ``search`` in favour of ``query_points``.  The
+    desktop product still ships adapters/tests that expose the older method, so
+    the read path supports both explicitly until the legacy projection exits.
+    """
+
+    if hasattr(client, "query_points"):
+        response = client.query_points(
+            collection_name=collection_name,
+            query=query_vector,
+            query_filter=query_filter,
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        return list(getattr(response, "points", []) or [])
+    if hasattr(client, "search"):
+        return list(
+            client.search(
+                collection_name=collection_name,
+                query_vector=query_vector,
+                query_filter=query_filter,
+                limit=limit,
+                with_payload=True,
+            )
+            or []
+        )
+    raise RuntimeError("qdrant_query_api_unavailable")
 
 
 def reindex_client_vector(
@@ -2538,6 +2676,49 @@ def sync_master_index_fts(db: Database, client_id: str) -> None:
     )
 
 
+def upsert_master_index_fts_entry(db: Database, *, client_id: str, entry_id: str) -> None:
+    """Refresh exactly one authoritative master-index row in FTS.
+
+    Document activation is a per-document outbox branch. Rebuilding every row
+    for the client on each branch turns a folder import into quadratic work and
+    keeps the SQLite writer lock far longer than the activation receipt needs.
+    The complete rebuild above remains available for repair jobs.
+    """
+
+    db.execute(
+        "DELETE FROM knowledge_master_index_fts WHERE client_id=? AND entry_id=?",
+        (client_id, entry_id),
+    )
+    row = db.fetchone(
+        """
+        SELECT id, client_id, title, retrieval_summary, searchable_text,
+               folder_category, document_role
+          FROM knowledge_master_index
+         WHERE id=? AND client_id=?
+        """,
+        (entry_id, client_id),
+    )
+    if row is None:
+        return
+    db.execute(
+        """
+        INSERT INTO knowledge_master_index_fts(
+            entry_id, client_id, title, retrieval_summary, searchable_text,
+            folder_category, document_role
+        ) VALUES(?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(row["id"]),
+            str(row["client_id"]),
+            str(row["title"]),
+            str(row["retrieval_summary"]),
+            str(row["searchable_text"]),
+            str(row["folder_category"]),
+            str(row["document_role"]),
+        ),
+    )
+
+
 def _fts_query_for_tokens(tokens: list[str]) -> str | None:
     filtered = [token.replace('"', "").strip() for token in tokens if token and token.strip()]
     if not filtered:
@@ -3400,6 +3581,12 @@ def backfill_knowledge_documents(
 
 def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     workspace_context = resolve_client_workspace_context(db, client_id)
+    internal_type_placeholders = ", ".join("?" for _ in INTERNAL_KNOWLEDGE_JOB_TYPES)
+    public_job_scope_params = (
+        workspace_context.sandbox_id,
+        client_id,
+        *INTERNAL_KNOWLEDGE_JOB_TYPES,
+    )
     total_documents = db.scalar("SELECT COUNT(1) AS count FROM knowledge_documents WHERE client_id = ?", (client_id,))
     total_chunks = db.scalar(
         """
@@ -3440,40 +3627,52 @@ def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None
         (client_id,),
     )
     pending_jobs = db.scalar(
-        """
+        f"""
         SELECT COUNT(1) AS count
         FROM knowledge_jobs
-        WHERE sandbox_id = ? AND client_id = ? AND job_type != 'generate_client_dna_candidates' AND status = 'queued'
+        WHERE sandbox_id = ? AND client_id = ?
+          AND job_type != 'generate_client_dna_candidates'
+          AND job_type NOT IN ({internal_type_placeholders})
+          AND status = 'queued'
         """,
-        (workspace_context.sandbox_id, client_id),
+        public_job_scope_params,
     )
     running_jobs = db.scalar(
-        """
+        f"""
         SELECT COUNT(1) AS count
         FROM knowledge_jobs
-        WHERE sandbox_id = ? AND client_id = ? AND job_type != 'generate_client_dna_candidates' AND status = 'running'
+        WHERE sandbox_id = ? AND client_id = ?
+          AND job_type != 'generate_client_dna_candidates'
+          AND job_type NOT IN ({internal_type_placeholders})
+          AND status = 'running'
         """,
-        (workspace_context.sandbox_id, client_id),
+        public_job_scope_params,
     )
     latest_job = db.fetchone(
-        """
+        f"""
         SELECT status, last_error, finished_at
         FROM knowledge_jobs
-        WHERE sandbox_id = ? AND client_id = ? AND job_type != 'generate_client_dna_candidates'
+        WHERE sandbox_id = ? AND client_id = ?
+          AND job_type != 'generate_client_dna_candidates'
+          AND job_type NOT IN ({internal_type_placeholders})
+          AND status IN ('queued', 'running', 'completed', 'failed')
         ORDER BY updated_at DESC
         LIMIT 1
         """,
-        (workspace_context.sandbox_id, client_id),
+        public_job_scope_params,
     )
     latest_successful_job = db.fetchone(
-        """
+        f"""
         SELECT finished_at
         FROM knowledge_jobs
-        WHERE sandbox_id = ? AND client_id = ? AND job_type != 'generate_client_dna_candidates' AND status = 'completed' AND finished_at IS NOT NULL
+        WHERE sandbox_id = ? AND client_id = ?
+          AND job_type != 'generate_client_dna_candidates'
+          AND job_type NOT IN ({internal_type_placeholders})
+          AND status = 'completed' AND finished_at IS NOT NULL
         ORDER BY finished_at DESC
         LIMIT 1
         """,
-        (workspace_context.sandbox_id, client_id),
+        public_job_scope_params,
     )
     embedding_status = embedding_backend_status(data_dir) if data_dir else {"mode": "hash_fallback", "model": None, "error": None}
     latest_job_status = str(latest_job["status"]) if latest_job and latest_job["status"] else ("running" if running_jobs else "queued" if pending_jobs else "idle")
@@ -3599,15 +3798,26 @@ def fetch_recent_reclass_events(db: Database, client_id: str, limit: int = 8) ->
 
 def fetch_recent_knowledge_jobs(db: Database, client_id: str, limit: int = 8) -> list[dict[str, Any]]:
     workspace_context = resolve_client_workspace_context(db, client_id)
+    status_placeholders = ", ".join("?" for _ in PUBLIC_KNOWLEDGE_JOB_STATUSES)
+    internal_type_placeholders = ", ".join("?" for _ in INTERNAL_KNOWLEDGE_JOB_TYPES)
     rows = db.fetchall(
-        """
+        f"""
         SELECT *
         FROM knowledge_jobs
         WHERE sandbox_id = ? AND client_id = ?
+          AND status IN ({status_placeholders})
+          AND job_type NOT IN ({internal_type_placeholders})
+          AND job_type NOT LIKE 'data_center_broadcast_%'
         ORDER BY updated_at DESC
         LIMIT ?
         """,
-        (workspace_context.sandbox_id, client_id, limit),
+        (
+            workspace_context.sandbox_id,
+            client_id,
+            *PUBLIC_KNOWLEDGE_JOB_STATUSES,
+            *INTERNAL_KNOWLEDGE_JOB_TYPES,
+            limit,
+        ),
     )
     def _job_item_labels(row: Any) -> list[str]:
         payload = from_json(str(row["payload_json"] or "{}"), {})
@@ -3630,7 +3840,7 @@ def fetch_recent_knowledge_jobs(db: Database, client_id: str, limit: int = 8) ->
             FROM knowledge_job_events
             WHERE job_id = ?
             ORDER BY created_at DESC
-            LIMIT 6
+            LIMIT 12
             """,
             (job_id,),
         )
@@ -3639,7 +3849,23 @@ def fetch_recent_knowledge_jobs(db: Database, client_id: str, limit: int = 8) ->
             detail = from_json(str(event_row["detail_json"] or "{}"), {})
             processed = detail.get("processedItems") if isinstance(detail, dict) else None
             message = str(event_row["message"] or "")
-            item_label = message.removeprefix("已处理 ").strip() if message.startswith("已处理 ") else None
+            module_title = str(detail.get("moduleTitle") or "").strip() if isinstance(detail, dict) else ""
+            item_label = module_title or (message.removeprefix("已处理 ").strip() if message.startswith("已处理 ") else None)
+            receipt_fields = {
+                key: detail.get(key)
+                for key in (
+                    "moduleKey",
+                    "moduleTitle",
+                    "outcome",
+                    "priorVersionRetained",
+                    "publishedContentHash",
+                    "generationJobId",
+                    "evidenceSnapshotHash",
+                    "errorKind",
+                    "reason",
+                )
+                if isinstance(detail, dict) and detail.get(key) is not None
+            }
             events.append(
                 {
                     "level": str(event_row["level"]),
@@ -3647,6 +3873,7 @@ def fetch_recent_knowledge_jobs(db: Database, client_id: str, limit: int = 8) ->
                     "processedItems": int(processed) if isinstance(processed, (int, float)) else None,
                     "itemLabel": item_label,
                     "createdAt": str(event_row["created_at"]),
+                    **receipt_fields,
                 }
             )
         return events
@@ -3802,6 +4029,10 @@ def create_memory_surrogate_from_answer(
 
 
 def retrieve_knowledge_bundle(db: Database, data_dir: Path, client_id: str, prompt: str) -> RetrievalBundle:
+    from app.services.source_registry_store import (
+        knowledge_projection_source_is_readable,
+    )
+
     tokens = tokenize(prompt)
     if not tokens and prompt.strip():
         tokens = [prompt.strip().lower()]
@@ -3815,7 +4046,8 @@ def retrieve_knowledge_bundle(db: Database, data_dir: Path, client_id: str, prom
     # 这不是额外的 AI 调用，而是把摘要列表作为额外的检索信号
     all_doc_summaries = db.fetchall(
         """
-        SELECT dc.title, dc.summary_200, dc.one_line_summary, kd.updated_at
+        SELECT dc.title, dc.summary_200, dc.one_line_summary, kd.updated_at,
+               kd.id AS knowledge_document_id
         FROM document_cards dc
         JOIN knowledge_documents kd ON kd.id = dc.knowledge_document_id
         WHERE kd.client_id = ?
@@ -3825,6 +4057,15 @@ def retrieve_knowledge_bundle(db: Database, data_dir: Path, client_id: str, prom
     )
     # 把摘要注入 tokens 用于匹配增强 — 确保全局覆盖
     summary_boost_terms: list[str] = []
+    all_doc_summaries = [
+        row
+        for row in all_doc_summaries
+        if knowledge_projection_source_is_readable(
+            db,
+            client_id=client_id,
+            knowledge_document_id=str(row["knowledge_document_id"] or ""),
+        )
+    ]
     for doc_row in all_doc_summaries[:60]:
         title = str(doc_row["title"] or "").lower()
         summary = str(doc_row["summary_200"] or doc_row["one_line_summary"] or "").lower()
@@ -3842,7 +4083,8 @@ def retrieve_knowledge_bundle(db: Database, data_dir: Path, client_id: str, prom
 
     master_rows = db.fetchall(
         """
-        SELECT mi.*, ks.knowledge_document_id, ks.title AS surrogate_title, ks.surrogate_md_path
+        SELECT mi.*, ks.knowledge_document_id, ks.title AS surrogate_title, ks.surrogate_md_path,
+               ks.source_type AS surrogate_source_type, ks.chat_message_id
         FROM knowledge_master_index mi
         JOIN knowledge_surrogates ks ON ks.id = mi.surrogate_id
         WHERE mi.client_id = ?
@@ -3850,6 +4092,31 @@ def retrieve_knowledge_bundle(db: Database, data_dir: Path, client_id: str, prom
         """,
         (client_id,),
     )
+    master_rows = [
+        row
+        for row in master_rows
+        if (
+            (
+                str(row["surrogate_source_type"] or "") == "memory_answer"
+                and (
+                    not str(row["chat_message_id"] or "").strip()
+                    or workspace_answer_message_source_failure(
+                        db,
+                        message_id=str(row["chat_message_id"]),
+                        expected_client_id=client_id,
+                    ) is None
+                )
+            )
+            or (
+                str(row["surrogate_source_type"] or "") != "memory_answer"
+                and knowledge_projection_source_is_readable(
+                    db,
+                    client_id=client_id,
+                    knowledge_document_id=str(row["knowledge_document_id"] or ""),
+                )
+            )
+        )
+    ]
     fts_master_scores = search_master_index_fts(
         db,
         client_id,

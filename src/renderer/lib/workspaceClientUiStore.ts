@@ -9,6 +9,7 @@ import type {
   LinkMaterialCookieBrowser,
   LinkMaterialImportRun,
 } from '../../shared/types';
+import { mergeWorkspaceMessageProjection } from '../../shared/workspaceMessageProjection';
 
 export type WorkspaceDisplayChatMessage = ChatMessage & {
   requestPrompt?: string;
@@ -36,7 +37,6 @@ export type WorkspaceAnswerActionName =
   | 'create-task'
   | 'request-evidence'
   | 'create-proposal'
-  | 'promote-judgment'
   | '';
 
 export type WorkspaceComposerFocusSnapshot = {
@@ -142,6 +142,7 @@ export type WorkspaceClientUiAction =
   | { type: 'setActiveRun'; clientId: string; run: ClientAnalysisRun | null }
   | { type: 'setPendingQuestion'; clientId: string; pending: WorkspacePendingQuestionState | null }
   | { type: 'setOptimisticMessages'; threadId: string; messages: WorkspaceDisplayChatMessage[] }
+  | { type: 'settleAnalysisRun'; run: ClientAnalysisRun }
   | { type: 'replaceThreadMessagesById'; value: Record<string, WorkspaceDisplayChatMessage[]> }
   | { type: 'upsertThreadMessages'; threadId: string; messages: WorkspaceDisplayChatMessage[] }
   | { type: 'removeThreadMessages'; threadId: string; messageIds: string[] }
@@ -201,10 +202,8 @@ function mergeMessages(
     messageMap.set(item.id, item);
   }
   for (const item of incomingMessages) {
-    messageMap.set(item.id, {
-      ...(messageMap.get(item.id) || {}),
-      ...item,
-    });
+    const existing = messageMap.get(item.id);
+    messageMap.set(item.id, mergeWorkspaceMessageProjection(existing, item));
   }
   const mergedMessages = Array.from(messageMap.values()).sort((left, right) => left.createdAt.localeCompare(right.createdAt));
   return areValuesEqual(existingMessages, mergedMessages) ? existingMessages : mergedMessages;
@@ -334,6 +333,35 @@ export function workspaceClientUiReducer(
           ? { ...state.optimisticMessagesByThread, [action.threadId]: action.messages }
           : removeKey(state.optimisticMessagesByThread, action.threadId),
       };
+
+    case 'settleAnalysisRun': {
+      const { run } = action;
+      const activeRun = state.activeRunByClient[run.clientId];
+      // A delayed terminal response from an older run may still contribute its
+      // answer, but it must never unlock/clear a newer run for the same client.
+      const canReleaseClient = !activeRun || activeRun.id === run.id;
+      const currentMessages = state.threadMessagesById[run.threadId] || [];
+      const mergedMessages = run.assistantMessage
+        ? mergeMessages(currentMessages, [run.assistantMessage])
+        : currentMessages;
+      const nextThreadMessagesById = mergedMessages === currentMessages
+        ? state.threadMessagesById
+        : { ...state.threadMessagesById, [run.threadId]: mergedMessages };
+      if (!canReleaseClient) {
+        return nextThreadMessagesById === state.threadMessagesById
+          ? state
+          : { ...state, threadMessagesById: nextThreadMessagesById };
+      }
+      const withoutRunThread = removeKey(state.optimisticMessagesByThread, run.threadId);
+      return {
+        ...state,
+        activeRunByClient: removeKey(state.activeRunByClient, run.clientId),
+        pendingQuestionByClient: removeKey(state.pendingQuestionByClient, run.clientId),
+        startingMessageByClient: removeKey(state.startingMessageByClient, run.clientId),
+        optimisticMessagesByThread: removeKey(withoutRunThread, CLIENT_CHAT_DRAFT_THREAD_ID),
+        threadMessagesById: nextThreadMessagesById,
+      };
+    }
 
     case 'replaceThreadMessagesById':
       if (areValuesEqual(state.threadMessagesById, action.value)) return state;

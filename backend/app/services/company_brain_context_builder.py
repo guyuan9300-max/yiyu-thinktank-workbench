@@ -66,6 +66,8 @@ class CompanyBrainContextPack:
     # meta
     client_id: str | None = None
     project_id: str | None = None
+    organization_id: str | None = None
+    sandbox_id: str | None = None
     task_type: str = "workbench_qa"
     keywords_used: list[str] = field(default_factory=list)
 
@@ -80,13 +82,207 @@ def _fetch_safe(db: _DbLike, sql: str, params: tuple = ()) -> list[dict]:
         return []
 
 
+def _table_columns(db: _DbLike, table_name: str) -> set[str]:
+    try:
+        return {
+            str(row["name"] or "").strip()
+            for row in db.fetchall(f"PRAGMA table_info({table_name})")
+            if str(row["name"] or "").strip()
+        }
+    except Exception:
+        return set()
+
+
+def atomic_fact_authority_clause(
+    db: _DbLike,
+    *,
+    source_scope_requested: bool,
+    normalized_source_ids: list[str],
+    project_id: str | None,
+    organization_id: str | None,
+    sandbox_id: str | None,
+    fact_alias: str = "atomic_facts",
+) -> tuple[str, list[Any]]:
+    """Require a confirmed fact whose lineage still resolves to active authority.
+
+    ``atomic_facts`` is a projection.  Client id and fact status alone never
+    make it model-readable.  In particular, confidence is only an AI score: it
+    cannot promote an unverified extraction into a fact.  During the legacy
+    window a confirmed fact may point either to a source receipt directly or to
+    a V2 document referenced by a receipt; if both references are present, both
+    must still agree with current scope.
+    """
+
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fact_alias):
+        return " AND 1 = 0", []
+
+    fact_columns = _table_columns(db, "atomic_facts")
+    registry_columns = _table_columns(db, "source_registry")
+    if "verification_status" not in fact_columns:
+        return " AND 1 = 0", []
+    if not {"source_id", "client_id", "status"}.issubset(registry_columns):
+        return " AND 1 = 0", []
+
+    # Only an explicit human/rule confirmation can cross the candidate -> fact
+    # boundary.  ``user_confirmed`` is the legacy spelling for a human-verified
+    # fact.  High confidence, active/current lifecycle, or a valid source never
+    # substitutes for this promotion receipt.
+    confirmation_guard = (
+        f"LOWER(TRIM(COALESCE({fact_alias}.verification_status, ''))) "
+        "IN ('verified', 'user_confirmed')"
+    )
+    lifecycle_guards = [confirmation_guard]
+    if "validity_status" in fact_columns:
+        lifecycle_guards.append(
+            f"LOWER(TRIM(COALESCE({fact_alias}.validity_status, ''))) = 'current'"
+        )
+    if "superseded_by_id" in fact_columns:
+        lifecycle_guards.append(
+            f"COALESCE({fact_alias}.superseded_by_id, '') = ''"
+        )
+
+    def registry_scope(alias: str) -> tuple[list[str], list[Any]]:
+        from app.services.judgment_projection_authority import (
+            current_judgment_source_receipt_predicate,
+        )
+
+        predicates = [
+            f"{alias}.client_id = {fact_alias}.client_id",
+            f"{alias}.status = 'active'",
+        ]
+        # Legacy source receipts without ``raw_reference`` cannot represent a
+        # materialized judgment document. Keep their active-source contract
+        # during the compatibility window; every modern receipt must also pass
+        # the current-judgment authority gate.
+        if "raw_reference" in registry_columns:
+            predicates.append(current_judgment_source_receipt_predicate(alias))
+        values: list[Any] = []
+        if source_scope_requested:
+            if not normalized_source_ids:
+                predicates.append("1 = 0")
+            else:
+                placeholders = ",".join("?" for _ in normalized_source_ids)
+                predicates.append(f"{alias}.source_id IN ({placeholders})")
+                values.extend(normalized_source_ids)
+        if project_id:
+            if "project_id" not in registry_columns:
+                predicates.append("1 = 0")
+            else:
+                predicates.append(f"{alias}.project_id = ?")
+                values.append(project_id)
+        if organization_id:
+            if "org_id" not in registry_columns:
+                predicates.append("1 = 0")
+            else:
+                predicates.append(f"{alias}.org_id = ?")
+                values.append(organization_id)
+        if sandbox_id:
+            if "sandbox_id" not in registry_columns:
+                predicates.append("1 = 0")
+            else:
+                predicates.append(f"{alias}.sandbox_id = ?")
+                values.append(sandbox_id)
+        return predicates, values
+
+    lineage_guards: list[str] = []
+    lineage_present: list[str] = []
+    params: list[Any] = []
+    if "source_registry_id" in fact_columns:
+        predicates, values = registry_scope("sr_fact")
+        predicates.insert(0, f"sr_fact.source_id = {fact_alias}.source_registry_id")
+        lineage_present.append(f"COALESCE({fact_alias}.source_registry_id, '') != ''")
+        lineage_guards.append(
+            f"(COALESCE({fact_alias}.source_registry_id, '') = '' OR EXISTS ("
+            "SELECT 1 FROM source_registry sr_fact WHERE "
+            + " AND ".join(predicates)
+            + "))"
+        )
+        params.extend(values)
+    if "source_v2_document_id" in fact_columns and "raw_reference" in registry_columns:
+        predicates, values = registry_scope("sr_doc")
+        predicates.insert(0, f"sr_doc.raw_reference = {fact_alias}.source_v2_document_id")
+        lineage_present.append(f"COALESCE({fact_alias}.source_v2_document_id, '') != ''")
+        lineage_guards.append(
+            f"(COALESCE({fact_alias}.source_v2_document_id, '') = '' OR EXISTS ("
+            "SELECT 1 FROM source_registry sr_doc WHERE "
+            + " AND ".join(predicates)
+            + "))"
+        )
+        params.extend(values)
+    if not lineage_guards:
+        return " AND 1 = 0", []
+    return (
+        " AND "
+        + " AND ".join(lifecycle_guards)
+        + " AND ("
+        + " OR ".join(lineage_present)
+        + ") AND "
+        + " AND ".join(lineage_guards),
+        params,
+    )
+
+
+def _atomic_fact_authority_clause(
+    db: _DbLike,
+    *,
+    source_scope_requested: bool,
+    normalized_source_ids: list[str],
+    project_id: str | None,
+    organization_id: str | None,
+    sandbox_id: str | None,
+) -> tuple[str, list[Any]]:
+    """Backward-compatible private name for existing callers."""
+
+    return atomic_fact_authority_clause(
+        db,
+        source_scope_requested=source_scope_requested,
+        normalized_source_ids=normalized_source_ids,
+        project_id=project_id,
+        organization_id=organization_id,
+        sandbox_id=sandbox_id,
+    )
+
+
+def _readable_business_projections(
+    db: _DbLike,
+    *,
+    client_id: str,
+    rows: list[dict],
+    limit: int,
+) -> list[dict]:
+    """Apply the central source policy before business rows reach AI context."""
+
+    from app.services.source_registry_store import (
+        business_projection_source_is_readable,
+    )
+
+    readable: list[dict] = []
+    for raw in rows:
+        row = dict(raw)
+        if not business_projection_source_is_readable(
+            db,
+            client_id=client_id,
+            projection_source_type=str(row.pop("_projection_source_type", "") or ""),
+            projection_source_id=str(row.pop("_projection_source_id", "") or ""),
+            projection_metadata=row.pop("_projection_metadata", None),
+        ):
+            continue
+        readable.append(row)
+        if len(readable) >= limit:
+            break
+    return readable
+
+
 def build_company_brain_context(
     db: _DbLike, *,
     client_id: str,
     project_id: str | None = None,
+    organization_id: str | None = None,
+    sandbox_id: str | None = None,
     user_query: str | None = None,
     task_type: TaskType = "workbench_qa",
     source_ids: list[str] | None = None,
+    allowed_event_line_ids: list[str] | tuple[str, ...] | set[str] | None = None,
     keywords: list[str] | None = None,
     include: dict | None = None,
 ) -> CompanyBrainContextPack:
@@ -96,10 +292,23 @@ def build_company_brain_context(
         client_id:    必填 — 跨客户隔离硬门槛
         task_type:    路由不同 evidence 重点
         keywords:     如果用户 query 已经提取关键词, 直接传; 否则从 user_query 自动抽
+        project_id:   可选项目范围，必须实际约束 source_registry.project_id。
+        organization_id / sandbox_id: 可选身份边界，必须实际约束来源登记。
+        source_ids:   可选来源白名单。只返回能通过 source_registry 直接追溯到
+                      这些来源的证据；没有直接血缘字段的证据类型必须 fail closed。
         include:      {'contracts': True, ...} 控制返回字段
     """
     include = include or {"all": True}
     inc = lambda k: include.get("all") or include.get(k, False)
+    source_scope_requested = source_ids is not None
+    lineage_scope_requested = bool(
+        source_scope_requested or project_id or organization_id or sandbox_id
+    )
+    normalized_source_ids = list(dict.fromkeys(
+        str(source_id or "").strip()
+        for source_id in (source_ids or [])
+        if str(source_id or "").strip()
+    ))
 
     # auto-extract keywords
     if not keywords and user_query:
@@ -108,7 +317,8 @@ def build_company_brain_context(
 
     used_tables: list[str] = []
     pack = CompanyBrainContextPack(
-        client_id=client_id, project_id=project_id, task_type=task_type,
+        client_id=client_id, project_id=project_id,
+        organization_id=organization_id, sandbox_id=sandbox_id, task_type=task_type,
         keywords_used=keywords,
     )
 
@@ -126,22 +336,31 @@ def build_company_brain_context(
     # 1. atomic_facts (split authoritative vs candidate)
     if inc("facts"):
         kw_sql, kw_params = _kw_like_clause(["subject_text", "attribute", "value_text"])
+        source_sql, source_params = _atomic_fact_authority_clause(
+            db,
+            source_scope_requested=source_scope_requested,
+            normalized_source_ids=normalized_source_ids,
+            project_id=project_id,
+            organization_id=organization_id,
+            sandbox_id=sandbox_id,
+        )
         rows = _fetch_safe(db,
             f"""SELECT id, subject_text, attribute, value_text, source_type,
                        confidence, time_anchor, verification_status, status
-                FROM atomic_facts WHERE client_id = ? AND status = 'active' {kw_sql}
+                FROM atomic_facts WHERE client_id = ? AND status = 'active'
+                {source_sql} {kw_sql}
                 ORDER BY confidence DESC LIMIT 30""",
-            tuple([client_id] + kw_params),
+            tuple([client_id] + source_params + kw_params),
         )
-        for r in rows:
-            if r.get("verification_status") == "user_confirmed" or r.get("confidence", 0) >= 0.85:
-                pack.authoritative_facts.append(r)
-            else:
-                pack.candidate_facts.append(r)
+        # The authority clause already enforces explicit confirmation.  Do not
+        # use model confidence to promote candidates; every returned row is a
+        # confirmed fact, while unverified candidates remain stored for their
+        # dedicated review surfaces and never enter a generation context.
+        pack.authoritative_facts.extend(rows)
         if rows: used_tables.append("atomic_facts")
 
     # 2. contract_structures (R3-M1)
-    if inc("contracts"):
+    if inc("contracts") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT id, party_a, party_b, project_name, signed_at, effective_period,
                       amount, deliverables_json, responsibilities_json, version
@@ -152,7 +371,7 @@ def build_company_brain_context(
         if rows: used_tables.append("contract_structures")
 
     # 3. file_identities (R3-M1)
-    if inc("files"):
+    if inc("files") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT id, file_name, file_type, file_role, project_name,
                       version, file_time, main_subject, is_authoritative
@@ -164,7 +383,7 @@ def build_company_brain_context(
         if rows: used_tables.append("file_identities")
 
     # 4. historical_reference_links (R3-M2)
-    if inc("historical_links"):
+    if inc("historical_links") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT ref_text, ref_type, target_table, target_id, match_score, source_doc_type
                FROM historical_reference_links WHERE client_id = ?
@@ -175,44 +394,109 @@ def build_company_brain_context(
         if rows: used_tables.append("historical_reference_links")
 
     # 5. event_line_activities (timeline)
-    if inc("timeline"):
-        rows = _fetch_safe(db,
-            """SELECT a.id, a.happened_at, a.actor_name, a.title, a.summary
-               FROM event_line_activities a
-               JOIN event_lines el ON el.id = a.event_line_id
-               WHERE el.primary_client_id = ?
-               ORDER BY a.happened_at DESC LIMIT 30""",
-            (client_id,),
+    # Event-line visibility is identity-dependent and cannot be reconstructed
+    # from client_id alone. The caller must pass IDs already authorized by the
+    # central EventLineAccessPolicy. Missing/empty authorization fails closed.
+    # Organization/sandbox/project constraints are defence-in-depth filters;
+    # unlike source lineage selection, they must not silently erase an already
+    # authorized timeline.
+    if inc("timeline") and not source_scope_requested:
+        normalized_event_line_ids = tuple(
+            dict.fromkeys(
+                str(item).strip()
+                for item in (allowed_event_line_ids or ())
+                if str(item).strip()
+            )
+        )
+        rows: list[dict] = []
+        if normalized_event_line_ids:
+            activity_columns = _table_columns(db, "event_line_activities")
+            source_type_expr = (
+                "a.source_type" if "source_type" in activity_columns else "''"
+            )
+            source_id_expr = (
+                "a.source_id" if "source_id" in activity_columns else "''"
+            )
+            metadata_expr = (
+                "a.metadata_json" if "metadata_json" in activity_columns else "'{}'"
+            )
+            placeholders = ",".join("?" for _ in normalized_event_line_ids)
+            predicates = [
+                "el.primary_client_id = ?",
+                f"el.id IN ({placeholders})",
+            ]
+            params: list[str] = [client_id, *normalized_event_line_ids]
+            if project_id:
+                predicates.append("el.id = ?")
+                params.append(project_id)
+            if sandbox_id:
+                predicates.append("COALESCE(el.sandbox_id, '') = ?")
+                params.append(sandbox_id)
+            if organization_id:
+                predicates.append("COALESCE(el.organization_id, '') IN ('', ?)")
+                params.append(organization_id)
+            rows = _fetch_safe(
+                db,
+                f"""SELECT a.id, a.happened_at, a.actor_name, a.title, a.summary,
+                           {source_type_expr} AS _projection_source_type,
+                           {source_id_expr} AS _projection_source_id,
+                           {metadata_expr} AS _projection_metadata
+                    FROM event_line_activities a
+                    JOIN event_lines el ON el.id = a.event_line_id
+                    WHERE {' AND '.join(predicates)}
+                    ORDER BY a.happened_at DESC LIMIT 30""",
+                tuple(params),
+            )
+        rows = _readable_business_projections(
+            db,
+            client_id=client_id,
+            rows=rows,
+            limit=30,
         )
         pack.timeline.extend(rows)
         if rows: used_tables.append("event_line_activities")
 
     # 6. commitments (V2.4 P0-1)
-    if inc("commitments"):
+    if inc("commitments") and not lineage_scope_requested:
         rows = _fetch_safe(db,
-            """SELECT id, committer, recipient, content, deadline, status
-               FROM commitments WHERE client_id = ? AND status != 'cancelled'
-               ORDER BY created_at DESC LIMIT 20""",
+            """SELECT id, committer, recipient, content, deadline, status,
+                      source_type AS _projection_source_type,
+                      source_id AS _projection_source_id
+               FROM commitments
+               WHERE client_id = ? AND status NOT IN ('cancelled', 'candidate')
+                 AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
+               ORDER BY created_at DESC LIMIT 100""",
             (client_id,),
+        )
+        rows = _readable_business_projections(
+            db, client_id=client_id, rows=rows, limit=20
         )
         pack.commitments.extend(rows)
         if rows: used_tables.append("commitments")
 
     # 7. risks
-    if inc("risks"):
+    if inc("risks") and not lineage_scope_requested:
         rows = _fetch_safe(db,
-            """SELECT id, title, description, severity, status
-               FROM risk_signals WHERE client_id = ? AND status = 'active'
-               ORDER BY severity DESC LIMIT 20""",
+            """SELECT id, title, description, severity, status,
+                      source_type AS _projection_source_type,
+                      source_id AS _projection_source_id
+               FROM risk_signals
+               WHERE client_id = ? AND status = 'active'
+                 AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
+               ORDER BY severity DESC, created_at DESC LIMIT 100""",
             (client_id,),
+        )
+        rows = _readable_business_projections(
+            db, client_id=client_id, rows=rows, limit=20
         )
         pack.risks.extend(rows)
         if rows: used_tables.append("risk_signals")
 
     # 8. clarifications (pending only)
-    if inc("clarifications"):
+    if inc("clarifications") and not lineage_scope_requested:
         rows = _fetch_safe(db,
-            """SELECT id, question, slot_key FROM clarification_records
+            """SELECT id, question, slot_key, producer_context_json, record_version
+               FROM clarification_records
                WHERE scope_type='client' AND scope_id=? AND status='pending'
                ORDER BY created_at DESC LIMIT 20""",
             (client_id,),
@@ -221,7 +505,7 @@ def build_company_brain_context(
         if rows: used_tables.append("clarification_records")
 
     # 9. external_evidence_cards (R3-M4)
-    if inc("external_evidence"):
+    if inc("external_evidence") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT id, title, summary, source_tier, relation_to_internal, confidence
                FROM external_evidence_cards WHERE client_id = ? AND status = 'active'
@@ -232,7 +516,7 @@ def build_company_brain_context(
         if rows: used_tables.append("external_evidence_cards")
 
     # 10. data_gaps (R3-M4)
-    if inc("data_gaps"):
+    if inc("data_gaps") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT id, gap_type, subject, internal_value, external_value, suggested_action
                FROM data_gaps WHERE client_id = ? AND status = 'open'
@@ -243,7 +527,7 @@ def build_company_brain_context(
         if rows: used_tables.append("data_gaps")
 
     # 11. method_cards (handbook_entries)
-    if inc("method_cards"):
+    if inc("method_cards") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT id, title, content FROM handbook_entries
                ORDER BY updated_at DESC LIMIT 10""", (),
@@ -252,7 +536,7 @@ def build_company_brain_context(
         if rows: used_tables.append("handbook_entries")
 
     # 12. approval_queue + agent_run_log (R2-A)
-    if inc("approvals"):
+    if inc("approvals") and not lineage_scope_requested:
         rows = _fetch_safe(db,
             """SELECT id, action_type, target_resource, payload_json, status
                FROM approval_queue WHERE client_id = ? AND status = 'pending'
@@ -278,6 +562,11 @@ def build_company_brain_context(
         "data_gaps": len(pack.data_gaps),
         "method_cards": len(pack.method_cards),
         "approvals_pending": len(pack.approvals),
+        "source_scope_applied": source_scope_requested,
+        "source_scope_size": len(normalized_source_ids),
+        "project_scope_applied": bool(project_id),
+        "organization_scope_applied": bool(organization_id),
+        "sandbox_scope_applied": bool(sandbox_id),
         "tables_used": len(used_tables),
         "evidence_types_count": sum(1 for n in [
             len(pack.authoritative_facts), len(pack.contracts), len(pack.files),

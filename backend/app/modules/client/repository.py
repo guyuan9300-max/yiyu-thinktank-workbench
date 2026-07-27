@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 import sqlite3
-import uuid
 from datetime import datetime, timezone
 from typing import Any, Protocol
+
+from app.services.lab_runtime_authority import authority_id
 
 from .types import (
     ClientCreatePayload,
@@ -139,7 +140,7 @@ class ClientRepository:
         if not payload.name.strip():
             raise ValueError("name 不能为空")
         timestamp = _now_iso()
-        client_id = f"client_{uuid.uuid4().hex[:10]}"
+        client_id = authority_id("client", random_length=10)
         self._db.execute(
             """
             INSERT INTO clients (

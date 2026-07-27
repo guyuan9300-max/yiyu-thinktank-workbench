@@ -269,6 +269,17 @@ def ensure_bot_schema(db: _DbLike) -> None:
             logger.warning("ensure_bot_schema failed for stmt: %s", exc)
 
 
+def require_bot_schema(db: _DbLike) -> None:
+    """只读校验机器人组织成员结构；业务入口不得现场建表或补字段."""
+
+    from app.services.runtime_schema_contracts import (
+        BOT_ORGANIZATION_MEMBERSHIP_SCHEMA,
+        require_runtime_schema_contract,
+    )
+
+    require_runtime_schema_contract(db, BOT_ORGANIZATION_MEMBERSHIP_SCHEMA)
+
+
 def upsert_synced_bot_from_cloud(
     db: _DbLike,
     *,
@@ -277,6 +288,7 @@ def upsert_synced_bot_from_cloud(
     handle: str,
     actor_id: str,
     organization_id: str = "",
+    created_by_user_id: str = "",
     department_id: str | None = None,
     department_name: str = "",
     description: str = "",
@@ -301,10 +313,12 @@ def upsert_synced_bot_from_cloud(
         if existing:
             conn.execute(
                 """UPDATE bot_members SET display_name=?, handle=?, actor_id=?, organization_id=?,
+                       created_by_user_id=?,
                        department_id=?, department_name=?, description=?, status=?,
                        origin='cloud', cloud_updated_at=?, synced_from_cloud_at=?, updated_at=?
                    WHERE id=?""",
-                (display_name, handle, actor_id, organization_id, department_id, department_name,
+                (display_name, handle, actor_id, organization_id, created_by_user_id,
+                 department_id, department_name,
                  description, status, cloud_updated_at, now, now, cloud_bot_id),
             )
         else:
@@ -314,10 +328,10 @@ def upsert_synced_bot_from_cloud(
                     department_id, department_name, description, status,
                     created_by_user_id, token_hash, token_salt, token_prefix, token_rotated_at,
                     origin, cloud_updated_at, synced_from_cloud_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'internal_ai_agent', ?, ?, ?, ?, '', '', '', '', NULL,
+                ) VALUES (?, ?, ?, ?, ?, 'internal_ai_agent', ?, ?, ?, ?, ?, '', '', '', NULL,
                           'cloud', ?, ?, ?, ?)""",
                 (cloud_bot_id, organization_id, display_name, handle, actor_id,
-                 department_id, department_name, description, status,
+                 department_id, department_name, description, status, created_by_user_id,
                  cloud_updated_at, now, now, now),
             )
         conn.execute("DELETE FROM bot_reporting_lines WHERE bot_member_id=?", (cloud_bot_id,))
@@ -1075,7 +1089,7 @@ def create_ai_task_plan(
                     decision_note=f"inline_authorization: {inline_authorization_text[:200]}",
                 )
         except Exception as exc:
-            logger.warning("enqueue_approval fail: %s", exc)
+            raise RuntimeError("AI 计划审批队列登记失败") from exc
 
     db.execute(
         """INSERT INTO ai_task_plans (
@@ -1147,6 +1161,24 @@ def decide_ai_task_plan(
         "reject":  ("rejected", "rejected"),
         "revise":  ("needs_revision", None),
     }[decision]
+    current_status = str(plan.get("status") or "")
+    if current_status != "pending_approval":
+        if current_status == new_status:
+            return {**plan, "_decision_applied": False}
+        raise ValueError(
+            f"AI 计划已处于 {current_status}，不能再改为 {new_status}"
+        )
+
+    approval_id = str(plan.get("approval_id") or "").strip()
+    if bool(plan.get("approval_required")) and not approval_id:
+        raise ValueError("AI 计划缺少审批队列权威行，已拒绝裁决")
+    if approval_decision and approval_id:
+        approval_row = db.fetchone(
+            "SELECT status FROM approval_queue WHERE id = ?",
+            (approval_id,),
+        )
+        if not approval_row or str(approval_row["status"] or "") != "pending":
+            raise ValueError("AI 计划与审批队列状态不一致，已拒绝裁决")
 
     prev_plan_json = None
     if decision == "revise" and modified_plan:
@@ -1191,23 +1223,28 @@ def decide_ai_task_plan(
         )
 
     # 同步 approval_queue
-    if approval_decision and plan.get("approval_id"):
-        try:
-            from app.services.agent_governance import decide_approval
-            decide_approval(
-                db, plan["approval_id"],
-                decision=approval_decision,  # type: ignore
-                decided_by=decided_by,
-                decision_note=f"AI plan {decision}: {feedback[:200]}",
-            )
-        except Exception as exc:
-            logger.warning("decide_approval sync fail: %s", exc)
+    if approval_decision and approval_id:
+        from app.services.agent_governance import decide_approval
+
+        if not decide_approval(
+            db, approval_id,
+            decision=approval_decision,  # type: ignore
+            decided_by=decided_by,
+            decision_note=f"AI plan {decision}: {feedback[:200]}",
+        ):
+            raise RuntimeError("审批队列裁决失败")
+        approval_after = db.fetchone(
+            "SELECT status FROM approval_queue WHERE id = ?",
+            (approval_id,),
+        )
+        if not approval_after or str(approval_after["status"] or "") != approval_decision:
+            raise RuntimeError("审批队列裁决未形成权威终态")
 
     # 返回最新 plan
     updated = db.fetchone(
         "SELECT * FROM ai_task_plans WHERE id = ?", (ai_task_plan_id,),
     )
-    return dict(updated) if updated else None
+    return ({**dict(updated), "_decision_applied": True} if updated else None)
 
 
 def list_ai_task_plans(

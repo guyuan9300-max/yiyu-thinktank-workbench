@@ -175,6 +175,18 @@ export function getTaskScheduleRange(task: TaskTimeInput): TaskScheduleRange | n
   return { start, end: addMinutes(start, durationFromTask(task)), hasExplicitEnd: false };
 }
 
+export function getTaskRescheduleDurationMinutes(task: TaskTimeInput) {
+  const range = getTaskScheduleRange(task);
+  if (range?.hasExplicitEnd) {
+    return Math.max(MIN_DURATION_MINUTES, Math.round((range.end.getTime() - range.start.getTime()) / 60_000));
+  }
+  return Math.max(
+    MIN_DURATION_MINUTES,
+    task.durationMinutes
+      ?? (range ? Math.round((range.end.getTime() - range.start.getTime()) / 60_000) : DEFAULT_DURATION_MINUTES),
+  );
+}
+
 export function getTaskExecutionDate(task: TaskTimeInput) {
   return getTaskScheduleRange(task)?.start || getTaskDeadline(task);
 }

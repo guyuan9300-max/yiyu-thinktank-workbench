@@ -3,7 +3,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Pencil,
+  FileText,
   Plus,
   Search,
   MoveVertical,
@@ -11,6 +11,17 @@ import {
 
 import type { Task } from '../../../shared/types';
 import { formatMonthTitle } from '../../../shared/calendar';
+import {
+  buildFiniteMonthWeekStarts,
+  formatCalendarDateKey,
+  getTaskCalendarVisualTokens,
+  parseLocalCalendarDateInput,
+  resolveCalendarScrollTop,
+  startOfMondayWeek,
+  type CalendarDisplayMode,
+  type CalendarNavigationRequest,
+  type CalendarNavigationSource,
+} from '../../../shared/taskCalendarPresentation';
 import { getChinaCalendarMarkers, type ChinaCalendarMarker } from '../../../shared/china-calendar';
 import { getTaskCalendarPlacement, getTaskScheduleRange } from '../../../shared/taskTime';
 import {
@@ -25,21 +36,22 @@ import {
   taskOverlapsCalendarWindow,
 } from '../../lib/taskTimeline';
 
-type CalendarDisplayMode = 'month' | 'week';
-
 type TaskCalendarViewProps = {
   tasks: Task[];
-  clientColorById?: Record<string, string>;
   currentUserId?: string | null;
+  scrollViewportRef: React.RefObject<HTMLDivElement | null>;
+  navigationRequest: CalendarNavigationRequest | null;
+  projectFilter?: React.ReactNode;
   calendarDisplayMode: CalendarDisplayMode;
   onSetCalendarDisplayMode: (mode: CalendarDisplayMode) => void;
   calendarDate: Date;
   selectedDate: Date;
   onSelectDate: (date: Date) => void;
   onShiftMonth: (delta: number) => void;
-  onAlignCalendarDate: (date: Date) => void;
+  onAlignCalendarDate: (date: Date, source?: CalendarNavigationSource) => void;
   onGoToToday: () => void;
   onOpenTaskEditor: (task?: Task, dueDate?: string, options?: { durationMinutes?: number }) => void;
+  onOpenTaskDetail?: (task: Task) => void;
   onCalendarNotice?: (kind: 'info' | 'error', message: string) => void;
   onToggleTaskStatus: (taskId: string, nextDone?: boolean) => Promise<void>;
   onRescheduleTask: (
@@ -73,7 +85,6 @@ const DAY_MINUTES = 24 * 60;
 const WEEK_MAX_VISIBLE_COLUMNS = 3; // 同时段最多可见 3 个任务卡,第 4 个起聚合 +N
 const WEEK_OVERLAP_INDENT_RATIO = 0.18; // indent 风格:每个后续重叠任务向右偏移 18%
 const WEEK_OVERLAP_INDENT_THRESHOLD = 2; // 重叠任务数 ≤ 2 时均分宽度,≥ 3 用 indent 风格
-const DEFAULT_UNLINKED_TASK_COLOR = '#5B7BFE';
 const LOCAL_DRAFT_NOTICE = '任务正在保存，稍后再调整时间。';
 
 // 月视图跨天连续条单车道高度(px)
@@ -223,35 +234,12 @@ function taskOrgSummary(task: Task) {
   return parts.join(' · ');
 }
 
-function isTransportItineraryTask(task: Task) {
-  const text = `${task.title || ''}\n${task.desc || ''}`.trim();
-  if (!text) return false;
-  return /(飞[\u4e00-\u9fff]{1,8}|飞去[\u4e00-\u9fff]{1,8}|飞往[\u4e00-\u9fff]{1,8}|航班|机票|火车去[\u4e00-\u9fff]{1,8}|高铁去[\u4e00-\u9fff]{1,8}|动车去[\u4e00-\u9fff]{1,8}|坐火车去[\u4e00-\u9fff]{1,8}|坐高铁去[\u4e00-\u9fff]{1,8}|乘火车去[\u4e00-\u9fff]{1,8}|乘高铁去[\u4e00-\u9fff]{1,8})/.test(text);
-}
-
-function calendarTaskAccentColor(task: Task, clientColorById?: Record<string, string>) {
-  if (isTransportItineraryTask(task)) return '#16A34A';
-  const normalizedClientId = (task.clientId || '').trim();
-  if (!normalizedClientId) return DEFAULT_UNLINKED_TASK_COLOR;
-  const clientColor = (clientColorById?.[normalizedClientId] || '').trim();
-  if (clientColor) return clientColor;
-  return DEFAULT_UNLINKED_TASK_COLOR;
-}
-
-function calendarChipStyle(task: Task, clientColorById?: Record<string, string>) {
-  if (task.status === 'done') {
-    return {
-      color: '#94A3B8',
-      backgroundColor: '#F8FAFC',
-      borderColor: '#E2E8F0',
-    };
-  }
-  const accentColor = calendarTaskAccentColor(task, clientColorById);
-  return {
-    color: accentColor,
-    backgroundColor: `${accentColor}14`,
-    borderColor: `${accentColor}22`,
-  };
+function calendarChipStyle(task: Task, overdue: boolean) {
+  return getTaskCalendarVisualTokens({
+    priority: task.priority,
+    completed: task.status === 'done',
+    overdue,
+  });
 }
 
 function calendarMarkerClassName(marker: ChinaCalendarMarker) {
@@ -358,8 +346,10 @@ function buildWeekTaskDisplayItems(items: TimedWeekTask[]) {
 
 export function TaskCalendarView({
   tasks,
-  clientColorById,
   currentUserId: _currentUserId,
+  scrollViewportRef,
+  navigationRequest,
+  projectFilter,
   calendarDisplayMode,
   onSetCalendarDisplayMode,
   calendarDate,
@@ -369,6 +359,7 @@ export function TaskCalendarView({
   onAlignCalendarDate,
   onGoToToday,
   onOpenTaskEditor,
+  onOpenTaskDetail,
   onCalendarNotice,
   onToggleTaskStatus,
   onRescheduleTask,
@@ -379,13 +370,26 @@ export function TaskCalendarView({
   showCollaborativeTasks,
   onToggleCollaborativeTasks,
 }: TaskCalendarViewProps) {
+  const calendarRootRef = useRef<HTMLDivElement | null>(null);
+  const stickyHeaderRef = useRef<HTMLDivElement | null>(null);
   const [isJumpPickerOpen, setIsJumpPickerOpen] = useState(false);
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [dragTargetDay, setDragTargetDay] = useState<number | null>(null);
   const [dragTargetMinute, setDragTargetMinute] = useState<number | null>(null);
   // 5/26 加: +N 聚合 popover 展开. 同时段超过 3 个任务时, 点 +N 弹出 dropdown 列出隐藏任务
-  // 之前只 toast 一行不能点单个, 现在点这个 popover 里的每个任务可直接打开 editor
+  // 之前只 toast 一行不能点单个, 现在点这个 popover 里的每个任务可直接打开统一详情侧栏
   const [expandedAggregateKey, setExpandedAggregateKey] = useState<string | null>(null);
+  const openExistingTask = useCallback((task: Task) => {
+    if (isLocalDraftTaskId(task.id)) {
+      onCalendarNotice?.('info', LOCAL_DRAFT_NOTICE);
+      return;
+    }
+    if (onOpenTaskDetail) {
+      onOpenTaskDetail(task);
+      return;
+    }
+    onOpenTaskEditor(task);
+  }, [onCalendarNotice, onOpenTaskDetail, onOpenTaskEditor]);
   useEffect(() => {
     if (!expandedAggregateKey) return;
     const handleOutsideClick = (event: MouseEvent) => {
@@ -481,47 +485,35 @@ export function TaskCalendarView({
   }, []);
   const taskDateForCalendar = resolveTaskCalendarDate;
 
-  // 月视图打开时，让"今天"滚动到视口上 1/3 位置（过去 1/3 + 未来 2/3）。
-  // 只在 calendarDisplayMode 切换到 'month' 时触发，用户主动切月份不打扰。
-  const prevDisplayModeRef = useRef<CalendarDisplayMode | null>(null);
+  // 所有入口统一消费显式导航请求。只查询本日历根节点，不猜测滚动祖先。
   useEffect(() => {
-    const prev = prevDisplayModeRef.current;
-    prevDisplayModeRef.current = calendarDisplayMode;
-    if (calendarDisplayMode !== 'month') return;
-    // 从 week 或首次 mount 进入 month → 触发滚动
-    if (prev === 'month') return;
-    // 仅当查看的是今天所在月时才滚（用户翻到别的月不要跳回）
-    if (
-      calendarDate.getFullYear() !== today.getFullYear() ||
-      calendarDate.getMonth() !== today.getMonth()
-    ) return;
-
-    const todayStr = formatDateInputValue(today);
+    if (!navigationRequest || navigationRequest.targetMode !== 'month' || calendarDisplayMode !== 'month') return;
+    const targetDate = parseLocalCalendarDateInput(navigationRequest.targetDateKey);
+    if (!targetDate) return;
     const align = () => {
-      const todayEl = document.querySelector(`[data-day-drop="${todayStr}"]`) as HTMLElement | null;
-      if (!todayEl) return;
-      // 找最近的可滚动祖先
-      let scrollable: HTMLElement | null = todayEl.parentElement;
-      while (scrollable && scrollable !== document.body) {
-        const style = getComputedStyle(scrollable);
-        if (/(auto|scroll)/.test(style.overflowY) && scrollable.scrollHeight > scrollable.clientHeight) {
-          break;
-        }
-        scrollable = scrollable.parentElement;
-      }
-      if (!scrollable || scrollable === document.body) return;
-      const scrollableRect = scrollable.getBoundingClientRect();
-      const todayRect = todayEl.getBoundingClientRect();
-      const offsetFromTop = todayRect.top - scrollableRect.top;
-      const targetOffset = scrollableRect.height * (1 / 3);
-      scrollable.scrollBy({
-        top: offsetFromTop - targetOffset,
-        behavior: 'smooth',
+      const viewport = scrollViewportRef.current;
+      const root = calendarRootRef.current;
+      if (!viewport || !root) return;
+      const weekKey = formatCalendarDateKey(startOfMondayWeek(targetDate));
+      const row = root.querySelector<HTMLElement>(`[data-calendar-week-start="${weekKey}"]`);
+      if (!row) return;
+      const viewportRect = viewport.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      viewport.scrollTo({
+        top: resolveCalendarScrollTop({
+          currentScrollTop: viewport.scrollTop,
+          viewportHeight: viewport.clientHeight,
+          stickyHeaderHeight: stickyHeaderRef.current?.offsetHeight || 0,
+          targetTop: rowRect.top - viewportRect.top,
+          targetHeight: rowRect.height,
+          maxScrollTop: viewport.scrollHeight - viewport.clientHeight,
+        }),
+        behavior: navigationRequest.behavior,
       });
     };
-    // 等两帧确保月视图布局完成
-    requestAnimationFrame(() => requestAnimationFrame(align));
-  }, [calendarDisplayMode, calendarDate, today]);
+    const frame = requestAnimationFrame(align);
+    return () => cancelAnimationFrame(frame);
+  }, [calendarDisplayMode, navigationRequest, scrollViewportRef]);
   const visibleTasks = useMemo(
     () => tasks.filter((task) => {
       if (task.status === 'rejected') return false;
@@ -577,20 +569,7 @@ export function TaskCalendarView({
   }, [activeMonthDate, visibleTasks]);
 
   const monthTimelineWeeks = useMemo(() => {
-    const firstRenderedMonth = new Date(calendarDate.getFullYear(), calendarDate.getMonth(), 1);
-    const rangeStart = startOfWeek(firstRenderedMonth);
-    const lastRenderedDay = new Date(firstRenderedMonth.getFullYear(), firstRenderedMonth.getMonth() + 1, 0);
-    const rangeEnd = addDays(lastRenderedDay, 6 - ((lastRenderedDay.getDay() + 6) % 7));
-    const weeks: Array<{
-      key: string;
-      days: Array<{
-        date: Date;
-        dayTasks: Task[];
-      }>;
-    }> = [];
-    for (let cursor = rangeStart; cursor.getTime() <= rangeEnd.getTime(); cursor = addDays(cursor, 7)) {
-      const weekStart = cursor;
-      weeks.push({
+    return buildFiniteMonthWeekStarts(calendarDate).map((weekStart) => ({
         key: formatDateInputValue(weekStart),
         days: Array.from({ length: 7 }, (_, index) => {
           const date = addDays(weekStart, index);
@@ -599,9 +578,7 @@ export function TaskCalendarView({
             dayTasks: monthTasksByDateKey.get(formatDateInputValue(date)) || [],
           };
         }),
-      });
-    }
-    return weeks;
+      }));
   }, [calendarDate, monthTasksByDateKey]);
 
   // 月视图跨天"连续条"布局：按周行给每个跨天任务分配车道(lane)，并算出每个日格在每条车道上的渲染片段。
@@ -928,10 +905,10 @@ export function TaskCalendarView({
   }, [isTaskOverdue, today, visibleWeekPage]);
 
   const handleDateJump = (value: string) => {
-    const nextDate = new Date(value);
-    if (Number.isNaN(nextDate.getTime())) return;
+    const nextDate = parseLocalCalendarDateInput(value);
+    if (!nextDate) return;
     onSelectDate(nextDate);
-    onAlignCalendarDate(nextDate);
+    onAlignCalendarDate(nextDate, 'datePicker');
     setIsJumpPickerOpen(false);
   };
 
@@ -939,7 +916,7 @@ export function TaskCalendarView({
     if (calendarDisplayMode === 'week') {
       const nextDate = addDays(selectedDate, delta * 7);
       onSelectDate(nextDate);
-      onAlignCalendarDate(nextDate);
+      onAlignCalendarDate(nextDate, 'monthArrow');
       return;
     }
     onShiftMonth(delta);
@@ -952,7 +929,7 @@ export function TaskCalendarView({
     }
     onSelectDate(date);
     if (date.getFullYear() !== calendarDate.getFullYear() || date.getMonth() !== calendarDate.getMonth()) {
-      onAlignCalendarDate(date);
+      onAlignCalendarDate(date, 'adjacentDay');
     }
   };
 
@@ -1312,8 +1289,13 @@ export function TaskCalendarView({
   const periodTitle = calendarDisplayMode === 'week' ? visibleWeekPage.title : formatMonthTitle(activeMonthDate);
 
   return (
-    <div className="w-full min-w-0 grid grid-cols-1 gap-6 items-start transition-all xl:grid-cols-[minmax(0,1fr)]">
-      <div className="min-w-0 w-full bg-white border border-gray-100 rounded-2xl overflow-hidden">
+    <div ref={calendarRootRef} className="w-full min-w-0 grid grid-cols-1 gap-6 items-start transition-all xl:grid-cols-[minmax(0,1fr)]">
+      <div className="min-w-0 w-full bg-white border border-gray-100 rounded-2xl overflow-visible">
+        <div
+          ref={stickyHeaderRef}
+          data-calendar-sticky-header="true"
+          className="sticky top-0 z-30 rounded-t-2xl bg-white/95 shadow-[0_1px_0_rgba(229,231,235,0.9)] backdrop-blur"
+        >
         <div className="flex flex-col gap-3 px-5 lg:px-6 py-5 border-b border-gray-100">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
             <div className="space-y-3">
@@ -1324,7 +1306,10 @@ export function TaskCalendarView({
                       key={mode}
                       type="button"
                       className={`rounded px-3 py-1 text-[11px] font-medium uppercase tracking-[0.14em] transition-colors ${calendarDisplayMode === mode ? 'bg-[#5B7BFE]/10 text-[#3652c9]' : 'text-gray-500 hover:text-gray-800'}`}
-                      onClick={() => onSetCalendarDisplayMode(mode)}
+                      onClick={() => {
+                        if (mode === calendarDisplayMode) return;
+                        onSetCalendarDisplayMode(mode);
+                      }}
                     >
                       {mode === 'month' ? '月' : '周'}
                     </button>
@@ -1368,6 +1353,7 @@ export function TaskCalendarView({
               <div className="relative flex items-center gap-1.5">
               <button
                 type="button"
+                aria-label={calendarDisplayMode === 'week' ? '上一周' : '上个月'}
                 className="h-9 w-9 rounded-md text-gray-500 ring-1 ring-inset ring-gray-200 hover:text-[#5B7BFE] hover:ring-[#5B7BFE]/30 transition-colors"
                 onClick={() => handleShiftPeriod(-1)}
               >
@@ -1394,6 +1380,7 @@ export function TaskCalendarView({
               </button>
               <button
                 type="button"
+                aria-label={calendarDisplayMode === 'week' ? '下一周' : '下个月'}
                 className="h-9 w-9 rounded-md text-gray-500 ring-1 ring-inset ring-gray-200 hover:text-[#5B7BFE] hover:ring-[#5B7BFE]/30 transition-colors"
                 onClick={() => handleShiftPeriod(1)}
               >
@@ -1427,17 +1414,30 @@ export function TaskCalendarView({
 
         </div>
 
+        {projectFilter && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 bg-[#FCFCFA] px-5 py-3 lg:px-6">
+            <div>
+              <p className="text-[12px] font-medium text-gray-700">项目范围</p>
+              <p className="mt-0.5 text-[11px] text-gray-400">与任务列表共用同一筛选。</p>
+            </div>
+            {projectFilter}
+          </div>
+        )}
+
+        {calendarDisplayMode === 'month' && (
+          <div className="grid grid-cols-7 px-5 py-3 text-center text-[10px] font-semibold uppercase tracking-[0.18em] text-gray-400 lg:px-6">
+            {['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map((day) => (
+              <div key={day}>{day}</div>
+            ))}
+          </div>
+        )}
+        </div>
+
         {calendarDisplayMode === 'month' ? (
           <>
-            <div className="grid grid-cols-7 text-center text-[10px] font-semibold uppercase tracking-[0.18em] text-gray-400 px-5 lg:px-6 pt-5 pb-3">
-              {['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map((day) => (
-                <div key={day}>{day}</div>
-              ))}
-            </div>
-
-            <div>
+            <div className="overflow-hidden rounded-b-2xl">
               {monthTimelineWeeks.map((week) => (
-                <div key={week.key} className="grid w-full grid-cols-7">
+                <div key={week.key} data-calendar-week-start={week.key} className="grid w-full grid-cols-7">
                   {week.days.map(({ date: cellDate, dayTasks }) => {
                     const isActiveSelection = isSameDay(cellDate, selectedDate);
                     const isToday = isSameDay(cellDate, today);
@@ -1488,7 +1488,9 @@ export function TaskCalendarView({
                         }}
                         data-calendar-date={formatDateInputValue(cellDate)}
                         data-day-drop={formatDateInputValue(cellDate)}
-                        className={`relative min-h-[146px] rounded-none border-r border-b border-gray-100 bg-transparent p-2.5 text-left align-top outline-none transition-colors focus:outline-none focus-visible:outline-none cursor-pointer hover:bg-slate-50 ${
+                        className={`relative min-h-[146px] rounded-none border-r border-b border-gray-100 p-2.5 text-left align-top outline-none transition-colors focus:outline-none focus-visible:outline-none cursor-pointer hover:bg-slate-50 ${
+                          cellDate.getMonth() === calendarDate.getMonth() ? 'bg-transparent' : 'bg-slate-50/70 text-gray-400'
+                        } ${
                           isActiveSelection ? 'bg-blue-50/40' : ''
                         } ${
                           dragTargetDay === cellDate.getTime() ? 'bg-blue-100 ring-2 ring-inset ring-[#5B7BFE]/40' : ''
@@ -1529,7 +1531,10 @@ export function TaskCalendarView({
                               if (!slot) {
                                 return <div key={`barspace-${lane}`} style={{ height: MONTH_MULTIDAY_BAR_HEIGHT }} aria-hidden="true" />;
                               }
-                              const barStyle = calendarChipStyle(slot.task, clientColorById);
+                              const barStyle = calendarChipStyle(
+                                slot.task,
+                                isTaskOverdue(slot.task, today) && slot.task.status !== 'done',
+                              );
                               return (
                                 <div
                                   key={`bar-${lane}-${slot.task.id}`}
@@ -1569,7 +1574,7 @@ export function TaskCalendarView({
                                         onCalendarNotice?.('info', LOCAL_DRAFT_NOTICE);
                                         return;
                                       }
-                                      onOpenTaskEditor(slot.task);
+                                      openExistingTask(slot.task);
                                     }}
                                     onKeyDown={(event) => {
                                       event.stopPropagation();
@@ -1579,7 +1584,7 @@ export function TaskCalendarView({
                                           onCalendarNotice?.('info', LOCAL_DRAFT_NOTICE);
                                           return;
                                         }
-                                        onOpenTaskEditor(slot.task);
+                                        openExistingTask(slot.task);
                                       }
                                     }}
                                     className={`flex h-full items-center gap-0.5 overflow-hidden whitespace-nowrap border-y px-2 text-[11px] font-semibold leading-none ${isLocalDraftTaskId(slot.task.id) ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'} ${draggingTaskId === slot.task.id ? 'opacity-50' : ''} ${slot.roundLeft ? 'rounded-l-md border-l' : ''} ${slot.roundRight ? 'rounded-r-md border-r' : ''}`}
@@ -1691,11 +1696,14 @@ export function TaskCalendarView({
                                   } ${
                                     task.priority === 'high' && task.status !== 'done' ? 'border-l-[3px]' : ''
                                   }`}
-                                  style={calendarChipStyle(task, clientColorById)}
+                                  style={calendarChipStyle(
+                                    task,
+                                    isTaskOverdue(task, today) && task.status !== 'done',
+                                  )}
                                   title={`${timePrefix}${task.title}${taskOrgSummary(task) ? ` · ${taskOrgSummary(task)}` : ''}`}
                                   onClick={(event) => {
                                     event.stopPropagation();
-                                    handleDaySelect(cellDate);
+                                    openExistingTask(task);
                                   }}
                                 >
                                   <button
@@ -1731,12 +1739,12 @@ export function TaskCalendarView({
                                     }}
                                     onClick={(event) => {
                                       event.stopPropagation();
-                                      onOpenTaskEditor(task);
+                                      openExistingTask(task);
                                     }}
-                                    title={`编辑 ${task.title}`}
-                                    aria-label={`编辑 ${task.title}`}
+                                    title={`查看详情：${task.title}`}
+                                    aria-label={`查看详情 ${task.title}`}
                                   >
-                                    <Pencil size={9} strokeWidth={2.5} />
+                                    <FileText size={9} strokeWidth={2.5} />
                                   </button>
                                   <span className="flex items-center gap-0.5 overflow-hidden whitespace-nowrap pl-5 pr-1">
                                     {/* 5/26 ⑯: 跨天任务首尾箭头 — 用户能立刻识别"这个任务是跨多天的, 这是端点之一" */}
@@ -1947,17 +1955,17 @@ export function TaskCalendarView({
                                 }}
                                 onClick={(event) => {
                                   event.stopPropagation();
-                                  onOpenTaskEditor(task);
+                                  openExistingTask(task);
                                 }}
                                 onKeyDown={(event) => {
                                   if (event.key === 'Enter' || event.key === ' ') {
                                     event.preventDefault();
-                                    onOpenTaskEditor(task);
+                                    openExistingTask(task);
                                   }
                                 }}
                                 className={`shrink-0 rounded-lg border px-2 py-1 text-[11px] font-semibold leading-4 line-clamp-1 transition ${isTaskLocalDraft ? 'cursor-default opacity-60' : 'cursor-grab active:cursor-grabbing hover:shadow-sm'} ${isDone ? 'border-slate-200 bg-slate-50 text-slate-400 line-through' : 'border-amber-200 bg-white text-amber-900 hover:border-amber-300'} ${draggingTaskId === task.id ? 'opacity-50' : ''}`}
-                                title={`未安排时间：${task.title}\n— 拖到下方时间格即可分配时间\n— 点击进入编辑器`}
-                                aria-label={`未安排任务 ${task.title}：拖到时间格分配时间，或点击编辑`}
+                                title={`未安排时间：${task.title}\n— 拖到下方时间格即可分配时间\n— 点击查看详情`}
+                                aria-label={`未安排任务 ${task.title}：拖到时间格分配时间，或点击查看详情`}
                               >
                                 {task.title}
                               </div>
@@ -2217,7 +2225,7 @@ export function TaskCalendarView({
                                             onClick={(event) => {
                                               event.stopPropagation();
                                               setExpandedAggregateKey(null);
-                                              onOpenTaskEditor(hiddenItem.task);
+                                              openExistingTask(hiddenItem.task);
                                             }}
                                           >
                                             <div className="text-[10px] text-gray-400 tabular-nums">{hiddenItem.timeLabel}</div>
@@ -2241,7 +2249,10 @@ export function TaskCalendarView({
                               const effectiveTimeLabel = `${formatMinuteOfDay(effectiveStart)}-${formatMinuteOfDay(effectiveEndMinute)}`;
                               const top = (effectiveStart / DAY_TIMELINE_SLOT_MINUTES) * DAY_TIMELINE_SLOT_HEIGHT;
                               const height = Math.max(40, ((effectiveEndMinute - effectiveStart) / DAY_TIMELINE_SLOT_MINUTES) * DAY_TIMELINE_SLOT_HEIGHT - 4);
-                              const chipStyle = calendarChipStyle(task, clientColorById);
+                              const chipStyle = calendarChipStyle(
+                                task,
+                                isTaskOverdue(task, today) && task.status !== 'done',
+                              );
                               const isResizing = resizingTaskId === task.id;
                               const isTaskLocalDraft = isLocalDraftTaskId(task.id);
                               return (
@@ -2292,15 +2303,16 @@ export function TaskCalendarView({
                                     }
                                     dragDropHandledRef.current = false;
                                   }}
-                                  className={`group absolute rounded-md px-2.5 py-1.5 pb-2.5 text-left overflow-hidden transition-[box-shadow,opacity,background-color,border-color] duration-150 ${isTaskLocalDraft ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'} ${isResizing ? 'cursor-ns-resize ring-2 ring-[#5B7BFE]/30' : draggingTaskId === task.id ? 'opacity-30' : ''} hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]`}
+                                  className={`group absolute rounded-md border px-2.5 py-1.5 pb-2.5 text-left overflow-hidden transition-[box-shadow,opacity,background-color,border-color] duration-150 ${isTaskLocalDraft ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'} ${isResizing ? 'cursor-ns-resize ring-2 ring-[#5B7BFE]/30' : draggingTaskId === task.id ? 'opacity-30' : ''} hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]`}
                                   style={{
                                     top: `${top + 2}px`,
                                     left,
                                     width,
                                     minHeight: `${height}px`,
-                                    color: task.status === 'done' ? '#94A3B8' : chipStyle.color,
-                                    backgroundColor: task.status === 'done' ? '#F8FAFC' : `${chipStyle.color}0F`,
-                                    boxShadow: `inset 3px 0 0 0 ${task.status === 'done' ? '#CBD5E1' : chipStyle.color}`,
+                                    color: chipStyle.color,
+                                    backgroundColor: chipStyle.backgroundColor,
+                                    borderColor: chipStyle.borderColor,
+                                    boxShadow: `inset 3px 0 0 0 ${chipStyle.borderColor}`,
                                     zIndex: draggingTaskId === task.id || isResizing ? 50 : overlapZIndex,
                                   }}
                                   onMouseDown={(event) => {
@@ -2309,11 +2321,11 @@ export function TaskCalendarView({
                                   onClick={(event) => {
                                     // 5/26 修: 之前 onClick 调 handleWeekTaskSelect (空函数),
                                     // 点任务卡身体没反应; 月视图直接点卡能开, 周视图退化.
-                                    // 改为点身体直接打开 task editor (跟月视图一致)
+                                    // 改为点身体打开同一套任务详情侧栏（跟月视图一致）。
                                     event.preventDefault();
                                     event.stopPropagation();
                                     if (draggingTaskId === task.id || resizingTaskId === task.id) return;
-                                    onOpenTaskEditor(task);
+                                    openExistingTask(task);
                                   }}
                                   title={`${effectiveTimeLabel} ${task.title}`}
                                   aria-label={`${effectiveTimeLabel} ${task.title}`}
@@ -2352,12 +2364,12 @@ export function TaskCalendarView({
                                       }}
                                       onClick={(event) => {
                                         event.stopPropagation();
-                                        onOpenTaskEditor(task);
+                                        openExistingTask(task);
                                       }}
-                                      title={`编辑 ${task.title}`}
-                                      aria-label={`编辑 ${task.title}`}
+                                      title={`查看详情：${task.title}`}
+                                      aria-label={`查看详情 ${task.title}`}
                                     >
-                                      <Pencil size={9} strokeWidth={2.5} />
+                                      <FileText size={9} strokeWidth={2.5} />
                                     </button>
                                   </div>
                                   {/* 5/26 ⑨: 顶部 resize 区 (新增) — 拖顶部改 startMinute, end 不变 */}

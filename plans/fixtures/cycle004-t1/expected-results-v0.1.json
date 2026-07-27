@@ -1,0 +1,42 @@
+{
+  "schema_version": "CYCLE004-T1-EXPECTED-v0.1",
+  "scope": {
+    "organization_id": "org_cycle004_t1",
+    "sandbox_id": "sbx_cycle004_t1",
+    "client_id": "client_cycle004_t1",
+    "project_id": "project_cycle004_t1",
+    "event_line_id": "eventline_cycle004_t1"
+  },
+  "document_family_id": "docfamily_cycle004_t1",
+  "raw_file_name": "项目简报.md",
+  "version_1": {
+    "facts": {
+      "owner_id": "person_cycle004_lin_qing_a",
+      "budget_cny": 120000,
+      "deadline": "2026-08-15",
+      "school_count": 3
+    },
+    "after_activation": "active_queryable",
+    "after_revoke": "revoked_not_queryable",
+    "after_restore": "active_queryable"
+  },
+  "version_2": {
+    "predecessor": "version_1",
+    "facts": {
+      "owner_id": "person_cycle004_lin_qing_a",
+      "budget_cny": 135000,
+      "deadline": "2026-08-22",
+      "school_count": 4
+    },
+    "after_activation": "current_active_queryable",
+    "version_1_after_upgrade": "superseded_not_queryable_as_current"
+  },
+  "negative_assertions": [
+    "client_cycle004_t1 must never retrieve budget 990000",
+    "client_cycle004_t1 must never resolve person_cycle004_lin_qing_b",
+    "revoked source text and citations must be withdrawn",
+    "ready_empty or dedup_skipped must never be reported as imported_count=1",
+    "same request replay must not create a second document version",
+    "project_id and event_line_id must remain different typed stable IDs"
+  ]
+}

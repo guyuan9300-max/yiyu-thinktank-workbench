@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 2,
+  "kind": "yiyu.cycle004-run004-frontend-chain-manifest.v2",
+  "runId": "cycle004-run004",
+  "chainId": "CHAIN-P0-DOC-QA-001",
+  "evidenceTier": "T1_SYNTHETIC_DISPOSABLE_ONLY",
+  "executionPolicy": {
+    "trustedPermitRequired": true,
+    "remoteWrites": false,
+    "externalModels": false,
+    "failFast": true,
+    "laterStagesBlockedAfterFailure": true,
+    "runtimePassWithoutExecutionForbidden": true
+  },
+  "identityContract": {
+    "fixtureMayDeclare": ["fileName", "contentSha256"],
+    "fixtureMustNotDeclare": ["documentId", "evidenceId", "sourceId", "versionFamilyId"],
+    "runtimeAuthorityFields": ["documentId", "evidenceId", "sourceId", "versionFamilyId"],
+    "captureSource": "SERVER_AUTHORITATIVE_STAGE_RECEIPT_ONLY",
+    "sameFileNameAcrossVersions": true,
+    "v2ContentHashMustDiffer": true,
+    "restoredV1MustReuseAuthorityIds": true,
+    "restoredV1LifecycleVersionMustIncrease": true,
+    "v2MustUseNewDocumentEvidenceSourceIds": true,
+    "v2MustReuseVersionFamilyId": true,
+    "v2PredecessorMustBeV1": true
+  },
+  "stageReceiptContract": {
+    "required": ["screenshotReceipt", "traceReceipt", "apiReceipt", "authorityReceipt", "databaseBeforeReceipt", "databaseAfterReceipt", "assertions"],
+    "authorityReceiptKind": "yiyu.docqa-stage-authority-receipt.v2",
+    "serverAuthoritativeRequired": true,
+    "statusEnum": ["NOT_STARTED", "RUNNING", "PASS", "FAIL", "BLOCKED"],
+    "eachStageHasIndependentBoundary": true,
+    "eachStageHasQueryOnlyDatabaseBeforeAfter": true,
+    "databaseSnapshotsBoundToSameServerRequestId": true,
+    "immediatePredecessorPassRequired": true
+  },
+  "locatorTemplates": {
+    "client_row_testid": "workspace-client-row-${clientId}",
+    "tools_tab_testid": "workspace-tab-tools-${clientId}",
+    "setup_document_import_trigger_testid": "workspace-setup-document-import-trigger-${clientId}",
+    "setup_continue_testid": "workspace-setup-continue-${clientId}",
+    "document_import_trigger_testid": "workspace-document-import-trigger-${clientId}",
+    "document_card_testid": "workspace-document-card-${documentId}",
+    "document_attach_testid": "workspace-document-attach-${documentId}",
+    "document_open_original_testid": "workspace-document-open-original-${documentId}",
+    "document_delete_testid": "workspace-document-delete-${documentId}",
+    "delete_confirm_testid": "workspace-delete-confirm-${documentId}",
+    "chat_input_testid": "workspace-chat-input-${clientId}",
+    "chat_send_testid": "workspace-chat-send-${clientId}",
+    "answer_message_testid": "workspace-message-${messageId}",
+    "citation_card_testid": "workspace-citation-${messageId}-${evidenceId}",
+    "citation_open_testid": "workspace-citation-open-${messageId}-${evidenceId}",
+    "document_trash_open_testid": "client-document-trash-open",
+    "document_restore_testid": "client-document-trash-restore-${documentId}"
+  },
+  "locatorSurfaces": {
+    "setup_document_import_trigger_testid": "CLIENT_PROJECT_SETUP_ONLY",
+    "setup_continue_testid": "CLIENT_PROJECT_SETUP_ONLY",
+    "tools_tab_testid": "CLIENT_WORKSPACE_ONLY",
+    "document_import_trigger_testid": "CLIENT_WORKSPACE_TOOLS_ONLY",
+    "document_trash_open_testid": "CLIENT_WORKSPACE_DOCUMENTS_ONLY",
+    "document_restore_testid": "CLIENT_WORKSPACE_TRASH_ONLY"
+  },
+  "stages": [
+    {"ordinal": 1, "stageId": "DOCQA-LC-S01-OPEN-CLIENT", "nameZh": "打开隔离客户", "timeoutMs": 20000, "requiredLocatorFields": ["client_row_testid"], "documentRole": "NONE", "receiptKind": "CLIENT_OPEN"},
+    {"ordinal": 2, "stageId": "DOCQA-LC-S02-IMPORT-V1", "nameZh": "前台提交V1导入", "timeoutMs": 30000, "requiredLocatorFields": ["setup_document_import_trigger_testid", "setup_continue_testid"], "documentRole": "NONE", "receiptKind": "IMPORT_V1_COMMAND"},
+    {"ordinal": 3, "stageId": "DOCQA-LC-S03-WAIT-V1-ACTIVE", "nameZh": "等待V1权威激活并动态捕获编号", "timeoutMs": 120000, "requiredLocatorFields": ["document_card_testid"], "documentRole": "V1", "receiptKind": "V1_ACTIVATION"},
+    {"ordinal": 4, "stageId": "DOCQA-LC-S04-OPEN-V1-ORIGINAL", "nameZh": "打开V1原文", "timeoutMs": 30000, "requiredLocatorFields": ["document_open_original_testid"], "documentRole": "V1", "receiptKind": "V1_ORIGINAL_OPEN"},
+    {"ordinal": 5, "stageId": "DOCQA-LC-S05-ATTACH-V1", "nameZh": "将V1加入对话引用", "timeoutMs": 20000, "requiredLocatorFields": ["document_attach_testid"], "documentRole": "V1", "receiptKind": "V1_ATTACH"},
+    {"ordinal": 6, "stageId": "DOCQA-LC-S06-SEND-V1-QUESTION", "nameZh": "发送V1问题", "timeoutMs": 30000, "requiredLocatorFields": ["chat_input_testid", "chat_send_testid"], "documentRole": "V1", "receiptKind": "V1_QUESTION"},
+    {"ordinal": 7, "stageId": "DOCQA-LC-S07-VERIFY-V1-ANSWER", "nameZh": "验证V1回答并捕获回答编号", "timeoutMs": 120000, "requiredLocatorFields": ["answer_message_testid"], "documentRole": "V1", "receiptKind": "V1_ANSWER"},
+    {"ordinal": 8, "stageId": "DOCQA-LC-S08-OPEN-V1-CITATION", "nameZh": "打开V1引用", "timeoutMs": 30000, "requiredLocatorFields": ["citation_card_testid", "citation_open_testid"], "documentRole": "V1", "receiptKind": "V1_CITATION_OPEN"},
+    {"ordinal": 9, "stageId": "DOCQA-LC-S09-REQUEST-V1-REVOKE", "nameZh": "请求撤销V1", "timeoutMs": 20000, "requiredLocatorFields": ["document_delete_testid"], "documentRole": "V1", "receiptKind": "V1_REVOKE_REQUEST"},
+    {"ordinal": 10, "stageId": "DOCQA-LC-S10-CONFIRM-V1-REVOKE", "nameZh": "确认撤销V1并捕获命令回执", "timeoutMs": 30000, "requiredLocatorFields": ["delete_confirm_testid"], "documentRole": "V1_REVOKED", "receiptKind": "V1_REVOKE_COMMAND"},
+    {"ordinal": 11, "stageId": "DOCQA-LC-S11-VERIFY-OLD-CITATION-DISABLED", "nameZh": "验证旧引用失效并显示原因", "timeoutMs": 30000, "requiredLocatorFields": ["citation_card_testid", "citation_open_testid"], "documentRole": "V1_REVOKED", "receiptKind": "V1_REVOKED_CITATION"},
+    {"ordinal": 12, "stageId": "DOCQA-LC-S12-OPEN-TRASH-AND-LOCATE-V1", "nameZh": "打开垃圾箱并定位V1", "timeoutMs": 30000, "requiredLocatorFields": ["document_trash_open_testid", "document_restore_testid"], "documentRole": "V1_REVOKED", "receiptKind": "V1_TRASH_LOCATE"},
+    {"ordinal": 13, "stageId": "DOCQA-LC-S13-RESTORE-V1", "nameZh": "提交V1恢复命令", "timeoutMs": 30000, "requiredLocatorFields": ["document_restore_testid"], "documentRole": "V1_REVOKED", "receiptKind": "V1_RESTORE_COMMAND"},
+    {"ordinal": 14, "stageId": "DOCQA-LC-S14-WAIT-RESTORED-V1-ACTIVE", "nameZh": "等待V1恢复激活并验证编号复用", "timeoutMs": 120000, "requiredLocatorFields": ["document_card_testid"], "documentRole": "V1_RESTORED", "receiptKind": "V1_RESTORED_ACTIVATION"},
+    {"ordinal": 15, "stageId": "DOCQA-LC-S15-ATTACH-RESTORED-V1", "nameZh": "将恢复后的V1加入引用", "timeoutMs": 20000, "requiredLocatorFields": ["document_attach_testid"], "documentRole": "V1_RESTORED", "receiptKind": "V1_RESTORED_ATTACH"},
+    {"ordinal": 16, "stageId": "DOCQA-LC-S16-SEND-RESTORED-V1-QUESTION", "nameZh": "发送恢复后V1问题", "timeoutMs": 30000, "requiredLocatorFields": ["chat_input_testid", "chat_send_testid"], "documentRole": "V1_RESTORED", "receiptKind": "V1_RESTORED_QUESTION"},
+    {"ordinal": 17, "stageId": "DOCQA-LC-S17-VERIFY-RESTORED-V1-ANSWER", "nameZh": "验证恢复后V1回答", "timeoutMs": 120000, "requiredLocatorFields": ["answer_message_testid"], "documentRole": "V1_RESTORED", "receiptKind": "V1_RESTORED_ANSWER"},
+    {"ordinal": 18, "stageId": "DOCQA-LC-S18-OPEN-RESTORED-V1-CITATION", "nameZh": "打开恢复后V1引用", "timeoutMs": 30000, "requiredLocatorFields": ["citation_card_testid", "citation_open_testid"], "documentRole": "V1_RESTORED", "receiptKind": "V1_RESTORED_CITATION_OPEN"},
+    {"ordinal": 19, "stageId": "DOCQA-LC-S19-OPEN-RESTORED-V1-ORIGINAL", "nameZh": "打开恢复后V1原文", "timeoutMs": 30000, "requiredLocatorFields": ["document_open_original_testid"], "documentRole": "V1_RESTORED", "receiptKind": "V1_RESTORED_ORIGINAL_OPEN"},
+    {"ordinal": 20, "stageId": "DOCQA-LC-S20-IMPORT-SAME-NAME-CHANGED-V2", "nameZh": "提交同名改内容V2导入", "timeoutMs": 30000, "requiredLocatorFields": ["tools_tab_testid", "document_import_trigger_testid"], "documentRole": "NONE", "receiptKind": "IMPORT_V2_COMMAND"},
+    {"ordinal": 21, "stageId": "DOCQA-LC-S21-WAIT-V2-ACTIVE", "nameZh": "等待V2激活并动态捕获新编号", "timeoutMs": 120000, "requiredLocatorFields": ["document_card_testid"], "documentRole": "V2", "receiptKind": "V2_ACTIVATION"},
+    {"ordinal": 22, "stageId": "DOCQA-LC-S22-ATTACH-V2", "nameZh": "将V2加入对话引用", "timeoutMs": 20000, "requiredLocatorFields": ["document_attach_testid"], "documentRole": "V2", "receiptKind": "V2_ATTACH"},
+    {"ordinal": 23, "stageId": "DOCQA-LC-S23-SEND-V2-QUESTION", "nameZh": "发送V2问题", "timeoutMs": 30000, "requiredLocatorFields": ["chat_input_testid", "chat_send_testid"], "documentRole": "V2", "receiptKind": "V2_QUESTION"},
+    {"ordinal": 24, "stageId": "DOCQA-LC-S24-VERIFY-V2-ANSWER", "nameZh": "验证V2回答", "timeoutMs": 120000, "requiredLocatorFields": ["answer_message_testid"], "documentRole": "V2", "receiptKind": "V2_ANSWER"},
+    {"ordinal": 25, "stageId": "DOCQA-LC-S25-OPEN-V2-CITATION", "nameZh": "打开V2引用并排除前身", "timeoutMs": 30000, "requiredLocatorFields": ["citation_card_testid", "citation_open_testid"], "documentRole": "V2", "receiptKind": "V2_CITATION_OPEN"},
+    {"ordinal": 26, "stageId": "DOCQA-LC-S26-OPEN-V2-ORIGINAL", "nameZh": "打开V2原文", "timeoutMs": 30000, "requiredLocatorFields": ["document_open_original_testid"], "documentRole": "V2", "receiptKind": "V2_ORIGINAL_OPEN"}
+  ],
+  "explicitRuntimeDependencies": [
+    "SIGNED_ONE_TIME_PERMIT",
+    "HASH_BOUND_26_STAGE_ADAPTER_V2",
+    "SERVER_AUTHORITATIVE_STAGE_RECEIPT_V2",
+    "HASH_BOUND_SYNTHETIC_FILE_CHOOSER_PAYLOAD",
+    "ISOLATED_FRONTEND_BACKEND_CDP_RUNTIME"
+  ],
+  "outOfChainCapabilities": [
+    {"nameZh": "候选生成", "status": "CHAIN_EXTERNAL_NOT_EVALUATED"}
+  ]
+}

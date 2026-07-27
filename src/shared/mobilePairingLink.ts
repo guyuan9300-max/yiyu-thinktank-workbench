@@ -53,7 +53,14 @@ function normalizedIdentifier(value: string | null | undefined) {
   return normalized && NON_SECRET_IDENTIFIER_PATTERN.test(normalized) ? normalized : null;
 }
 
-/** Only the exact trusted HTTPS origin can produce a phone setup QR. */
+/**
+ * Only the exact trusted Starcluster endpoint can produce a phone setup QR.
+ *
+ * A cloud API base URL is not automatically a phone Web login origin. Adding
+ * another cloud (especially one mounted under a base path) requires an explicit
+ * audited API-base -> Web-origin mapping; never derive `/login` from an
+ * otherwise valid organization cloud URL.
+ */
 export function normalizeMobilePairingEndpoint(rawEndpoint: string | null | undefined) {
   const endpoint = normalizedField(rawEndpoint, 2048);
   if (!endpoint) return null;

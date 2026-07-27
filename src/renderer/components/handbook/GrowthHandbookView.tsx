@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 
 import { acceptGrowthRecommendation, dismissGrowthRecommendation, getGrowthOverview, getGrowthWorkbench, updateGrowthPendingCapture } from '../../lib/api';
+import { useModalDialogAccessibility } from '../../hooks/useModalDialogAccessibility';
 import { useGrowthOverviewState } from '../growth/GrowthContext';
 import { GrowthAssetLibraryDrawer } from './GrowthAssetLibraryDrawer';
 import { GrowthBadgeWall } from './GrowthBadgeWall';
@@ -34,6 +35,11 @@ type GrowthHandbookViewProps = {
   onTasksReload?: () => Promise<unknown> | void;
   onNavigate?: (tab: string) => void;
   onOpenContext?: (context: GrowthContextLink) => void;
+  onAppendChecklistToTask?: (
+    taskId: string,
+    phase: string,
+    checklistItems: string[],
+  ) => Promise<{ applied: boolean }>;
   flash: (level: FlashLevel, message: string) => void;
 };
 
@@ -503,15 +509,22 @@ function ComposerModal({
   onClose: () => void;
   onSave: () => Promise<void>;
 }) {
+  const { dialogRef, initialFocusRef } = useModalDialogAccessibility(open, onClose);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/30 px-4 backdrop-blur-sm">
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="growth-composer-dialog-title"
+        tabIndex={-1}
         className="w-full max-w-[720px] rounded-[28px] border border-white/70 bg-white p-6 shadow-[0_24px_80px_rgba(15,23,42,0.18)]"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-start gap-4">
           <button
+            ref={initialFocusRef}
             type="button"
             onClick={onClose}
             className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 text-slate-400 transition-colors hover:bg-slate-50 hover:text-slate-600"
@@ -521,7 +534,7 @@ function ComposerModal({
           </button>
           <div className="flex-1">
             <p className="text-[11px] font-medium uppercase tracking-[0.24em] text-slate-400">新增沉淀</p>
-            <h3 className="mt-2 text-[24px] font-semibold tracking-tight text-slate-900">记录一条能复用的经验</h3>
+            <h3 id="growth-composer-dialog-title" className="mt-2 text-[24px] font-semibold tracking-tight text-slate-900">记录一条能复用的经验</h3>
             <p className="mt-2 text-[13px] leading-6 text-slate-500">
               把结论、适用场景、为什么成立，以及以后如何复用一起写清楚。
             </p>
@@ -620,6 +633,7 @@ export function GrowthHandbookView({
   onTasksReload,
   onNavigate,
   onOpenContext,
+  onAppendChecklistToTask,
   flash,
 }: GrowthHandbookViewProps) {
   const [activeTab, setActiveTab] = useState<GrowthHandbookTab>('overview');
@@ -1671,7 +1685,10 @@ export function GrowthHandbookView({
         flash={flash}
         onClose={() => setIsAssetDrawerOpen(false)}
         onRefresh={loadGrowthState}
-        onOpenComposer={openBlankComposer}
+        onOpenComposer={() => {
+          setIsAssetDrawerOpen(false);
+          openBlankComposer();
+        }}
         onNavigate={onNavigate}
         onOpenContext={onOpenContext}
       />
@@ -1752,6 +1769,7 @@ export function GrowthHandbookView({
             onSeedComposer={openSeededComposer}
             onNavigate={onNavigate}
             onOpenContext={onOpenContext}
+            onAppendChecklistToTask={onAppendChecklistToTask}
           />
         )}
         {activeTab === 'map' && <MapView />}

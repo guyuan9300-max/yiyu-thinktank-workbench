@@ -1152,6 +1152,13 @@ class MobileStrategicCockpitCompatResponse(BaseModel):
     sourceAvailability: list[MobileContextSourceStatusRecord] = Field(default_factory=list)
 
 
+class CloudKnowledgeMirrorDependencyPayload(BaseModel):
+    documentKey: str
+    membershipRevision: int
+    membershipHash: str
+    lifecycleVectorHash: str
+
+
 class CloudKnowledgeMirrorPublishItemPayload(BaseModel):
     clientId: str
     sourceType: Literal[
@@ -1170,6 +1177,7 @@ class CloudKnowledgeMirrorPublishItemPayload(BaseModel):
     publishedAt: str | None = None
     payload: dict[str, object] = Field(default_factory=dict)
     evidenceRefs: list[str] = Field(default_factory=list)
+    dependencies: list[CloudKnowledgeMirrorDependencyPayload]
 
 
 class MobileClientUnderstandingEntityRecord(BaseModel):
@@ -1237,6 +1245,8 @@ class MobileClientUnderstandingResponse(BaseModel):
 
 
 class CloudKnowledgeMirrorPublishPayload(BaseModel):
+    sandboxId: str
+    cloudInstanceId: str
     items: list[CloudKnowledgeMirrorPublishItemPayload] = Field(default_factory=list)
 
 
@@ -1450,6 +1460,7 @@ class TaskBoardResponse(BaseModel):
     lists: list[TaskListRecord]
     tags: list[TaskTagRecord] = Field(default_factory=list)
     commonTags: list[str]
+    taskProjectionPolicyVersion: int = 1
 
 
 class TaskCreatePayload(BaseModel):
@@ -1628,6 +1639,7 @@ class EventLineActivityRecord(BaseModel):
     title: str
     summary: str
     metadata: dict[str, object] = Field(default_factory=dict)
+    isKey: bool = False
 
 
 class EventLineDetailRecord(BaseModel):
@@ -1735,6 +1747,28 @@ class EventLineUpdatePayload(BaseModel):
 
 class EventLineMergePayload(BaseModel):
     sourceIds: list[str] = Field(min_length=1)
+
+
+class EventLineTaskCandidateRecord(BaseModel):
+    id: str
+    title: str
+    description: str = ""
+    clientId: str | None = None
+    clientName: str | None = None
+    eventLineId: str | None = None
+    eventLineName: str | None = None
+    progressStatus: str = "todo"
+    updatedAt: str = ""
+
+
+class EventLineTaskLinkPayload(BaseModel):
+    expectedUpdatedAt: str = Field(min_length=1)
+    allowReassign: bool = False
+
+
+class EventLineMilestoneMutationPayload(BaseModel):
+    isMilestone: bool
+    expectedUpdatedAt: str = Field(min_length=1)
 
 
 class EventLineMergePreviewItemRecord(BaseModel):
@@ -2015,6 +2049,7 @@ class TaskViewMutationPayload(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     service: str
+    dataDir: str
     organizationCount: int
     employeeCount: int
     taskCount: int
@@ -2379,9 +2414,35 @@ class DepartmentScoreRow(BaseModel):
     status: str = "stable"
 
 
+class DepartmentWorkloadTaskRef(BaseModel):
+    id: str
+    title: str
+    status: str
+    priority: str
+    dueDate: str | None = None
+    updatedAt: str
+
+
+class DepartmentMemberWorkloadSignal(BaseModel):
+    userId: str
+    userName: str
+    departmentId: str | None = None
+    departmentName: str | None = None
+    ongoingTaskCount: int = 0
+    dueThisWeekTaskCount: int = 0
+    highPriorityTaskCount: int = 0
+    overdueTaskCount: int = 0
+    crossDepartmentTaskCount: int = 0
+    stalledTaskCount: int = 0
+    loadStatus: Literal["overloaded", "balanced", "underloaded"] = "balanced"
+    loadStatusReason: str = ""
+    metricTasks: dict[str, list[DepartmentWorkloadTaskRef]] = Field(default_factory=dict)
+
+
 class DepartmentSignalsResponse(BaseModel):
     weekLabel: str
     viewerRole: str = "employee"
+    memberWorkloads: list[DepartmentMemberWorkloadSignal] = Field(default_factory=list)
     healthIndicators: list[ExecutiveHealthIndicator] = Field(default_factory=list)
     executiveDecisions: list[ExecutiveDecision] = Field(default_factory=list)
     departmentScoreboard: list[DepartmentScoreRow] = Field(default_factory=list)
@@ -2536,6 +2597,7 @@ class NarrativeIngestPayload(BaseModel):
     + 元数据塞给云端, 云端只做"持久化 + 多端共享". 不在云端重新调 LLM.
     """
     dimensions: dict[str, dict[str, object]]    # essence/people/.../next → 各 dim 的 payload
+    operationId: str = ""                     # 同一次本地广播/重试必须稳定不变
     overallConfidence: float = 0.0
     generator: str = "backend_local_ai"
     modelName: str = ""

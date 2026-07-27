@@ -37,6 +37,8 @@ def test_multi_org_login_selection_creates_matching_workspace(tmp_path: Path, mo
     state.db.set_setting("cloud_api_url", "https://cloud-a.example.test")
 
     def fake_cloud_request(method, url, **kwargs):
+        if method == "GET" and url.endswith("/api/v1/cloud-instance"):
+            return FakeCloudResponse(200, {"cloudInstanceId": "cli-cloud-a"})
         if method == "POST" and url.endswith("/api/v1/auth/login"):
             return FakeCloudResponse(
                 200,

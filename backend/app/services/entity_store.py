@@ -194,6 +194,34 @@ def persist_chunk_entities(
     entity_ids: list[str] = []
     for entity in extracted:
         try:
+            existing_entity = conn.execute(
+                "SELECT id FROM entities WHERE client_id=? AND entity_type=? "
+                "AND normalized_name=?",
+                (client_id, entity.entity_type, entity.normalized_name),
+            ).fetchone()
+            if existing_entity is not None:
+                existing_mention = conn.execute(
+                    """
+                    SELECT id FROM entity_mentions
+                     WHERE entity_id=? AND v2_document_id=?
+                       AND COALESCE(v2_chunk_id, '')=COALESCE(?, '')
+                       AND mention_text=? AND position_start=? AND position_end=?
+                     LIMIT 1
+                    """,
+                    (
+                        str(existing_entity["id"]),
+                        v2_document_id,
+                        v2_chunk_id,
+                        entity.text,
+                        entity.position_start,
+                        entity.position_end,
+                    ),
+                ).fetchone()
+                if existing_mention is not None:
+                    entity_id = str(existing_entity["id"])
+                    if entity_id not in entity_ids:
+                        entity_ids.append(entity_id)
+                    continue
             entity_id = upsert_entity(
                 conn,
                 client_id=client_id,
@@ -238,27 +266,47 @@ def list_entities(
     Returns:
         (entities, total_count)
     """
-    where = ["client_id = ?", "status = ?"]
+    where = [
+        "e.client_id = ?",
+        "e.status = ?",
+        """EXISTS (
+            SELECT 1
+              FROM entity_mentions em
+              JOIN v2_documents vd
+                ON vd.id=em.v2_document_id AND vd.client_id=e.client_id
+              JOIN documents d
+                ON d.id=vd.document_id AND d.client_id=vd.client_id
+              JOIN knowledge_documents kd
+                ON kd.document_id=d.id AND kd.client_id=d.client_id
+             WHERE em.entity_id=e.id
+               AND d.lifecycle_status='active' AND d.is_searchable=1
+               AND COALESCE(d.content_search_eligible, 0)=1
+               AND vd.lifecycle_status='active' AND vd.is_searchable=1
+               AND COALESCE(vd.content_search_eligible, 0)=1
+               AND vd.parse_status IN ('ready','partial_ready')
+               AND kd.lifecycle_status='current'
+        )""",
+    ]
     params: list[object] = [client_id, status]
     if entity_type:
-        where.append("entity_type = ?")
+        where.append("e.entity_type = ?")
         params.append(entity_type)
     if name_query:
-        where.append("(normalized_name LIKE ? OR display_name LIKE ?)")
+        where.append("(e.normalized_name LIKE ? OR e.display_name LIKE ?)")
         wildcard = f"%{name_query}%"
         params.append(wildcard)
         params.append(wildcard)
     where_clause = " AND ".join(where)
 
     count_row = conn.execute(
-        f"SELECT COUNT(*) AS n FROM entities WHERE {where_clause}",
+        f"SELECT COUNT(*) AS n FROM entities e WHERE {where_clause}",
         tuple(params),
     ).fetchone()
     total = int(count_row["n"] or 0) if count_row else 0
 
     rows = conn.execute(
-        f"SELECT * FROM entities WHERE {where_clause} "
-        "ORDER BY last_seen_at DESC, mention_count DESC LIMIT ? OFFSET ?",
+        f"SELECT e.* FROM entities e WHERE {where_clause} "
+        "ORDER BY e.last_seen_at DESC, e.mention_count DESC LIMIT ? OFFSET ?",
         (*params, limit, offset),
     ).fetchall()
     return [_row_to_entity(r) for r in rows], total

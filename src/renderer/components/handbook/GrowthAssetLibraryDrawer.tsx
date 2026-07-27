@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, BookOpen, CopyPlus, FileClock, Search, Sparkles, X } from 'lucide-react';
 
 import { getHandbookEntry, markHandbookEntryReused } from '../../lib/api';
+import { useModalDialogAccessibility } from '../../hooks/useModalDialogAccessibility';
 import type { GrowthContextLink, HandbookEntry, HandbookEntryDetail, XpLedgerEntry } from '../../../shared/types';
 
 type FlashLevel = 'success' | 'error';
@@ -66,6 +67,7 @@ export function GrowthAssetLibraryDrawer({
   const [markingId, setMarkingId] = useState<string | null>(null);
   const [entryDetail, setEntryDetail] = useState<HandbookEntryDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const { dialogRef, initialFocusRef } = useModalDialogAccessibility(open, onClose);
   const sortedEntries = useMemo(
     () => [...entries].sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()),
     [entries],
@@ -159,11 +161,18 @@ export function GrowthAssetLibraryDrawer({
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/30 backdrop-blur-sm">
-      <div className="flex h-full w-full max-w-[1120px] flex-col bg-white shadow-2xl animate-in slide-in-from-right duration-300">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="growth-asset-library-dialog-title"
+        tabIndex={-1}
+        className="flex h-full w-full max-w-[1120px] flex-col bg-white shadow-2xl animate-in slide-in-from-right duration-300"
+      >
         <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">经验资产</div>
-            <h2 className="mt-1 text-[22px] font-semibold tracking-tight text-slate-900">成长手册资产库</h2>
+            <h2 id="growth-asset-library-dialog-title" className="mt-1 text-[22px] font-semibold tracking-tight text-slate-900">成长手册资产库</h2>
           </div>
           <div className="flex items-center gap-3">
             <button
@@ -174,7 +183,7 @@ export function GrowthAssetLibraryDrawer({
               <Sparkles className="h-4 w-4" />
               新增沉淀
             </button>
-            <button type="button" onClick={onClose} className="rounded-full p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700">
+            <button ref={initialFocusRef} type="button" aria-label="关闭成长手册资产库" onClick={onClose} className="rounded-full p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700">
               <X className="h-5 w-5" />
             </button>
           </div>

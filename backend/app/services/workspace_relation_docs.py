@@ -185,6 +185,8 @@ def _render_event_line_doc(db: Database, *, client_id: str, client_name: str, ro
         SELECT topic, status, risk_level, confidence, summary, updated_at
         FROM judgment_versions
         WHERE target_type = 'event_line' AND target_id = ?
+          AND COALESCE(invalidated_by, '') = ''
+          AND COALESCE(status, 'draft') NOT IN ('rejected', 'superseded')
         ORDER BY updated_at DESC
         LIMIT 12
         """,

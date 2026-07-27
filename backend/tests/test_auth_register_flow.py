@@ -39,14 +39,25 @@ def test_register_restores_cloud_session_immediately(tmp_path: Path, monkeypatch
         },
     }
 
-    def fake_request(method: str, url: str, json=None, headers=None, timeout=None):
+    def fake_request(method: str, url: str, json=None, headers=None, timeout=None, trust_env=None):
+        if url.endswith("/api/v1/cloud-instance"):
+            assert method == "GET"
+            assert trust_env is False
+            return httpx.Response(200, json={"cloudInstanceId": "cloud-test-register"})
         if url.endswith("/api/v1/auth/register"):
             assert method == "POST"
+            assert trust_env is False
             assert json == {
                 "email": "personal@example.com",
                 "phone": "13800138006",
                 "fullName": "个人用户",
                 "password": "Password123!",
+                "organizationName": None,
+                "inviteCode": None,
+                "departmentId": None,
+                "jobTitle": None,
+                "managerName": None,
+                "currentFocus": None,
                 "isDepartmentLead": False,
             }
             return httpx.Response(200, json=cloud_payload)
@@ -71,6 +82,8 @@ def test_register_restores_cloud_session_immediately(tmp_path: Path, monkeypatch
     active_workspace = get_active_sandbox(db)
     assert active_workspace.kind == "organization"
     assert active_workspace.organizationId == "org_yiyu_default"
+    assert active_workspace.cloudInstanceId == "cloud-test-register"
+    assert active_workspace.id != "sandbox_local_default"
     assert get_active_sandbox_setting(db, "cloud_access_token", "") == "cloud-access-token"
     assert get_active_sandbox_setting(db, "cloud_refresh_token", "") == "cloud-refresh-token"
     assert json.loads(get_active_sandbox_setting(db, "cloud_session_user", ""))["email"] == "personal@example.com"

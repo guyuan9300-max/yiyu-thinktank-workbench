@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.main import create_app  # noqa: E402
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 @pytest.fixture
@@ -65,7 +66,14 @@ def _create_workspace(client: TestClient, name: str) -> str:
         },
     )
     assert response.status_code == 200, response.text
-    return str(response.json()["activeSandboxId"])
+    sandbox_id = str(response.json()["activeSandboxId"])
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id=f"org_{name.replace('-', '_')}",
+        online=False,
+    )
+    return sandbox_id
 
 
 def _activate_workspace(client: TestClient, sandbox_id: str) -> None:
@@ -85,6 +93,30 @@ def test_event_lines_without_idempotency_key_works(client: TestClient) -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["name"] == "测试事件线-无幂等"
+
+
+def test_event_line_rejects_stale_frozen_sandbox(client: TestClient) -> None:
+    """批量预览后切换工作区时，事件线支线必须和任务主线一样关闭失败。"""
+    frozen_sandbox = _create_workspace(client, "event-line-frozen-sandbox")
+    active_sandbox = _create_workspace(client, "event-line-active-sandbox")
+    assert frozen_sandbox != active_sandbox
+
+    response = client.post(
+        "/api/v1/event-lines",
+        json={"name": "不应漂移的新事件线"},
+        headers={
+            "Idempotency-Key": _new_key(),
+            "X-Yiyu-Sandbox-Id": frozen_sandbox,
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    matching = [
+        item
+        for item in client.get("/api/v1/event-lines").json()
+        if item.get("name") == "不应漂移的新事件线"
+    ]
+    assert matching == []
 
 
 def test_clients_without_idempotency_key_works(client: TestClient) -> None:

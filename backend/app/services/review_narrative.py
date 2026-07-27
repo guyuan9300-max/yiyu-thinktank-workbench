@@ -19,6 +19,7 @@ from collections.abc import Iterable
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,19 @@ from app.models import (
     WeeklyMainlineCardsRecord,
     WeeklyReviewTaskEntryRecord,
 )
+from app.services.data_center_access import DataCenterAccessContext, normalize_access_context
+from app.services.event_line_access import (
+    event_line_participant_ids,
+    normalize_event_line_visibility,
+)
+from app.services.review_narrative_stage_receipts import (
+    EVENT_CLASSIFICATION,
+    MAINLINE_SYNTHESIS,
+    OVERVIEW_NARRATIVE,
+    WeeklyReviewReceiptContractError,
+    attach_weekly_review_receipt_runtime,
+    record_weekly_review_runtime_stage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +64,19 @@ class WeeklyLineCard:
     why_it_matters: str
     progress_now: str
     next_gap_or_need: str
+
+
+class WeeklyReviewAttachmentTexts(list[str]):
+    """Carry the same frozen evidence authority into the overview stage.
+
+    中文架构意图：主入口目前只把附件文本传给总览生成器。这里用 list
+    子类的非序列化属性同行携带证据包，既不改变前台/API 合同，也不建立
+    全局变量或跨请求缓存，从而避免并发周复盘串用查看者、项目或时间范围。
+    """
+
+    def __init__(self, values: Iterable[str], *, evidence_pack: dict[str, Any]) -> None:
+        super().__init__(values)
+        self.evidence_pack = evidence_pack
 
 
 SOFTWARE_LINE_KEYWORDS = (
@@ -442,6 +469,12 @@ def _weekly_mainline_collect_story_web(
     """v3: 每条主线复用数据中心的 page_context_pack 取故事网背景(快照/记忆/历史判断/缺口),
     作为"在大背景下理解本周"的背景棱镜。只取背景供理解, 不把判断结论当输出。失败不阻塞。
     与战略陪伴/分析中心共用同一份故事网, 口径一致。"""
+    context: DataCenterAccessContext = normalize_access_context(access_context)
+    # 故事网是生成内容的背景底座。没有可信工作区和查看者身份时，宁可不补
+    # 背景，也不能沿裸 ID 读取另一组织/沙箱/个人事件线的长期记忆。
+    if not context.sandbox_id or not context.organization_id or not context.viewer_user_id:
+        return []
+
     seen: dict[str, tuple[str, str, str]] = {}
     for task in task_records:
         if not isinstance(task, dict):
@@ -462,30 +495,55 @@ def _weekly_mainline_collect_story_web(
             "nextStep": "", "memoryFacts": [], "judgments": [],
         }
         try:
-            if elid:
-                snap = db.fetchone(
-                    "SELECT current_stage, current_work, recent_decision, next_step "
-                    "FROM event_line_memory_snapshots WHERE event_line_id = ?",
-                    (elid,),
-                )
-                if snap is not None:
-                    story["stage"] = _weekly_mainline_clean(snap["current_stage"], limit=80)
-                    story["currentWork"] = _weekly_mainline_clean(snap["current_work"], limit=220)
-                    story["recentDecision"] = _weekly_mainline_clean(snap["recent_decision"], limit=200)
-                    story["nextStep"] = _weekly_mainline_clean(snap["next_step"], limit=200)
-                el_row = db.fetchone("SELECT summary, intent FROM event_lines WHERE id = ?", (elid,))
-                if el_row is not None:
-                    story["memoryFacts"] = [
-                        _weekly_mainline_clean(v, limit=160)
-                        for v in [el_row["summary"], el_row["intent"]]
-                        if _weekly_mainline_clean(v, limit=160)
-                    ]
+            if not elid:
+                continue
+            el_row = db.fetchone(
+                "SELECT * FROM event_lines WHERE id = ? AND sandbox_id = ? AND organization_id = ?",
+                (elid, context.sandbox_id, context.organization_id),
+            )
+            if el_row is None or str(el_row["status"] or "").strip().lower() in {"deleted", "archived"}:
+                continue
+            visibility = normalize_event_line_visibility(el_row["visibility_scope"])
+            if visibility is None:
+                continue
+            if visibility == "private":
+                if not context.include_personal:
+                    continue
+                owner_id = str(el_row["owner_id"] or "").strip()
+                if context.viewer_user_id != owner_id and context.viewer_user_id not in event_line_participant_ids(el_row):
+                    continue
+
+            authoritative_client_id = str(el_row["primary_client_id"] or "").strip()
+            if cid and authoritative_client_id and cid != authoritative_client_id:
+                continue
+            cid = authoritative_client_id or cid
+
+            snap = db.fetchone(
+                "SELECT current_stage, current_work, recent_decision, next_step "
+                "FROM event_line_memory_snapshots WHERE event_line_id = ?",
+                (elid,),
+            )
+            if snap is not None:
+                story["stage"] = _weekly_mainline_clean(snap["current_stage"], limit=80)
+                story["currentWork"] = _weekly_mainline_clean(snap["current_work"], limit=220)
+                story["recentDecision"] = _weekly_mainline_clean(snap["recent_decision"], limit=200)
+                story["nextStep"] = _weekly_mainline_clean(snap["next_step"], limit=200)
+            story["memoryFacts"] = [
+                _weekly_mainline_clean(v, limit=160)
+                for v in [el_row["summary"], el_row["intent"]]
+                if _weekly_mainline_clean(v, limit=160)
+            ]
             if cid:
                 for d in db.fetchall(
                     "SELECT decision_title FROM key_decisions WHERE client_id = ? "
                     "AND COALESCE(execution_status, '') != 'superseded' "
-                    "ORDER BY decided_at DESC LIMIT 2",
-                    (cid,),
+                    "AND EXISTS ("
+                    "  SELECT 1 FROM json_each("
+                    "    CASE WHEN json_valid(affected_event_line_ids_json) "
+                    "         THEN affected_event_line_ids_json ELSE '[]' END"
+                    "  ) affected WHERE CAST(affected.value AS TEXT) = ?"
+                    ") ORDER BY decided_at DESC LIMIT 2",
+                    (cid, elid),
                 ):
                     t = _weekly_mainline_clean(d["decision_title"], limit=120)
                     if t and t not in story["judgments"]:
@@ -563,6 +621,10 @@ def build_weekly_mainline_evidence_pack(
                     "completionStatus": structured.completionStatus,
                 },
                 "projectContext": {
+                    "projectModuleId": project.projectModuleId if project else "",
+                    "projectModuleName": project.projectModuleName if project else "",
+                    "projectFlowId": project.projectFlowId if project else "",
+                    "projectFlowName": project.projectFlowName if project else "",
                     "backgroundSummary": project.backgroundSummary if project else "",
                     "goalSummary": project.goalSummary if project else "",
                     "riskSummary": project.riskSummary if project else "",
@@ -851,6 +913,16 @@ def build_weekly_mainline_evidence_pack(
         },
         "materialPack": material_pack or {},
     }
+    if access_context is not None:
+        # 中文架构意图：生产周复盘从取料完成这一刻冻结数据库与查看权限，
+        # 后续三个豆包阶段只能沿用同一份证据包。冻结失败就让上层停止生成，
+        # 不能先产出内容、再用一条日志假装已经留下可核对回执。
+        evidence_pack = attach_weekly_review_receipt_runtime(
+            evidence_pack,
+            db=db,
+            access_context=access_context,
+            client_id=client_ids[0] if len(client_ids) == 1 else "",
+        )
     return evidence_pack
 
 
@@ -865,7 +937,7 @@ def weekly_mainline_attachment_texts(evidence_pack: dict[str, Any], *, limit: in
             texts.append(f"【{title or '关联材料'}】\n{readable}")
         if len(texts) >= limit:
             break
-    return texts
+    return WeeklyReviewAttachmentTexts(texts, evidence_pack=evidence_pack)
 
 
 def weekly_mainline_evidence_fingerprint(evidence_pack: dict[str, Any]) -> str:
@@ -1479,10 +1551,22 @@ def build_weekly_event_review_cards_draft(
     week_label: str,
     evidence_pack: dict[str, Any],
 ) -> WeeklyEventReviewCardsRecord:
+    started_monotonic = time.perf_counter()
     fallback_cards = build_weekly_event_review_cards_fallback(evidence_pack)
     health = ai.get_health()
     if health.provider == "mock" or not health.ready:
-        return build_weekly_event_review_cards_fallback(evidence_pack, reason="ai_not_ready")
+        result = build_weekly_event_review_cards_fallback(evidence_pack, reason="ai_not_ready")
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=EVENT_CLASSIFICATION,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code="ai_not_ready",
+            started_monotonic=started_monotonic,
+        )
+        return result
     task_lines = _weekly_mainline_task_prompt_lines(evidence_pack)
     attachment_lines = _weekly_mainline_attachment_prompt_lines(evidence_pack)
     candidate_lines = _weekly_event_candidate_prompt_lines(fallback_cards.cards)
@@ -1502,6 +1586,18 @@ def build_weekly_event_review_cards_draft(
         ]
         if part
     )
+    prompt_payload = {
+        "prompt": prompt,
+        "systemInstruction": WEEKLY_EVENT_REVIEW_SYSTEM_INSTRUCTION,
+        "responseSchema": WEEKLY_EVENT_REVIEW_RESPONSE_SCHEMA,
+        "generation": {
+            "timeoutSeconds": 120.0,
+            "maxTokens": 5200,
+            "temperature": 0.25,
+            "topP": 0.9,
+            "enableThinking": False,
+        },
+    }
     try:
         raw = ai._qwen_generate(
             prompt=prompt,
@@ -1513,14 +1609,50 @@ def build_weekly_event_review_cards_draft(
             top_p=0.9,
             enable_thinking=False,
         )
-        cards, reason = _coerce_weekly_event_review_cards(raw, evidence_pack, fallback_cards)
-        if cards is None:
-            logger.warning("Weekly event review cards validation failed: %s", reason)
-            return build_weekly_event_review_cards_fallback(evidence_pack, reason=reason)
-        return cards
     except Exception as exc:
         logger.warning("Weekly event review card generation failed: %s", exc)
-        return build_weekly_event_review_cards_fallback(evidence_pack, reason="generation_exception")
+        result = build_weekly_event_review_cards_fallback(evidence_pack, reason="generation_exception")
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=EVENT_CLASSIFICATION,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code="generation_exception",
+            error_message=type(exc).__name__,
+            prompt_payload=prompt_payload,
+            started_monotonic=started_monotonic,
+        )
+        return result
+    cards, reason = _coerce_weekly_event_review_cards(raw, evidence_pack, fallback_cards)
+    if cards is None:
+        logger.warning("Weekly event review cards validation failed: %s", reason)
+        result = build_weekly_event_review_cards_fallback(evidence_pack, reason=reason)
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=EVENT_CLASSIFICATION,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code=reason,
+            prompt_payload=prompt_payload,
+            started_monotonic=started_monotonic,
+        )
+        return result
+    # 回执必须先于返回；写入失败会向上抛出，AI 内容不会进入主入口缓存。
+    record_weekly_review_runtime_stage(
+        evidence_pack,
+        substage=EVENT_CLASSIFICATION,
+        week_label=week_label,
+        output=cards,
+        ai_service=ai,
+        status="completed",
+        prompt_payload=prompt_payload,
+        started_monotonic=started_monotonic,
+    )
+    return cards
 
 
 def _weekly_mainline_task_prompt_lines(evidence_pack: dict[str, Any]) -> str:
@@ -1777,14 +1909,37 @@ def build_weekly_mainline_cards_draft(
     week_label: str,
     evidence_pack: dict[str, Any],
 ) -> WeeklyMainlineCardsRecord:
+    started_monotonic = time.perf_counter()
     meta = evidence_pack.get("evidenceMeta") if isinstance(evidence_pack.get("evidenceMeta"), dict) else {}
     counts = meta.get("materialPackSourceCounts") if isinstance(meta.get("materialPackSourceCounts"), dict) else {}
     if int(counts.get("explicitTaskBoundary") or 0) > 0 and int(counts.get("tasks") or 0) == 0:
-        return _weekly_mainline_fallback_result(evidence_pack, "material_pack_empty")
+        result = _weekly_mainline_fallback_result(evidence_pack, "material_pack_empty")
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=MAINLINE_SYNTHESIS,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code="material_pack_empty",
+            started_monotonic=started_monotonic,
+        )
+        return result
 
     health = ai.get_health()
     if health.provider == "mock" or not health.ready:
-        return _weekly_mainline_fallback_result(evidence_pack, "ai_not_ready")
+        result = _weekly_mainline_fallback_result(evidence_pack, "ai_not_ready")
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=MAINLINE_SYNTHESIS,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code="ai_not_ready",
+            started_monotonic=started_monotonic,
+        )
+        return result
 
     storyweb_lines = _weekly_mainline_storyweb_prompt_lines(evidence_pack)
     structured_lines = _weekly_mainline_structured_prompt_lines(evidence_pack)
@@ -1821,6 +1976,18 @@ def build_weekly_mainline_cards_draft(
         ]
         if part
     )
+    prompt_payload = {
+        "prompt": prompt,
+        "systemInstruction": WEEKLY_MAINLINE_SYSTEM_INSTRUCTION,
+        "responseSchema": WEEKLY_MAINLINE_RESPONSE_SCHEMA,
+        "generation": {
+            "timeoutSeconds": 120.0,
+            "maxTokens": 3600,
+            "temperature": 0.3,
+            "topP": 0.9,
+            "enableThinking": False,
+        },
+    }
     try:
         raw = ai._qwen_generate(
             prompt=prompt,
@@ -1832,14 +1999,49 @@ def build_weekly_mainline_cards_draft(
             top_p=0.9,
             enable_thinking=False,
         )
-        cards, reason = _coerce_weekly_mainline_cards(raw, evidence_pack)
-        if cards is None:
-            logger.warning("Weekly mainline cards validation failed: %s", reason)
-            return _weekly_mainline_fallback_result(evidence_pack, reason)
-        return cards
     except Exception as exc:
         logger.warning("Weekly mainline card generation failed: %s", exc)
-        return _weekly_mainline_fallback_result(evidence_pack, "generation_exception")
+        result = _weekly_mainline_fallback_result(evidence_pack, "generation_exception")
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=MAINLINE_SYNTHESIS,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code="generation_exception",
+            error_message=type(exc).__name__,
+            prompt_payload=prompt_payload,
+            started_monotonic=started_monotonic,
+        )
+        return result
+    cards, reason = _coerce_weekly_mainline_cards(raw, evidence_pack)
+    if cards is None:
+        logger.warning("Weekly mainline cards validation failed: %s", reason)
+        result = _weekly_mainline_fallback_result(evidence_pack, reason)
+        record_weekly_review_runtime_stage(
+            evidence_pack,
+            substage=MAINLINE_SYNTHESIS,
+            week_label=week_label,
+            output=result,
+            ai_service=ai,
+            status="fallback",
+            error_code=reason,
+            prompt_payload=prompt_payload,
+            started_monotonic=started_monotonic,
+        )
+        return result
+    record_weekly_review_runtime_stage(
+        evidence_pack,
+        substage=MAINLINE_SYNTHESIS,
+        week_label=week_label,
+        output=cards,
+        ai_service=ai,
+        status="completed",
+        prompt_payload=prompt_payload,
+        started_monotonic=started_monotonic,
+    )
+    return cards
 
 
 def _week_start_iso(week_label: str) -> str:
@@ -2452,6 +2654,26 @@ def _weekly_line_card_lines(line_cards: list[WeeklyLineCard]) -> str:
     return "\n".join(lines)
 
 
+def _weekly_overview_fallback_receipt_output(
+    summary: str,
+    focus_lines: list[str],
+    next_focus: list[str],
+) -> dict[str, Any]:
+    """Represent the exact fallback surface with the overview response shape."""
+
+    return {
+        "headline": summary,
+        "needsAttention": [],
+        "onTrack": [
+            {"lineName": f"fallback-{index}", "progress": line}
+            for index, line in enumerate(focus_lines, start=1)
+        ],
+        "blockerSummary": [],
+        "nextWeekHint": "",
+        "nextWeekFocus": list(next_focus),
+    }
+
+
 def build_weekly_overview_draft(
     *,
     ai: AiService,
@@ -2465,12 +2687,34 @@ def build_weekly_overview_draft(
     attachment_texts: list[str] | None = None,
     local_memory_context: str = "",
 ) -> tuple[str, list[str], list[str]]:
+    started_monotonic = time.perf_counter()
+    receipt_evidence_pack = getattr(attachment_texts, "evidence_pack", None)
+    if attachment_texts is not None and not isinstance(attachment_texts, WeeklyReviewAttachmentTexts):
+        # 中文禁止边界：生产主入口总会显式传入附件列表。若这里收到普通 list，
+        # 说明证据包在上游失败或被冻结权限被丢失；此时禁止继续调用豆包并生成
+        # 一段无法留下来源回执的“看似成功”总览。隔离旧调用可显式传 None。
+        raise WeeklyReviewReceiptContractError(
+            "weekly overview lost its frozen evidence receipt carrier"
+        )
     fallback_focus = _dedupe_lines(fallback_focus_lines, limit=4)
     fallback_next = _dedupe_lines(fallback_next_focus, limit=3)
     fallback_summary = _clean_text(fallback_overview)
     line_cards = _build_weekly_line_cards(items, org_dna_modules, narratives)
     health = ai.get_health()
     if health.provider == "mock" or not health.ready:
+        if isinstance(receipt_evidence_pack, dict):
+            record_weekly_review_runtime_stage(
+                receipt_evidence_pack,
+                substage=OVERVIEW_NARRATIVE,
+                week_label=week_label,
+                output=_weekly_overview_fallback_receipt_output(
+                    fallback_summary, fallback_focus, fallback_next
+                ),
+                ai_service=ai,
+                status="fallback",
+                error_code="ai_not_ready",
+                started_monotonic=started_monotonic,
+            )
         return fallback_summary, fallback_focus, fallback_next
 
     # Build event line summary from task items (deduplicated)
@@ -2519,6 +2763,19 @@ def build_weekly_overview_draft(
     logger.info("[weekly-overview] prompt_len=%d, has_attachment_section=%s, att_section_len=%d, attachment_texts_count=%d",
                 len(prompt), has_att, att_section_len, len(attachment_texts or []))
 
+    prompt_payload = {
+        "prompt": prompt,
+        "systemInstruction": WEEKLY_OVERVIEW_SYSTEM_INSTRUCTION,
+        "responseSchema": WEEKLY_OVERVIEW_RESPONSE_SCHEMA,
+        "generation": {
+            "timeoutSeconds": 120.0,
+            "maxTokens": 4000,
+            "temperature": 0.35,
+            "topP": 0.9,
+            "enableThinking": False,
+        },
+    }
+
     try:
         logger.info("[weekly-overview] AI provider=%s, calling _qwen_generate with new structured prompt...", ai.get_health().provider)
         raw = ai._qwen_generate(
@@ -2534,6 +2791,20 @@ def build_weekly_overview_draft(
         logger.info("[weekly-overview] AI raw response type=%s, keys=%s", type(raw).__name__, list(raw.keys()) if isinstance(raw, dict) else "N/A")
         if not isinstance(raw, dict):
             logger.warning("[weekly-overview] AI returned non-dict, falling back")
+            if isinstance(receipt_evidence_pack, dict):
+                record_weekly_review_runtime_stage(
+                    receipt_evidence_pack,
+                    substage=OVERVIEW_NARRATIVE,
+                    week_label=week_label,
+                    output=_weekly_overview_fallback_receipt_output(
+                        fallback_summary, fallback_focus, fallback_next
+                    ),
+                    ai_service=ai,
+                    status="fallback",
+                    error_code="non_structured_output",
+                    prompt_payload=prompt_payload,
+                    started_monotonic=started_monotonic,
+                )
             return fallback_summary, fallback_focus, fallback_next
 
         headline = _clean_text(str(raw.get("headline") or ""))
@@ -2587,12 +2858,52 @@ def build_weekly_overview_draft(
         logger.info("[weekly-overview] assembled overview len=%d, has【=%s", len(overview), "【" in overview)
         if not ai._has_sufficient_cjk(overview) or len(overview) < 40:
             logger.warning("[weekly-overview] overview failed CJK/length check, falling back. len=%d", len(overview))
+            if isinstance(receipt_evidence_pack, dict):
+                record_weekly_review_runtime_stage(
+                    receipt_evidence_pack,
+                    substage=OVERVIEW_NARRATIVE,
+                    week_label=week_label,
+                    output=_weekly_overview_fallback_receipt_output(
+                        fallback_summary, fallback_focus, fallback_next
+                    ),
+                    ai_service=ai,
+                    status="fallback",
+                    error_code="overview_text_quality_failed",
+                    prompt_payload=prompt_payload,
+                    started_monotonic=started_monotonic,
+                )
             return fallback_summary, fallback_focus, fallback_next
         if not focus_lines:
             focus_lines = fallback_focus
         if not next_focus:
             next_focus = fallback_next
+        if isinstance(receipt_evidence_pack, dict):
+            record_weekly_review_runtime_stage(
+                receipt_evidence_pack,
+                substage=OVERVIEW_NARRATIVE,
+                week_label=week_label,
+                output=raw,
+                ai_service=ai,
+                status="completed",
+                prompt_payload=prompt_payload,
+                started_monotonic=started_monotonic,
+            )
         return overview, focus_lines, next_focus
     except Exception as exc:
         logger.warning("Weekly overview generation failed: %s", exc)
+        if isinstance(receipt_evidence_pack, dict):
+            record_weekly_review_runtime_stage(
+                receipt_evidence_pack,
+                substage=OVERVIEW_NARRATIVE,
+                week_label=week_label,
+                output=_weekly_overview_fallback_receipt_output(
+                    fallback_summary, fallback_focus, fallback_next
+                ),
+                ai_service=ai,
+                status="fallback",
+                error_code="generation_exception",
+                error_message=type(exc).__name__,
+                prompt_payload=prompt_payload,
+                started_monotonic=started_monotonic,
+            )
         return fallback_summary, fallback_focus, fallback_next

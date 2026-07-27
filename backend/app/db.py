@@ -1,17 +1,26 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
-import shutil
 import sqlite3
 import threading
 from pathlib import Path
+from uuid import uuid4
+
+from app.services.lab_runtime_authority import (
+    install_lab_sqlite_write_authorizer,
+    seal_lab_sqlite_schema_mutations,
+)
+
+
+logger = logging.getLogger(__name__)
 
 # SQLite PRAGMA user_version 是 32-bit signed int (上限 2,147,483,647),
 # 之前 20260518001 (200 亿) 远超上限, SQLite 静默 set 为 0, 每次启动都重做完整迁移
 # (这是 20260518 那次坏 db 的真正根因之一: 重做时遇上 reload race + backfill 无事务).
 # 改用 YYYYMMDD 格式 (8 位), 每次 schema 变化递增日期. 20260519 = 此次修复.
-BACKEND_SCHEMA_VERSION = 20260714  # 任务本地 mutation 序号与可恢复快照（expand-only）
+BACKEND_SCHEMA_VERSION = 20260727  # 深度解析设置与任务队列按 sandbox 隔离
 
 
 # R6：内置罗永浩写作风格的 distilled prompt（手工 distill，不依赖在线抓取，避免外部依赖）。
@@ -47,9 +56,13 @@ _LUOYONGHAO_STYLE_PROMPT = """你正在模仿罗永浩的写作风格。这种�
 
 
 class Database:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, initialize_schema: bool = True):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not initialize_schema and not self.db_path.is_file():
+            raise FileNotFoundError(
+                f"verify-only 数据库不存在，拒绝由 sqlite 隐式创建：{self.db_path}"
+            )
         self._lock = threading.RLock()  # RLock 允许事务内嵌套调用 execute (本线程重入)
         self._in_transaction = False    # Sprint 2 事务支持: True 时 execute 不 commit
         self._tx_depth = 0              # 嵌套深度: 0=无事务, >0=有事务
@@ -61,7 +74,20 @@ class Database:
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         try:
             self.conn.row_factory = sqlite3.Row
-            self._init_schema()
+            if initialize_schema:
+                self._init_schema()
+                install_lab_sqlite_write_authorizer(self.conn)
+            else:
+                # These are connection-local safety settings, not persistent
+                # schema mutations.  A verified LAB template must never call
+                # _init_schema or migration code in the live process.
+                self.conn.execute("PRAGMA foreign_keys=ON")
+                self.conn.execute("PRAGMA busy_timeout=5000")
+                if not install_lab_sqlite_write_authorizer(self.conn):
+                    raise RuntimeError(
+                        "verify-only 数据库只允许在已验证的隔离实验权威下打开"
+                    )
+                seal_lab_sqlite_schema_mutations(self.conn)
         except Exception:
             try:
                 if self.conn.in_transaction:
@@ -234,6 +260,63 @@ class Database:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
                 );
+
+                -- Compatibility is never inferred from a missing import id.
+                -- A legacy document may cross the new public read gate only
+                -- after an explicit, auditable reconciliation decision.
+                CREATE TABLE IF NOT EXISTS legacy_document_authority_allowlist (
+                    document_id TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL,
+                    contract_version TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    approved_by TEXT NOT NULL,
+                    approved_at TEXT NOT NULL,
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE,
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_legacy_document_authority_scope
+                    ON legacy_document_authority_allowlist(client_id, contract_version);
+
+                -- 系统生成资料与直接创建资料不伪装成导入批次；它们在文件、来源、
+                -- 正文和知识版本全部完成后，以独立的最终回执通过统一读取闸门。
+                CREATE TABLE IF NOT EXISTS document_materialization_receipts (
+                    receipt_id TEXT PRIMARY KEY,
+                    contract_version TEXT NOT NULL,
+                    materialization_kind TEXT NOT NULL,
+                    operation_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    client_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    v2_document_id TEXT NOT NULL,
+                    knowledge_document_id TEXT NOT NULL,
+                    source_registry_id TEXT NOT NULL,
+                    source_content_hash TEXT NOT NULL,
+                    source_lifecycle_version INTEGER NOT NULL,
+                    projection_content_hash TEXT NOT NULL,
+                    projection_payload_sha256 TEXT NOT NULL DEFAULT '',
+                    published_path TEXT NOT NULL,
+                    published_file_sha256 TEXT NOT NULL,
+                    published_file_size INTEGER NOT NULL,
+                    managed_path TEXT NOT NULL,
+                    managed_file_sha256 TEXT NOT NULL DEFAULT '',
+                    managed_file_size INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    committed_at TEXT NOT NULL,
+                    CHECK(materialization_kind IN ('canonical', 'direct')),
+                    CHECK(state IN ('committed', 'revoked')),
+                    UNIQUE(
+                        client_id, document_id, source_registry_id,
+                        source_lifecycle_version, projection_content_hash
+                    ),
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE,
+                    FOREIGN KEY(v2_document_id) REFERENCES v2_documents(id) ON DELETE CASCADE,
+                    FOREIGN KEY(knowledge_document_id) REFERENCES knowledge_documents(id) ON DELETE CASCADE,
+                    FOREIGN KEY(source_registry_id) REFERENCES source_registry(source_id) ON DELETE RESTRICT
+                );
+                CREATE INDEX IF NOT EXISTS idx_document_materialization_receipt_current
+                    ON document_materialization_receipts(client_id, document_id, created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS source_tree_snapshots (
                     id TEXT PRIMARY KEY,
@@ -531,6 +614,32 @@ class Database:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(job_id) REFERENCES knowledge_jobs(id) ON DELETE CASCADE
                 );
+
+                -- 数据中心派生效果的统一 exactly-once 回执。每个持久任务的每个
+                -- 阶段只有一个身份；业务写入与 applied 状态由调用方放在同一事务。
+                CREATE TABLE IF NOT EXISTS data_center_effect_receipts (
+                    job_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    branch_type TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    request_hash TEXT NOT NULL,
+                    input_fingerprint TEXT NOT NULL,
+                    fencing_token INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('prepared', 'applied')),
+                    prepared_payload_json TEXT NOT NULL,
+                    result_json TEXT NOT NULL DEFAULT 'null',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    applied_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(job_id, stage),
+                    FOREIGN KEY(job_id) REFERENCES knowledge_jobs(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_data_center_effect_receipts_scope
+                    ON data_center_effect_receipts(
+                        client_id, sandbox_id, organization_id, branch_type, status
+                    );
 
                 CREATE TABLE IF NOT EXISTS knowledge_search_runs (
                     id TEXT PRIMARY KEY,
@@ -1147,6 +1256,8 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS organization_dna_v2_items (
                     id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
                     module_kind TEXT NOT NULL,
                     title TEXT NOT NULL,
                     content_markdown TEXT NOT NULL,
@@ -1173,6 +1284,8 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS organization_dna_refresh_runs (
                     id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
                     job_type TEXT NOT NULL DEFAULT 'organization_dna_refresh',
                     status TEXT NOT NULL,
                     trigger_source TEXT NOT NULL DEFAULT 'manual',
@@ -1188,6 +1301,8 @@ class Database:
                 CREATE TABLE IF NOT EXISTS organization_dna_refresh_events (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
                     level TEXT NOT NULL,
                     message TEXT NOT NULL,
                     detail_json TEXT NOT NULL DEFAULT '{}',
@@ -1432,6 +1547,18 @@ class Database:
                     last_sync_error TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS event_line_delete_tombstones (
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    cloud_instance_id TEXT NOT NULL DEFAULT '',
+                    cloud_id TEXT NOT NULL,
+                    local_id TEXT NOT NULL DEFAULT '',
+                    deleted_at TEXT NOT NULL DEFAULT '',
+                    last_sync_error TEXT NOT NULL DEFAULT '',
+                    merged_to_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (sandbox_id, organization_id, cloud_instance_id, cloud_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS event_line_activities (
                     id TEXT PRIMARY KEY,
                     event_line_id TEXT NOT NULL,
@@ -1546,6 +1673,8 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS clarification_records (
                     id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
                     scope_type TEXT NOT NULL,
                     scope_id TEXT NOT NULL,
                     slot_key TEXT NOT NULL,
@@ -1553,14 +1682,18 @@ class Database:
                     status TEXT NOT NULL DEFAULT 'pending',
                     answer_text TEXT,
                     write_scope_json TEXT NOT NULL DEFAULT '[]',
+                    producer_context_json TEXT NOT NULL DEFAULT '{}',
+                    write_target_schema_version INTEGER NOT NULL DEFAULT 1,
                     resolved_fact_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_by_user_id TEXT NOT NULL DEFAULT '',
+                    answered_by_user_id TEXT NOT NULL DEFAULT '',
+                    record_version INTEGER NOT NULL DEFAULT 1,
+                    idempotency_key TEXT NOT NULL DEFAULT '',
                     reusable INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     answered_at TEXT,
                     updated_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_clarification_scope
-                    ON clarification_records(scope_type, scope_id, status, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS strategic_cockpit_snapshots (
                     client_id TEXT PRIMARY KEY,
@@ -1726,6 +1859,23 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_task_attachments_event_line
                     ON task_attachments(event_line_id, created_at DESC);
 
+                CREATE TABLE IF NOT EXISTS mobile_recording_ingests (
+                    sandbox_id TEXT NOT NULL,
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    recording_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (sandbox_id, organization_id, recording_id),
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE,
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_mobile_recording_ingests_client_created
+                    ON mobile_recording_ingests(sandbox_id, client_id, created_at DESC);
+
                 CREATE TABLE IF NOT EXISTS task_attachments_cloud (
                     id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL,
@@ -1775,6 +1925,44 @@ class Database:
                     pending_sync_action TEXT NOT NULL DEFAULT '',
                     last_sync_error TEXT NOT NULL DEFAULT ''
                 );
+
+                -- Drafts are a separate authority from submitted reviews.  A
+                -- post-submit autosave must never rewrite the official row.
+                CREATE TABLE IF NOT EXISTS weekly_review_drafts (
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    operator_id TEXT NOT NULL DEFAULT '',
+                    week_label TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(sandbox_id, organization_id, user_id, week_label)
+                );
+                CREATE INDEX IF NOT EXISTS idx_weekly_review_drafts_operator_week
+                    ON weekly_review_drafts(sandbox_id, organization_id, operator_id, week_label);
+
+                -- Append-only publication ledger. ``weekly_reviews`` remains
+                -- the latest projection consumed by legacy readers; every
+                -- formal submit is preserved here as an immutable revision.
+                CREATE TABLE IF NOT EXISTS weekly_review_versions (
+                    id TEXT PRIMARY KEY,
+                    review_id TEXT NOT NULL,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    week_label TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    source_snapshot_json TEXT NOT NULL,
+                    submitted_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(sandbox_id, organization_id, user_id, week_label, revision),
+                    UNIQUE(sandbox_id, organization_id, user_id, week_label, content_hash),
+                    FOREIGN KEY(review_id) REFERENCES weekly_reviews(id) ON DELETE RESTRICT
+                );
+                CREATE INDEX IF NOT EXISTS idx_weekly_review_versions_review_revision
+                    ON weekly_review_versions(review_id, revision DESC);
 
                 CREATE TABLE IF NOT EXISTS weekly_review_task_entries (
                     id TEXT PRIMARY KEY,
@@ -2477,6 +2665,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS badge_unlock_records (
                     id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT 'sbx_local_default',
                     user_id TEXT NOT NULL,
                     user_name TEXT NOT NULL DEFAULT '',
                     badge_id TEXT NOT NULL,
@@ -2489,7 +2678,7 @@ class Database:
                     unlocked_at TEXT NOT NULL,
                     historical INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
-                    UNIQUE(user_id, badge_id)
+                    UNIQUE(sandbox_id, user_id, badge_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_badge_unlock_user_created
                     ON badge_unlock_records(user_id, unlocked_at DESC);
@@ -2675,6 +2864,11 @@ class Database:
             # workspace login/sync.
             from app.services.source_registry_store import ensure_schema as ensure_source_registry_schema
             ensure_source_registry_schema(self)
+            # 来源资格的单调代次是所有派生读取/写入的基础设施，必须在
+            # 任何业务事务开始前存在。这里只初始化这一列；撤销命令、
+            # 文件移动等业务表仍由生命周期服务按需建立。
+            from app.services.source_lifecycle import ensure_lifecycle_version_schema
+            ensure_lifecycle_version_schema(self)
             # 智能导入会话必须有自己的沙箱归属。历史行仅允许从已存在的
             # parent client -> sandbox 关系回填；无 client/无有效 sandbox 的行
             # 保持空值并被业务层 fail-closed，绝不能猜成当前活动沙箱。
@@ -2711,8 +2905,47 @@ class Database:
                 ON import_story_sessions(sandbox_id, status, updated_at DESC)
                 """
             )
+            # 组织 DNA 是组织级记忆，不能依赖“当前活动工作区”隐式归属。
+            # 历史无 scope 行保持空值并由业务层隔离；这里绝不猜测它属于哪个组织。
+            for table_name in (
+                "organization_dna_v2_items",
+                "organization_dna_refresh_runs",
+                "organization_dna_refresh_events",
+            ):
+                self._ensure_column(table_name, "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(table_name, "organization_id", "TEXT NOT NULL DEFAULT ''")
+            self.conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_org_dna_v2_items_scope_kind_status
+                    ON organization_dna_v2_items(
+                        sandbox_id, organization_id, module_kind, status, updated_at DESC
+                    );
+                CREATE INDEX IF NOT EXISTS idx_org_dna_v2_items_scope_source
+                    ON organization_dna_v2_items(
+                        sandbox_id, organization_id, source_type, source_id
+                    );
+                CREATE INDEX IF NOT EXISTS idx_org_dna_refresh_runs_scope_created
+                    ON organization_dna_refresh_runs(
+                        sandbox_id, organization_id, created_at DESC
+                    );
+                CREATE INDEX IF NOT EXISTS idx_org_dna_refresh_events_scope_run
+                    ON organization_dna_refresh_events(
+                        sandbox_id, organization_id, run_id, created_at ASC
+                    );
+                """
+            )
             # 迭代 2：v2_chunks 追加 entity_ids_json 字段（JSON 数组）
             self._ensure_column("v2_chunks", "entity_ids_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(
+                "document_materialization_receipts",
+                "projection_payload_sha256",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            self._ensure_column(
+                "document_materialization_receipts",
+                "managed_file_sha256",
+                "TEXT NOT NULL DEFAULT ''",
+            )
             # meeting-spine Phase0: entities(person) 身份解析锚点。
             # resolved_kind: 'internal'(益语员工→mirror_users) / 'client'(客户方→cloud_external_persons) / 'unknown'
             # 解析后的稳定 id 落在 entity 行(一处), atomic_facts.speaker_entity_id 只指向本地 entities。
@@ -2840,6 +3073,11 @@ class Database:
             self._ensure_column("imports", "duplicate_count", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("imports", "unsupported_count", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("imports", "version_upgrade_count", "INTEGER NOT NULL DEFAULT 0")
+            # 导入终态不能从累计 skipped_count 反推；预检跳过与运行时
+            # 去重跳过必须分别留存，重启恢复时才能幂等重算。
+            self._ensure_column("imports", "preflight_skipped_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("imports", "failure_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("imports", "result_kind", "TEXT NOT NULL DEFAULT ''")
             # 修复：document_cards 缺 9 个列（多处 SELECT 引用但 schema 未建）
             self._ensure_column("document_cards", "purpose", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("document_cards", "audience", "TEXT NOT NULL DEFAULT ''")
@@ -3082,6 +3320,7 @@ class Database:
                 -- 修复：补建 local_model_tasks 表（local_model_optimizer 用）
                 CREATE TABLE IF NOT EXISTS local_model_tasks (
                     id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
                     task_type TEXT NOT NULL,
                     client_id TEXT NOT NULL DEFAULT '',
                     knowledge_document_id TEXT NOT NULL DEFAULT '',
@@ -3215,6 +3454,7 @@ class Database:
                     semantic_role TEXT NOT NULL DEFAULT 'unknown',
                     semantic_confidence REAL NOT NULL DEFAULT 0.0,
                     parse_notes_json TEXT NOT NULL DEFAULT '[]',
+                    activation_state TEXT NOT NULL DEFAULT 'active',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE,
@@ -3223,8 +3463,11 @@ class Database:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_structured_tables_doc_sheet
                     ON structured_tables(v2_document_id, sheet_name);
                 CREATE INDEX IF NOT EXISTS idx_structured_tables_client_role
-                    ON structured_tables(client_id, semantic_role);
+                    ON structured_tables(client_id, activation_state, semantic_role);
                 """
+            )
+            self._ensure_column(
+                "structured_tables", "activation_state", "TEXT NOT NULL DEFAULT 'active'"
             )
             self._ensure_column("v2_documents", "markdown_path", "TEXT")
             self._ensure_column("v2_documents", "markdown_content", "TEXT NOT NULL DEFAULT ''")
@@ -3293,6 +3536,7 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS writing_skills (
                     id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
                     name TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
                     distilled_md TEXT NOT NULL DEFAULT '',
@@ -3303,6 +3547,22 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_writing_skills_sort
                     ON writing_skills(sort_order, created_at);
+                """
+            )
+            self._ensure_column("writing_skills", "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+            # 旧版自定义写作风格没有组织归属，迁移时只能归入本机草稿；
+            # 内置风格保持空 sandbox，作为所有空间可读的只读模板。
+            self.conn.execute(
+                """
+                UPDATE writing_skills
+                SET sandbox_id = 'sbx_local_default'
+                WHERE is_builtin = 0 AND COALESCE(sandbox_id, '') = ''
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_writing_skills_sandbox_sort
+                ON writing_skills(sandbox_id, is_builtin, sort_order, created_at)
                 """
             )
             self._seed_builtin_writing_skills()
@@ -3405,6 +3665,7 @@ class Database:
             #   - 客户官方渠道列表（官网/公众号/微博/B站/招聘/合作方），JSON 数组
             #   - documents 加时间维度字段，支持「持续追踪 + 看变化」
             self._ensure_column("clients", "official_channels_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column("clients", "official_channels_revision", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("documents", "published_at", "TEXT")
             self._ensure_column("documents", "source_fetched_at", "TEXT")
             self._ensure_column("documents", "source_revision_no", "INTEGER NOT NULL DEFAULT 1")
@@ -3416,6 +3677,8 @@ class Database:
                 CREATE TABLE IF NOT EXISTS website_audit_snapshots (
                     id TEXT PRIMARY KEY,
                     client_id TEXT NOT NULL,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
                     target_url TEXT NOT NULL,
                     final_url TEXT NOT NULL DEFAULT '',
                     performance INTEGER,
@@ -3445,15 +3708,23 @@ class Database:
                 CREATE TABLE IF NOT EXISTS brand_mirror_snapshots (
                     id TEXT PRIMARY KEY,
                     client_id TEXT NOT NULL,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
                     corpus_doc_count INTEGER NOT NULL DEFAULT 0,
                     corpus_char_count INTEGER NOT NULL DEFAULT 0,
                     website_audit_id TEXT,
+                    source_input_manifest_json TEXT NOT NULL DEFAULT '{}',
+                    source_input_manifest_sha256 TEXT NOT NULL DEFAULT '',
+                    model_request_sha256 TEXT NOT NULL DEFAULT '',
+                    source_strategy_revision INTEGER NOT NULL DEFAULT 0,
                     self_presentation_json TEXT NOT NULL DEFAULT '[]',
                     blindspots_json TEXT NOT NULL DEFAULT '[]',
                     consistency_text TEXT NOT NULL DEFAULT '',
                     media_coverage_json TEXT NOT NULL DEFAULT '[]',
                     partners_json TEXT NOT NULL DEFAULT '[]',
                     word_cloud_json TEXT NOT NULL DEFAULT '[]',
+                    stakeholder_perceivability_json TEXT NOT NULL DEFAULT '[]',
+                    strategy_alignment_score INTEGER,
                     llm_model TEXT NOT NULL DEFAULT '',
                     llm_raw_json TEXT NOT NULL DEFAULT '{}',
                     error TEXT,
@@ -3463,6 +3734,179 @@ class Database:
                     ON brand_mirror_snapshots(client_id, created_at DESC);
                 """
             )
+            for table_name in ("website_audit_snapshots", "brand_mirror_snapshots"):
+                self._ensure_column(table_name, "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(table_name, "organization_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(
+                "brand_mirror_snapshots",
+                "source_input_manifest_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            )
+            self._ensure_column(
+                "brand_mirror_snapshots",
+                "source_input_manifest_sha256",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            self._ensure_column(
+                "brand_mirror_snapshots",
+                "model_request_sha256",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            self._ensure_column(
+                "brand_mirror_snapshots",
+                "source_strategy_revision",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            self._ensure_column(
+                "brand_mirror_snapshots",
+                "stakeholder_perceivability_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )
+            self._ensure_column(
+                "brand_mirror_snapshots",
+                "strategy_alignment_score",
+                "INTEGER",
+            )
+            # Expand-only scope backfill: the client is the authoritative parent.
+            # Rows whose parent no longer exists stay fail-closed with empty scope.
+            for table_name in ("website_audit_snapshots", "brand_mirror_snapshots"):
+                self.conn.execute(
+                    f"""
+                    UPDATE {table_name}
+                       SET sandbox_id = COALESCE((
+                               SELECT c.sandbox_id
+                                 FROM clients c
+                                WHERE c.id = {table_name}.client_id
+                           ), '')
+                     WHERE COALESCE(sandbox_id, '') = ''
+                    """
+                )
+                self.conn.execute(
+                    f"""
+                    UPDATE {table_name}
+                       SET organization_id = COALESCE((
+                               SELECT s.organization_id
+                                 FROM clients c
+                                 JOIN sandboxes s ON s.id = c.sandbox_id
+                                WHERE c.id = {table_name}.client_id
+                           ), '')
+                     WHERE COALESCE(organization_id, '') = ''
+                    """
+                )
+            self.conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_website_audit_scope
+                    ON website_audit_snapshots(
+                        sandbox_id, organization_id, client_id, created_at DESC
+                    );
+                CREATE INDEX IF NOT EXISTS idx_brand_mirror_scope
+                    ON brand_mirror_snapshots(
+                        sandbox_id, organization_id, client_id, created_at DESC
+                    );
+                """
+            )
+            # P14-D · 战略文档权威来源 + 品牌战略树派生结果。
+            #
+            # 两组 HTTP 入口和前台早已存在，但旧建库脚本漏掉了物理表，导致全新
+            # 数据库在上传、读取或抽取时直接报 no such table。战略文档是用户
+            # 上传的唯一权威事实；抽取结果只是可重建、可人工确认的派生投影。
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS client_strategic_documents (
+                    client_id TEXT NOT NULL,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    doc_type TEXT NOT NULL
+                        CHECK(doc_type IN ('strategy', 'methodology')),
+                    file_name TEXT NOT NULL DEFAULT '',
+                    md_content TEXT NOT NULL DEFAULT '',
+                    content_sha256 TEXT NOT NULL DEFAULT '',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    uploaded_at TEXT NOT NULL DEFAULT '',
+                    uploaded_by TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(client_id, doc_type),
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS client_brand_strategy_extracts (
+                    client_id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    strategic_objective TEXT NOT NULL DEFAULT '',
+                    strategic_objective_sources_json TEXT NOT NULL DEFAULT '[]',
+                    methodology TEXT NOT NULL DEFAULT '',
+                    methodology_sources_json TEXT NOT NULL DEFAULT '[]',
+                    stakeholders_json TEXT NOT NULL DEFAULT '[]',
+                    source_strategy_md_hash TEXT NOT NULL DEFAULT '',
+                    source_methodology_md_hash TEXT NOT NULL DEFAULT '',
+                    llm_model TEXT NOT NULL DEFAULT '',
+                    llm_raw_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT,
+                    extracted_at TEXT NOT NULL DEFAULT '',
+                    confirmed_by TEXT,
+                    confirmed_at TEXT,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+                );
+                """
+            )
+            # expand-only 兼容：某些历史开发库可能由未入仓脚本提前建过这两张表。
+            for table_name in (
+                "client_strategic_documents",
+                "client_brand_strategy_extracts",
+            ):
+                self._ensure_column(table_name, "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(table_name, "organization_id", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(table_name, "revision", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(
+                "client_strategic_documents",
+                "content_sha256",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            self.conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_client_strategic_docs_scope
+                    ON client_strategic_documents(
+                        sandbox_id, organization_id, client_id, doc_type
+                    );
+                CREATE INDEX IF NOT EXISTS idx_client_brand_strategy_extracts_scope
+                    ON client_brand_strategy_extracts(
+                        sandbox_id, organization_id, updated_at DESC
+                    );
+                """
+            )
+            # 只从唯一父级 clients.sandbox_id / sandboxes.organization_id 回填空值，
+            # 不覆盖已有非空范围声明，也不靠客户名或云地址猜测身份。
+            for table_name in (
+                "client_strategic_documents",
+                "client_brand_strategy_extracts",
+            ):
+                self.conn.execute(
+                    f"""
+                    UPDATE {table_name}
+                       SET sandbox_id = COALESCE(
+                           (SELECT c.sandbox_id FROM clients c
+                             WHERE c.id = {table_name}.client_id),
+                           ''
+                       )
+                     WHERE COALESCE(sandbox_id, '') = ''
+                    """
+                )
+                self.conn.execute(
+                    f"""
+                    UPDATE {table_name}
+                       SET organization_id = COALESCE(
+                           (
+                               SELECT s.organization_id
+                                 FROM clients c
+                                 JOIN sandboxes s ON s.id = c.sandbox_id
+                                WHERE c.id = {table_name}.client_id
+                           ),
+                           ''
+                       )
+                     WHERE COALESCE(organization_id, '') = ''
+                    """
+                )
             # P9 证据等级（2026-05-19）：3 类源严格分层，防止爬虫观察污染客户事实库
             #   - first_party: 客户自报 (task/meeting/weekly_review/event_line/user_upload)
             #   - third_party_authoritative: 权威外部 (民政/工商/慈善中国/天眼查)
@@ -3513,6 +3957,51 @@ class Database:
             # meeting-spine ② 修 pre-existing bug: _mark_task_completed 写 output_hash 但该列从未建过
             # → 深读 worker 完成任务报 "no such column" → 标 failed → 深加工几乎全 0。CREATE 已补, 此为存量库迁移。
             self._ensure_column("local_model_tasks", "output_hash", "TEXT NOT NULL DEFAULT ''")
+            # 深度解析队列必须跟随客户的权威 workspace 归属。旧任务只从唯一父级
+            # clients.sandbox_id 回填；找不到父级或父级本身无归属时保持空值并停止被
+            # worker claim，禁止把孤儿任务猜进当前组织或本机草稿。
+            self._ensure_column("local_model_tasks", "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+            self.conn.execute(
+                """
+                UPDATE local_model_tasks
+                   SET sandbox_id = COALESCE((
+                           SELECT c.sandbox_id
+                             FROM clients c
+                            WHERE c.id = local_model_tasks.client_id
+                              AND COALESCE(c.sandbox_id, '') != ''
+                            LIMIT 1
+                       ), '')
+                 WHERE COALESCE(sandbox_id, '') = ''
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_local_model_tasks_sandbox_status
+                    ON local_model_tasks(sandbox_id, status, priority, created_at)
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_local_model_tasks_sandbox_client
+                    ON local_model_tasks(sandbox_id, client_id, status)
+                """
+            )
+            # 历史深读偏好是设备级 settings；迁移时只能归入内部本机草稿。组织空间
+            # 必须从自己的 sandbox_settings 使用默认值或显式保存，不能继承另一空间
+            # 的模型模式、手动运行开关或优先客户。
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO sandbox_settings(
+                    sandbox_id, key, value, updated_at
+                )
+                SELECT 'sbx_local_default', key, value, datetime('now')
+                  FROM settings
+                 WHERE key = 'settings.local_model_optimization'
+                   AND EXISTS (
+                       SELECT 1 FROM sandboxes WHERE id = 'sbx_local_default'
+                   )
+                """
+            )
             # 事件发生时间 (≠ 录入时间)
             self._ensure_column("atomic_facts", "time_anchor", "TEXT")
             # 维度 5: 生命周期 (N3 A4 预留 — verification + N2 引用规则的关键)
@@ -4260,7 +4749,7 @@ class Database:
                     """
                 )
                 self.conn.commit()
-            except Exception:
+            except BaseException:
                 self.conn.rollback()
                 raise
             self.conn.execute(
@@ -4430,6 +4919,47 @@ class Database:
                 self._ensure_column(table_name, "visibility_scope", "TEXT NOT NULL DEFAULT 'project_public'")
                 self._ensure_column(table_name, "content_domain", "TEXT NOT NULL DEFAULT 'work'")
                 self._ensure_column(table_name, "lifecycle_status", "TEXT NOT NULL DEFAULT 'active'")
+                existing_columns = {
+                    str(row["name"])
+                    for row in self.conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+                }
+                eligibility_was_missing = "content_search_eligible" not in existing_columns
+                self._ensure_column(
+                    table_name,
+                    "content_search_eligible",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )
+                self._ensure_column(
+                    table_name,
+                    "content_search_reason",
+                    "TEXT NOT NULL DEFAULT 'awaiting_content_assessment'",
+                )
+                if eligibility_was_missing:
+                    # Preserve only the effective legacy decision.  Revoked or
+                    # already-unsearchable rows remain ineligible; every new row
+                    # starts fail-closed until ingestion explicitly assesses it.
+                    self.conn.execute(
+                        f"""
+                        UPDATE {table_name}
+                           SET content_search_eligible=CASE
+                                   WHEN lifecycle_status='active' AND COALESCE(is_searchable, 0)=1
+                                   THEN 1 ELSE 0 END,
+                               content_search_reason=CASE
+                                   WHEN lifecycle_status='active' AND COALESCE(is_searchable, 0)=1
+                                   THEN 'legacy_effective_state_preserved'
+                                   ELSE 'legacy_effective_state_closed' END
+                        """
+                    )
+            # Smart Import writes these three lineage fields on the authoritative
+            # ``documents`` row before asynchronous OCR begins.  They used to be
+            # referenced only by the writer, so a clean database could copy the
+            # file and then fail the INSERT while the session was still reported
+            # as imported.  Keep the columns in the normal idempotent startup
+            # migration so every fresh laboratory/runtime database has the same
+            # contract before the first frontend import.
+            self._ensure_column("documents", "document_role", "TEXT NOT NULL DEFAULT 'unknown'")
+            self._ensure_column("documents", "subject_entity_name", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("documents", "import_story_session_id", "TEXT")
             self._ensure_column("memory_facts", "organization_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("memory_facts", "sandbox_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("memory_facts", "department_id", "TEXT NOT NULL DEFAULT ''")
@@ -4441,6 +4971,31 @@ class Database:
             self._ensure_column("memory_facts", "content_domain", "TEXT NOT NULL DEFAULT 'work'")
             self._ensure_column("memory_facts", "lifecycle_status", "TEXT NOT NULL DEFAULT 'active'")
             self._ensure_column("memory_facts", "superseded_by_event_id", "TEXT NOT NULL DEFAULT ''")
+            # Existing tables are not changed by CREATE TABLE IF NOT EXISTS.
+            # Add every column used by the clarification indexes first, then
+            # build the indexes.  An empty legacy scope is intentionally
+            # fail-closed; startup must not guess which client owned an old row.
+            self._ensure_column("clarification_records", "scope_type", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("clarification_records", "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("clarification_records", "organization_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("clarification_records", "producer_context_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column("clarification_records", "write_target_schema_version", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column("clarification_records", "created_by_user_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("clarification_records", "answered_by_user_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("clarification_records", "record_version", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column("clarification_records", "idempotency_key", "TEXT NOT NULL DEFAULT ''")
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clarification_scope
+                    ON clarification_records(scope_type, scope_id, status, updated_at DESC)
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clarification_tenant_scope
+                    ON clarification_records(sandbox_id, organization_id, status, updated_at DESC)
+                """
+            )
             self.conn.execute(
                 """
                 UPDATE memory_facts
@@ -4678,6 +5233,12 @@ class Database:
                 """
                 CREATE INDEX IF NOT EXISTS idx_documents_data_center_scope
                 ON documents(client_id, visibility_scope, content_domain, lifecycle_status, created_at)
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_documents_smart_import_session
+                ON documents(client_id, import_story_session_id)
                 """
             )
             self.conn.execute(
@@ -5009,10 +5570,78 @@ class Database:
                     overall_confidence REAL NOT NULL DEFAULT 0.0,
                     open_clarifications_count INTEGER NOT NULL DEFAULT 0,
                     record_json TEXT NOT NULL DEFAULT '{}',
+                    clarifications_json TEXT NOT NULL DEFAULT '[]',
+                    clarifications_synced_at TEXT NOT NULL DEFAULT '',
                     source TEXT NOT NULL DEFAULT 'cloud',
                     mirrored_at TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
                 );
+
+                -- 战略叙事镜像的授权快照。镜像不是新的事实权威，只是一个可撤销缓存；
+                -- 每次读取必须用这里的稳定来源重新鉴权。authorization_snapshot
+                -- 哨兵用于区分“本次已验证但没有文件来源”和“旧镜像从未记录来源”。
+                CREATE TABLE IF NOT EXISTS client_narrative_source_dependencies (
+                    client_id TEXT NOT NULL,
+                    dependency_type TEXT NOT NULL
+                        CHECK(dependency_type IN (
+                            'source_registry', 'authorization_snapshot',
+                            'client', 'v2_document', 'knowledge_document', 'document_card', 'memory_fact',
+                            'event_line', 'meeting', 'task', 'evidence_card',
+                            'theme_cluster', 'open_question', 'judgment_version',
+                            'analysis_run', 'client_dna_document'
+                        )),
+                    dependency_id TEXT NOT NULL,
+                    dependency_version TEXT NOT NULL DEFAULT '',
+                    authorized_sandbox_id TEXT NOT NULL,
+                    authorized_organization_id TEXT NOT NULL DEFAULT '',
+                    authorized_at TEXT NOT NULL,
+                    PRIMARY KEY(client_id, dependency_type, dependency_id),
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_narrative_dependency_source
+                    ON client_narrative_source_dependencies(
+                        dependency_type, dependency_id, client_id
+                    );
+
+                -- 通用派生投影授权快照。AI 叙事、摘要等持久化结果只是缓存，
+                -- 读取时必须按稳定来源重新鉴权；避免为每个页面再造一张依赖表。
+                CREATE TABLE IF NOT EXISTS derived_projection_source_dependencies (
+                    projection_type TEXT NOT NULL,
+                    projection_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    dependency_type TEXT NOT NULL
+                        CHECK(dependency_type IN (
+                            'source_registry', 'authorization_snapshot',
+                            'client', 'chat_message', 'v2_document', 'knowledge_document',
+                            'document_card', 'memory_fact', 'event_line',
+                            'meeting', 'task', 'evidence_card', 'theme_cluster',
+                            'open_question', 'judgment_version', 'analysis_run',
+                            'client_dna_document', 'organization_notebook_input',
+                            'projection_input_manifest',
+                            -- Legacy storage compatibility only: old rows remain
+                            -- unreadable until regenerated with the generic receipt.
+                            'client_narrative_input_manifest',
+                            'client_narrative_methodology',
+                            'atomic_fact', 'glossary_term', 'glossary_attribute'
+                        )),
+                    dependency_id TEXT NOT NULL,
+                    dependency_version TEXT NOT NULL DEFAULT '',
+                    authorized_sandbox_id TEXT NOT NULL,
+                    authorized_organization_id TEXT NOT NULL DEFAULT '',
+                    authorized_at TEXT NOT NULL,
+                    PRIMARY KEY(
+                        projection_type, projection_id, dependency_type, dependency_id
+                    ),
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_derived_projection_dependency_lookup
+                    ON derived_projection_source_dependencies(
+                        projection_type, projection_id, client_id
+                    );
+                CREATE INDEX IF NOT EXISTS idx_derived_projection_dependency_source
+                    ON derived_projection_source_dependencies(
+                        dependency_type, dependency_id, client_id
+                    );
 
                 -- L1: 能力周快照（让"方向感"成为成长中心一等公民）
                 -- 每周日（或懒触发）写入一行，记录当周末该用户每个能力的 currentScore / totalXp。
@@ -5046,6 +5675,20 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_growth_rec_feedback_source
                     ON growth_recommendation_feedback(source, source_id);
                 """
+            )
+            # CREATE TABLE IF NOT EXISTS 不会更新已存在表的列或 CHECK。
+            # 早期依赖表没有 dependency_version，也只允许文件来源；
+            # 必须先做保数据的原子换表，再让叙事/DNA 等新投影写入。
+            self._migrate_derived_projection_source_dependencies_schema()
+            self._ensure_column(
+                "client_narrative_local_mirror",
+                "clarifications_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )
+            self._ensure_column(
+                "client_narrative_local_mirror",
+                "clarifications_synced_at",
+                "TEXT NOT NULL DEFAULT ''",
             )
             self._ensure_column("tasks", "glossary_term_ids", "TEXT NOT NULL DEFAULT '[]'")
 
@@ -5105,6 +5748,7 @@ class Database:
             self._ensure_column("growth_validation_events", "updated_at", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("xp_ledger", "sandbox_id", "TEXT NOT NULL DEFAULT 'sbx_local_default'")
             self._ensure_column("badge_unlock_records", "sandbox_id", "TEXT NOT NULL DEFAULT 'sbx_local_default'")
+            self._ensure_badge_unlock_scope_unique()
             self._ensure_column("learning_recommendations", "sandbox_id", "TEXT NOT NULL DEFAULT 'sbx_local_default'")
             self.conn.executescript(
                 """
@@ -5122,13 +5766,12 @@ class Database:
                     ON learning_recommendations(sandbox_id, user_id, created_at DESC);
                 """
             )
+            self._ensure_weekly_review_user_week_unique_index()
 
-            # event_line_delete_tombstones 表早就有了，但缺一列 merged_to_id —
-            # 合并事件线时记录"源被合并到了哪条目标 event_line"。
-            # 之后云端 pull 拉回 tasks 时，如果发现 task.eventLineId 命中了
-            # 这个 tombstone，会把它重定向到 merged_to_id（而不是写回已删的源 id），
-            # 否则本地 task 的 event_line_id 会被云端反向覆盖、任务数对不上。
-            self._ensure_column("event_line_delete_tombstones", "merged_to_id", "TEXT NOT NULL DEFAULT ''")
+            # 旧表仅以 cloud_id 为全局主键；同一组织连接多个云实例时会跨工作区误命中。
+            # 迁移为完整云身份复合键。旧行无法证明生成时所属的 cloud_instance，必须
+            # 原样保留但隔离到空 scope，供审计使用且永不命中任何活动组织云。
+            self._migrate_event_line_delete_tombstones_scope()
 
             # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
             # P0.5 · 字典属性表 (数值/事实型属性 → cite 锚点, 防幻觉核心)
@@ -5378,6 +6021,10 @@ class Database:
                     id TEXT PRIMARY KEY,
                     client_id TEXT NOT NULL,
                     event_line_id TEXT,
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    output_scope TEXT NOT NULL DEFAULT 'shared',
                     period_start TEXT,
                     period_end TEXT,
                     intent_hint TEXT,
@@ -5400,6 +6047,13 @@ class Database:
                 );
                 """
             )
+            # Compatibility migration only: old report rows remain readable through
+            # their authoritative client/event-line bindings, while every new row
+            # stores the frozen workspace and actor explicitly.
+            self._ensure_column("report_runs", "sandbox_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("report_runs", "organization_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("report_runs", "created_by", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("report_runs", "output_scope", "TEXT NOT NULL DEFAULT 'shared'")
             self.conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_report_runs_client
@@ -5594,6 +6248,16 @@ class Database:
 
             backfill_async_job_sandbox_ids(self)
 
+            # 运行期服务结构只有这一处建设入口，而且必须位于所有核心表和
+            # 迁移完成之后。过去多个 worker、接口和查询路径会临时
+            # CREATE/ALTER，导致启动时序决定系统是否可用。现在先建设、再
+            # 只读验收，应用封印后只能要求合同存在，绝不能现场补表。
+            from app.services.runtime_schema_contracts import (
+                initialize_runtime_schema_contracts,
+            )
+
+            initialize_runtime_schema_contracts(self)
+
             # 第一档 #1 fix: user_version 现在在所有迁移完 + 最后 commit 之前的一步写,
             # 确保中途崩不会被错标"已迁移". 这是上次 (20260518) db 损坏的根因修复.
             current_schema_version = int(self.conn.execute("PRAGMA user_version").fetchone()[0] or 0)
@@ -5671,6 +6335,459 @@ class Database:
             self.conn.execute(
                 f"UPDATE {table_name} SET {column_name} = {default_literal} WHERE {column_name} IS NULL"
             )
+
+    def _migrate_derived_projection_source_dependencies_schema(self) -> None:
+        """Expand the projection dependency contract without losing old evidence.
+
+        SQLite cannot alter a table-level ``CHECK`` constraint.  A legacy table
+        therefore needs an atomic copy-and-swap even when ``dependency_version``
+        could otherwise be appended with ``ALTER TABLE``.  Unknown legacy index
+        definitions are replayed so this migration does not silently discard a
+        local operator's read path.
+        """
+
+        table_name = "derived_projection_source_dependencies"
+        stage_name = f"{table_name}__upgrade_v2"
+        table_row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        if table_row is None:
+            return
+        columns = {
+            str(row["name"]): row
+            for row in self.conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        normalized_sql = " ".join(str(table_row["sql"] or "").lower().split())
+        # Keep the legacy narrative type in the SQLite CHECK only so existing
+        # evidence can be opened without deletion. Runtime authorization never
+        # accepts it; remove it after old rows are cleared or regenerated.
+        required_dependency_types = {
+            "source_registry",
+            "authorization_snapshot",
+            "client",
+            "chat_message",
+            "v2_document",
+            "knowledge_document",
+            "document_card",
+            "memory_fact",
+            "event_line",
+            "meeting",
+            "task",
+            "evidence_card",
+            "theme_cluster",
+            "open_question",
+            "judgment_version",
+            "analysis_run",
+            "client_dna_document",
+            "organization_notebook_input",
+            "projection_input_manifest",
+            "client_narrative_input_manifest",
+            "client_narrative_methodology",
+            "atomic_fact",
+            "glossary_term",
+            "glossary_attribute",
+        }
+        version_column = columns.get("dependency_version")
+        version_is_current = bool(
+            version_column is not None
+            and int(version_column["notnull"] or 0) == 1
+            and str(version_column["dflt_value"] or "") == "''"
+        )
+        if version_is_current and all(
+            f"'{dependency_type}'" in normalized_sql
+            for dependency_type in required_dependency_types
+        ):
+            return
+
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (stage_name,),
+        ).fetchone():
+            raise sqlite3.IntegrityError(
+                "unfinished derived projection dependency migration stage exists"
+            )
+
+        legacy_indexes = [
+            str(row["sql"])
+            for row in self.conn.execute(
+                """
+                SELECT sql
+                  FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL
+                 ORDER BY name
+                """,
+                (table_name,),
+            ).fetchall()
+        ]
+        legacy_count = int(
+            self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+        )
+        dependency_version_expr = (
+            "COALESCE(dependency_version, '')"
+            if "dependency_version" in columns
+            else "''"
+        )
+        savepoint = "migrate_derived_projection_dependencies_v2"
+        self.conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            self.conn.execute(
+                f"""
+                CREATE TABLE {stage_name} (
+                    projection_type TEXT NOT NULL,
+                    projection_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    dependency_type TEXT NOT NULL
+                        CHECK(dependency_type IN (
+                            'source_registry', 'authorization_snapshot',
+                            'client', 'chat_message', 'v2_document', 'knowledge_document',
+                            'document_card', 'memory_fact', 'event_line',
+                            'meeting', 'task', 'evidence_card', 'theme_cluster',
+                            'open_question', 'judgment_version', 'analysis_run',
+                            'client_dna_document', 'organization_notebook_input',
+                            'projection_input_manifest',
+                            -- Legacy storage compatibility only; not authority.
+                            'client_narrative_input_manifest',
+                            'client_narrative_methodology',
+                            'atomic_fact', 'glossary_term', 'glossary_attribute'
+                        )),
+                    dependency_id TEXT NOT NULL,
+                    dependency_version TEXT NOT NULL DEFAULT '',
+                    authorized_sandbox_id TEXT NOT NULL,
+                    authorized_organization_id TEXT NOT NULL DEFAULT '',
+                    authorized_at TEXT NOT NULL,
+                    PRIMARY KEY(
+                        projection_type, projection_id, dependency_type, dependency_id
+                    ),
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+                )
+                """
+            )
+            self.conn.execute(
+                f"""
+                INSERT INTO {stage_name}(
+                    projection_type, projection_id, client_id, dependency_type,
+                    dependency_id, dependency_version, authorized_sandbox_id,
+                    authorized_organization_id, authorized_at
+                )
+                SELECT projection_type, projection_id, client_id, dependency_type,
+                       dependency_id, {dependency_version_expr},
+                       authorized_sandbox_id, authorized_organization_id, authorized_at
+                  FROM {table_name}
+                """
+            )
+            staged_count = int(
+                self.conn.execute(f"SELECT COUNT(*) FROM {stage_name}").fetchone()[0]
+            )
+            if staged_count != legacy_count:
+                raise sqlite3.IntegrityError(
+                    "derived projection dependency row count changed during migration"
+                )
+            self.conn.execute(f"DROP TABLE {table_name}")
+            self.conn.execute(f"ALTER TABLE {stage_name} RENAME TO {table_name}")
+            for index_sql in legacy_indexes:
+                self.conn.execute(index_sql)
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_derived_projection_dependency_lookup
+                    ON derived_projection_source_dependencies(
+                        projection_type, projection_id, client_id
+                    )
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_derived_projection_dependency_source
+                    ON derived_projection_source_dependencies(
+                        dependency_type, dependency_id, client_id
+                    )
+                """
+            )
+        except BaseException:
+            self.conn.execute(f"ROLLBACK TO {savepoint}")
+            self.conn.execute(f"RELEASE {savepoint}")
+            raise
+        self.conn.execute(f"RELEASE {savepoint}")
+
+    def _ensure_badge_unlock_scope_unique(self) -> None:
+        """Migrate the legacy global user/badge key to sandbox authority scope."""
+        indexes = self.conn.execute("PRAGMA index_list(badge_unlock_records)").fetchall()
+        unique_columns = {
+            tuple(
+                str(column["name"])
+                for column in self.conn.execute(
+                    f"PRAGMA index_info({str(index['name'])})"
+                ).fetchall()
+            )
+            for index in indexes
+            if int(index["unique"] or 0) == 1
+        }
+        if ("sandbox_id", "user_id", "badge_id") in unique_columns and (
+            "user_id",
+            "badge_id",
+        ) not in unique_columns:
+            return
+
+        stage_name = "badge_unlock_records_scope_stage"
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (stage_name,),
+        ).fetchone():
+            raise sqlite3.IntegrityError(
+                "unfinished badge unlock scope migration stage exists"
+            )
+
+        legacy_count = int(
+            self.conn.execute("SELECT COUNT(*) FROM badge_unlock_records").fetchone()[0]
+        )
+        savepoint = "migrate_badge_unlock_scope_v2"
+        self.conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            self.conn.execute(
+                f"""
+                CREATE TABLE {stage_name} (
+                    id TEXT PRIMARY KEY,
+                    sandbox_id TEXT NOT NULL DEFAULT 'sbx_local_default',
+                    user_id TEXT NOT NULL,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    badge_id TEXT NOT NULL,
+                    badge_code TEXT NOT NULL,
+                    badge_name TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    ability_key TEXT NOT NULL,
+                    xp INTEGER NOT NULL DEFAULT 0,
+                    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+                    unlocked_at TEXT NOT NULL,
+                    historical INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(sandbox_id, user_id, badge_id)
+                )
+                """
+            )
+            self.conn.execute(
+                f"""
+                INSERT INTO {stage_name}(
+                    id, sandbox_id, user_id, user_name, badge_id, badge_code,
+                    badge_name, category_id, ability_key, xp,
+                    evidence_ids_json, unlocked_at, historical, created_at
+                )
+                SELECT id, COALESCE(NULLIF(sandbox_id, ''), 'sbx_local_default'),
+                       user_id, user_name, badge_id, badge_code, badge_name,
+                       category_id, ability_key, xp, evidence_ids_json,
+                       unlocked_at, historical, created_at
+                  FROM badge_unlock_records
+                """
+            )
+            staged_count = int(
+                self.conn.execute(f"SELECT COUNT(*) FROM {stage_name}").fetchone()[0]
+            )
+            if staged_count != legacy_count:
+                raise sqlite3.IntegrityError(
+                    "badge unlock row count changed during scope migration"
+                )
+            self.conn.execute("DROP TABLE badge_unlock_records")
+            self.conn.execute(
+                f"ALTER TABLE {stage_name} RENAME TO badge_unlock_records"
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX idx_badge_unlock_user_created
+                    ON badge_unlock_records(user_id, unlocked_at DESC)
+                """
+            )
+        except BaseException:
+            self.conn.execute(f"ROLLBACK TO {savepoint}")
+            self.conn.execute(f"RELEASE {savepoint}")
+            raise
+        self.conn.execute(f"RELEASE {savepoint}")
+
+    def _ensure_weekly_review_user_week_unique_index(self) -> bool:
+        """Add the authority constraint without making legacy duplicates unbootable.
+
+        Existing conflicting rows are evidence and must not be silently deleted or
+        guessed together during ordinary startup.  ``BEGIN IMMEDIATE`` still
+        prevents new duplicates through the application write path; the unique
+        index is installed automatically once the legacy conflict has been
+        explicitly resolved.
+        """
+        duplicate = self.conn.execute(
+            """
+            SELECT sandbox_id, organization_id, user_id, week_label, COUNT(*) AS row_count
+              FROM weekly_reviews
+             WHERE user_id <> ''
+             GROUP BY sandbox_id, organization_id, user_id, week_label
+            HAVING COUNT(*) > 1
+             LIMIT 1
+            """
+        ).fetchone()
+        if duplicate:
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_weekly_reviews_scope_user_week_conflict_scan
+                    ON weekly_reviews(sandbox_id, organization_id, user_id, week_label, updated_at DESC)
+                """
+            )
+            logger.error(
+                "weekly review authority constraint deferred: legacy duplicate "
+                "scope=%s organization=%s user=%s week=%s rows=%s",
+                duplicate["sandbox_id"],
+                duplicate["organization_id"],
+                duplicate["user_id"],
+                duplicate["week_label"],
+                duplicate["row_count"],
+            )
+            return False
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_weekly_reviews_scope_user_week_unique
+                ON weekly_reviews(sandbox_id, organization_id, user_id, week_label)
+                WHERE user_id <> ''
+            """
+        )
+        return True
+
+    def _migrate_event_line_delete_tombstones_scope(self) -> None:
+        """Make event-line deletion markers safe across sandboxes and cloud instances.
+
+        The legacy table had ``cloud_id TEXT PRIMARY KEY`` and therefore carried no
+        trustworthy cloud identity. A sandbox may have been rebound since a marker was
+        written, so even ``merged_to_id -> event_lines.sandbox_id`` is not authoritative.
+        Legacy rows are consequently quarantined under an empty scope instead of being
+        guessed into a currently configured cloud.
+        """
+
+        table_name = "event_line_delete_tombstones"
+        stage_name = "event_line_delete_tombstones__scope_rebuild_new"
+        expected_pk = ["sandbox_id", "organization_id", "cloud_instance_id", "cloud_id"]
+        table_info = self.conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        current_pk = [
+            str(row["name"])
+            for row in sorted(table_info, key=lambda item: int(item["pk"] or 0))
+            if int(row["pk"] or 0) > 0
+        ]
+        current_columns = {str(row["name"]) for row in table_info}
+        required_columns = {
+            "sandbox_id",
+            "organization_id",
+            "cloud_instance_id",
+            "cloud_id",
+            "local_id",
+            "deleted_at",
+            "last_sync_error",
+            "merged_to_id",
+        }
+        if current_pk == expected_pk and required_columns.issubset(current_columns):
+            expected_index_columns = [
+                "sandbox_id",
+                "organization_id",
+                "cloud_instance_id",
+                "local_id",
+            ]
+            current_index_columns = [
+                str(row["name"])
+                for row in self.conn.execute(
+                    "PRAGMA index_info(idx_event_line_delete_tombstones_local)"
+                ).fetchall()
+            ]
+            if current_index_columns != expected_index_columns:
+                self.conn.execute(
+                    "DROP INDEX IF EXISTS idx_event_line_delete_tombstones_local"
+                )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_event_line_delete_tombstones_local
+                ON event_line_delete_tombstones(
+                    sandbox_id, organization_id, cloud_instance_id, local_id
+                )
+                """
+            )
+            return
+
+        legacy_rows: list[dict[str, str]] = []
+        if table_info:
+            for row in self.conn.execute(f"SELECT * FROM {table_name}").fetchall():
+                legacy_rows.append(
+                    {
+                        key: str(row[key] or "") if key in current_columns else ""
+                        for key in (
+                            "sandbox_id",
+                            "organization_id",
+                            "cloud_instance_id",
+                            "cloud_id",
+                            "local_id",
+                            "deleted_at",
+                            "last_sync_error",
+                            "merged_to_id",
+                        )
+                    }
+                )
+
+        savepoint = "event_line_tombstone_scope_rebuild"
+        self.conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            self.conn.execute(f"DROP TABLE IF EXISTS {stage_name}")
+            self.conn.execute(
+                f"""
+                CREATE TABLE {stage_name} (
+                    sandbox_id TEXT NOT NULL DEFAULT '',
+                    organization_id TEXT NOT NULL DEFAULT '',
+                    cloud_instance_id TEXT NOT NULL DEFAULT '',
+                    cloud_id TEXT NOT NULL,
+                    local_id TEXT NOT NULL DEFAULT '',
+                    deleted_at TEXT NOT NULL DEFAULT '',
+                    last_sync_error TEXT NOT NULL DEFAULT '',
+                    merged_to_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (sandbox_id, organization_id, cloud_instance_id, cloud_id)
+                )
+                """
+            )
+            for row in legacy_rows:
+                cloud_id = row["cloud_id"].strip()
+                if not cloud_id:
+                    raise sqlite3.IntegrityError(
+                        "event_line_delete_tombstones legacy row has empty cloud_id"
+                    )
+                self.conn.execute(
+                    f"""
+                    INSERT INTO {stage_name}(
+                        sandbox_id, organization_id, cloud_instance_id, cloud_id,
+                        local_id, deleted_at, last_sync_error, merged_to_id
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["sandbox_id"],
+                        row["organization_id"],
+                        row["cloud_instance_id"],
+                        cloud_id,
+                        row["local_id"],
+                        row["deleted_at"],
+                        row["last_sync_error"],
+                        row["merged_to_id"],
+                    ),
+                )
+            staged_count = int(
+                self.conn.execute(f"SELECT COUNT(*) FROM {stage_name}").fetchone()[0]
+            )
+            if staged_count != len(legacy_rows):
+                raise sqlite3.IntegrityError(
+                    "event_line_delete_tombstones row count changed during scope migration"
+                )
+            if table_info:
+                self.conn.execute(f"DROP TABLE {table_name}")
+            self.conn.execute(f"ALTER TABLE {stage_name} RENAME TO {table_name}")
+            self.conn.execute(
+                """
+                CREATE INDEX idx_event_line_delete_tombstones_local
+                ON event_line_delete_tombstones(
+                    sandbox_id, organization_id, cloud_instance_id, local_id
+                )
+                """
+            )
+        except Exception:
+            self.conn.execute(f"ROLLBACK TO {savepoint}")
+            self.conn.execute(f"RELEASE {savepoint}")
+            raise
+        self.conn.execute(f"RELEASE {savepoint}")
 
     def _rebuild_task_scope_tables_atomically(self) -> None:
         """Repair the two coupled task-scope schemas as one crash-safe unit."""
@@ -6042,7 +7159,11 @@ class Database:
                 if not self._in_transaction:
                     self.conn.commit()
             except Exception:
-                self.conn.rollback()
+                # 事务只能由开启它的边界回滚。过去这里无条件 rollback，
+                # 使事务内部一个被调用方捕获的 SQL 错误悄悄撤销此前所有写入，
+                # 外层随后却仍可能继续并提交，产生“返回成功但权威行消失”。
+                if not self._in_transaction:
+                    self.conn.rollback()
                 raise
 
     def executemany(self, query: str, params: list[tuple]) -> None:
@@ -6052,7 +7173,8 @@ class Database:
                 if not self._in_transaction:
                     self.conn.commit()
             except Exception:
-                self.conn.rollback()
+                if not self._in_transaction:
+                    self.conn.rollback()
                 raise
 
     def executescript(self, script: str) -> None:
@@ -6079,7 +7201,7 @@ class Database:
                 result = callback(self.conn)
                 self.conn.commit()
                 return result
-            except Exception:
+            except BaseException:
                 self.conn.rollback()
                 raise
             finally:
@@ -6160,9 +7282,37 @@ class Database:
 
     def backup_to(self, target_path: Path) -> Path:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            self.conn.commit()
-            shutil.copy2(self.db_path, target_path)
+        temporary_path = target_path.with_name(
+            f".{target_path.name}.{uuid4().hex}.tmp"
+        )
+        destination: sqlite3.Connection | None = None
+        try:
+            with self._lock:
+                # 运行库启用了 WAL。直接 copy2(app.db) 会漏掉尚未 checkpoint 的
+                # 已提交页；SQLite online backup 才能取得同一时点的一致快照。
+                destination = sqlite3.connect(temporary_path, isolation_level=None)
+                self.conn.backup(destination)
+                # online backup 会把源库的 WAL journal_mode 一并复制到目标头部。
+                # 单文件备份没有 -wal/-shm，若仍保持 WAL，真正的只读恢复工具可能
+                # 因无法创建旁车文件而报 “unable to open database file”。
+                journal_mode = destination.execute("PRAGMA journal_mode=DELETE").fetchone()
+                if not journal_mode or str(journal_mode[0]).lower() != "delete":
+                    raise sqlite3.DatabaseError(
+                        f"backup journal_mode normalization failed: {journal_mode[0] if journal_mode else 'no result'}"
+                    )
+                quick_check = destination.execute("PRAGMA quick_check").fetchone()
+                if not quick_check or str(quick_check[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError(
+                        f"backup quick_check failed: {quick_check[0] if quick_check else 'no result'}"
+                    )
+                destination.close()
+                destination = None
+                temporary_path.replace(target_path)
+        finally:
+            if destination is not None:
+                destination.close()
+            if temporary_path.exists():
+                temporary_path.unlink()
         return target_path
 
 

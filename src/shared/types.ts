@@ -893,7 +893,7 @@ export interface KnowledgeStatus {
   embeddingDimension?: number | null;
   embeddingSignature?: string | null;
   activeVectorCollection?: string | null;
-  vectorIndexStatus?: 'ready' | 'stale' | 'building' | 'failed' | null;
+  vectorIndexStatus?: 'queued' | 'building' | 'switching' | 'ready' | 'ready_empty' | 'degraded' | 'stale' | 'failed_retryable' | 'failed' | null;
   routerEnabled?: boolean;
   routerModel?: string | null;
   rerankEnabled?: boolean;
@@ -954,7 +954,7 @@ export interface ClarificationRecord {
   scopeId: string;
   slotKey: string;
   question: string;
-  status: 'pending' | 'answered';
+  status: 'pending' | 'answered' | 'dismissed';
   answerText?: string | null;
   writeScope: string[];
   resolvedFactIds: string[];
@@ -1039,6 +1039,7 @@ export interface ImportRecord {
   mode: 'folder' | 'file';
   status: 'queued' | 'processing' | 'completed' | 'failed' | 'scanned';
   importedCount: number;
+  queuedCount?: number;
   skippedCount: number;
   duplicateCount?: number;
   versionUpgradeCount?: number;
@@ -1155,7 +1156,13 @@ export interface EvidenceItem {
   title: string;
   excerpt: string;
   sourceType: string;
+  /** documents.id，必须保持 doc_* 主文档槽位语义。 */
   documentId?: string | null;
+  /** knowledge_documents.id，不得代替 documentId。 */
+  knowledgeDocumentId?: string | null;
+  /** v2_documents.id，不得代替 documentId。 */
+  v2DocumentId?: string | null;
+  chunkId?: string | null;
   documentFamilyId?: string | null;
   canonicalKind?: string | null;
   originType?: string | null;
@@ -1522,6 +1529,7 @@ export interface WorkspaceAnswerPresentation {
 }
 
 export interface WorkspaceAnswerEvidenceChip {
+  /** 已发布回答中的引用稳定编号；不得兼作知识切块编号。 */
   id: string;
   title: string;
   sourceType: string;
@@ -1529,6 +1537,10 @@ export interface WorkspaceAnswerEvidenceChip {
   excerpt: string;
   qualityLabel: 'high' | 'medium' | 'low' | 'noise';
   documentId?: string | null;
+  knowledgeDocumentId?: string | null;
+  v2DocumentId?: string | null;
+  /** 引用对应的知识证据切块编号。 */
+  chunkId?: string | null;
   path?: string | null;
 }
 
@@ -2010,6 +2022,9 @@ export interface DataCenterSearchHit {
   excerpt: string;
   sourceType: string;
   documentId?: string | null;
+  knowledgeDocumentId?: string | null;
+  v2DocumentId?: string | null;
+  chunkId?: string | null;
   path?: string | null;
   originalPath?: string | null;
   managedPath?: string | null;
@@ -2110,6 +2125,7 @@ export interface DataCenterProposalDraft {
   proposalStatus?: ProposalRecord['status'] | null;
   createdAt?: string | null;
   updatedAt?: string | null;
+  revision?: string | null;
 }
 
 export interface DataCenterProposalDraftPromoteResponse {
@@ -2518,7 +2534,9 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   createdAt: string;
-  status: 'success' | 'loading';
+  status: 'success' | 'loading' | 'failed';
+  /** summary 只用于工作台首屏导航，不能覆盖已加载的完整证据。 */
+  payloadProjection?: 'full' | 'summary';
   modelRoute?: string | null;
   llmInvoked?: boolean;
   providerUsed?: string | null;
@@ -2545,6 +2563,18 @@ export interface ChatMessage {
   deepThinkingRequested?: boolean;
   activeSkillId?: string | null;
   creativityMode?: CreativityMode | null;
+  companyBrainSummary?: Record<string, unknown> | null;
+  evidenceTypes?: string[];
+  usedTables?: string[];
+  singleFileOnly?: boolean;
+  uncertaintyItems?: Array<Record<string, unknown>>;
+  proposedClarifications?: Array<{
+    id?: string;
+    question?: string;
+    candidateText?: string;
+    recordVersion?: number;
+  }>;
+  companyBrainProjectionStatus?: 'available' | 'unavailable' | 'none';
 }
 
 export type CreativityMode = 'creative' | 'balanced' | 'strict';
@@ -2574,11 +2604,32 @@ export interface ChatThread {
   updatedAt: string;
 }
 
+export interface WorkingDocumentRejectedItem {
+  requestedId: string;
+  reasonCode: string;
+  messageZh: string;
+}
+
+export interface WorkingDocumentReceipt {
+  contractVersion: 'working-document-receipt-v1';
+  decision: 'accepted' | 'rejected';
+  executionAllowed: boolean;
+  requestedIds: string[];
+  acceptedIds: string[];
+  rejectedItems: WorkingDocumentRejectedItem[];
+  scopeHash: string;
+  authorityHash: string;
+  lifecycleVersions: Record<string, number>;
+}
+
 export interface ChatStartResponse {
   threadId: string;
   userMessage: ChatMessage;
   assistantMessage: ChatMessage;
   analysisRun: ClientAnalysisRun;
+  reusedActiveRun?: boolean;
+  dedupeReason?: 'client_active_run' | null;
+  workingDocumentReceipt?: WorkingDocumentReceipt | null;
 }
 
 export interface ChatThreadDetailResponse {
@@ -2707,6 +2758,27 @@ export interface TaskTag {
   archivedAt?: string | null;
 }
 
+export type TaskViewerRole = 'initiator' | 'owner' | 'collaborator' | 'self_owner';
+export type TaskViewerAssignmentState = 'pending' | 'accepted' | 'returned' | 'legacy_unconfirmed';
+export type TaskViewerCapability =
+  | 'readDetail'
+  | 'accept'
+  | 'return'
+  | 'edit'
+  | 'reassign'
+  | 'updateProgress'
+  | 'uploadArtifact'
+  | 'cancel'
+  | 'delete';
+
+export interface TaskViewerSurfaces {
+  inboxInbound: boolean;
+  inboxOutbound: boolean;
+  delegationHistory: boolean;
+  taskList: boolean;
+  calendar: boolean;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -2752,6 +2824,10 @@ export interface Task {
   collaborators: TaskCollaborator[];
   collaborationSummary: Record<string, number>;
   viewerInboxStatus?: CollaboratorInboxStatus | null;
+  viewerRoles?: TaskViewerRole[];
+  viewerAssignmentState?: TaskViewerAssignmentState | null;
+  viewerSurfaces?: TaskViewerSurfaces;
+  viewerCapabilities?: TaskViewerCapability[];
   orgContext?: TaskOrgContext | null;
   projectContext?: TaskProjectContext | null;
   memoryHints?: string[];
@@ -2889,6 +2965,18 @@ export interface EventLineDetail {
   memorySnapshot?: EventLineMemorySnapshot | null;
   predictionReadiness?: number | null;
   clarificationNeeds?: string[];
+}
+
+export interface EventLineTaskCandidate {
+  id: string;
+  title: string;
+  description: string;
+  clientId?: string | null;
+  clientName?: string | null;
+  eventLineId?: string | null;
+  eventLineName?: string | null;
+  progressStatus: string;
+  updatedAt: string;
 }
 
 export interface TaskSmartBriefActionItem {
@@ -4183,9 +4271,35 @@ export interface DepartmentScoreRow {
   status: string;
 }
 
+export interface DepartmentWorkloadTaskRef {
+  id: string;
+  title: string;
+  status: string;
+  priority: string;
+  dueDate?: string | null;
+  updatedAt: string;
+}
+
+export interface DepartmentMemberWorkloadSignal {
+  userId: string;
+  userName: string;
+  departmentId?: string | null;
+  departmentName?: string | null;
+  ongoingTaskCount: number;
+  dueThisWeekTaskCount: number;
+  highPriorityTaskCount: number;
+  overdueTaskCount: number;
+  crossDepartmentTaskCount: number;
+  stalledTaskCount: number;
+  loadStatus: 'overloaded' | 'balanced' | 'underloaded';
+  loadStatusReason: string;
+  metricTasks: Record<string, DepartmentWorkloadTaskRef[]>;
+}
+
 export interface DepartmentSignalsResponse {
   weekLabel: string;
   viewerRole: 'admin' | 'department_lead' | 'employee' | string;
+  memberWorkloads: DepartmentMemberWorkloadSignal[];
   healthIndicators: ExecutiveHealthIndicator[];
   executiveDecisions: ExecutiveDecision[];
   departmentScoreboard: DepartmentScoreRow[];
@@ -4526,6 +4640,7 @@ export interface StrategicThoughtReview {
   judgmentId?: string | null;
   reviewedAt?: string | null;
   reviewedBy?: string | null;
+  revision?: string | null;
 }
 
 export interface StrategicThought {
@@ -4588,6 +4703,7 @@ export interface StrategicThoughtReviewPayload {
   note?: string;
   taskId?: string | null;
   createJudgment?: boolean;
+  revision?: string | number | null;
 }
 
 export interface ReviewHistoryEntry {
@@ -4627,6 +4743,8 @@ export interface ClientDnaModule {
   updatedAt?: string | null;
   updatedBy?: string | null;
   hasDocument: boolean;
+  authorityStatus?: 'user_confirmed' | 'ai_candidate' | 'empty';
+  consumerWarning?: string;
 }
 
 export interface ClientDnaModulesResponse {
@@ -5391,6 +5509,7 @@ export interface GrowthExperienceWallItem {
   likeCount: number;
   saveCount: number;
   currentUserLiked?: boolean;
+  currentUserOwned?: boolean;
   linkedContexts: GrowthContextLink[];
   createdAt: string;
 }
@@ -6627,7 +6746,7 @@ export interface KnowledgeJob {
   id: string;
   clientId: string;
   jobType: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
   totalItems: number;
   processedItems: number;
   lastError?: string | null;
@@ -6646,6 +6765,15 @@ export interface KnowledgeJobEvent {
   message: string;
   processedItems?: number | null;
   itemLabel?: string | null;
+  moduleKey?: string | null;
+  moduleTitle?: string | null;
+  outcome?: 'published' | 'failed' | null;
+  priorVersionRetained?: boolean | null;
+  publishedContentHash?: string | null;
+  generationJobId?: string | null;
+  evidenceSnapshotHash?: string | null;
+  errorKind?: string | null;
+  reason?: string | null;
   createdAt: string;
 }
 
@@ -6655,11 +6783,28 @@ export interface KnowledgeProgress {
 }
 
 export interface KnowledgeSearchHit {
+  documentId?: string | null;
+  chunkId?: string | null;
+  documentFamilyId?: string | null;
+  canonicalKind?: string | null;
+  originType?: string | null;
+  originId?: string | null;
+  isSearchable?: boolean | null;
   title: string;
   excerpt: string;
   score?: number | null;
-  stage: 'master_index' | 'surrogate' | 'raw_chunk';
+  coverage?: number | null;
+  stage: 'master_index' | 'surrogate' | 'raw_chunk' | 'state_pool';
+  drillthroughUsed?: boolean | null;
   path?: string | null;
+  originalPath?: string | null;
+  managedPath?: string | null;
+  markdownPath?: string | null;
+  openableKind?: 'original_file' | 'machine_markdown' | 'system_card' | 'unknown' | null;
+  sourceAvailability?: 'original_available' | 'machine_readable_only' | 'invalid_source' | 'unknown' | null;
+  originalAvailable?: boolean | null;
+  machineReadableAvailable?: boolean | null;
+  openOriginalDisabledReason?: string | null;
   sectionLabel?: string | null;
   matchedTerms: string[];
 }
@@ -6699,12 +6844,222 @@ export interface DocumentReadingPreview {
   readSummary: string;
   keyHeadings: string[];
   availableForChat: boolean;
+  activationState: 'committed' | 'pending' | 'rejected';
+  activationReason?: string | null;
   failureReason?: string | null;
+}
+
+/**
+ * 主进程对“查看服务器原子授权内容”的精确回执。
+ *
+ * 这不是“按钮已点击”的回执。数据中心内容返回 renderer 时路径字段必须为空；
+ * contentSha256 绑定主进程实际解码、重算并交给只读查看器的内容。禁止按同名文件
+ * 猜测或回退，否则同名 V1/V2 会被错误地当成同一份资料。
+ */
+export interface ExactFileOpenRequest {
+  /** 非资料区旧入口可直接给路径；资料区由主进程向服务器重裁决后填入。 */
+  targetPath?: string | null;
+  expectedContentSha256?: string | null;
+  purpose?: DocumentAuthorityPurpose | null;
+  /** 仅由主进程完成服务器重裁决后写入；渲染层提供的值不得信任。 */
+  authorityReceiptId?: string | null;
+  authorityGeneratedAt?: string | null;
+  clientId?: string | null;
+  documentId?: string | null;
+  /** 已发布回答消息编号；仅 citation 用途允许并要求。 */
+  answerMessageId?: string | null;
+  /** 已发布回答中引用卡片的稳定编号；仅 citation 用途允许并要求。 */
+  citationId?: string | null;
+  /** 知识证据切块编号；不得用 citationId 冒充。 */
+  evidenceId?: string | null;
+  /** 引用所属知识版本；citation 必须由前台既有证据绑定明确提供。 */
+  knowledgeDocumentId?: string | null;
+  /** 引用所属结构化正文版本；citation 必须由前台既有证据绑定明确提供。 */
+  v2DocumentId?: string | null;
+  versionNumber?: number | null;
+  /** 仅供非资料区的旧通用“打开文件”入口使用；资料原文必须保持 true。 */
+  requireExpectedContentSha256?: boolean;
+  /** 仅一次性 LAB 使用；必须来自真实打开按钮 click 捕获，主进程与已武装许可精确核对。 */
+  labUiActionId?: string | null;
+}
+
+/**
+ * 一次性隔离实验中，浏览器观察器在真实用户点击前交给 Electron 主进程的短期许可。
+ *
+ * 该许可只用于把主进程发出的 authorized-content 请求与服务器的阶段权威账本关联；
+ * 它不是业务授权，不能在非 LAB 运行时启用，也不能被后续点击复用。
+ */
+export interface DocqaLabObservationArmRequest {
+  contract: 'DOCQA-LAB-ELECTRON-OPEN-OBSERVATION-v1';
+  stageId:
+    | 'DOCQA-LC-S04-OPEN-V1-ORIGINAL'
+    | 'DOCQA-LC-S08-OPEN-V1-CITATION'
+    | 'DOCQA-LC-S18-OPEN-RESTORED-V1-CITATION'
+    | 'DOCQA-LC-S19-OPEN-RESTORED-V1-ORIGINAL'
+    | 'DOCQA-LC-S25-OPEN-V2-CITATION'
+    | 'DOCQA-LC-S26-OPEN-V2-ORIGINAL';
+  observationPermit: string;
+  observationRequestId: string;
+  uiActionId: string;
+  expiresAt: string;
+}
+
+export interface DocqaLabObservationArmReceipt {
+  contract: 'DOCQA-LAB-ELECTRON-OPEN-OBSERVATION-v1';
+  armed: true;
+  stageId: DocqaLabObservationArmRequest['stageId'];
+  observationRequestId: string;
+  expiresAt: string;
+}
+
+export interface DocqaLabUiActionBindingPayload {
+  stageId: string;
+  uiActionId: string;
+  expiresAtMs: number;
+}
+
+export interface DocqaLabImportSelectionArmRequest {
+  contract: 'DOCQA-LAB-ELECTRON-IMPORT-SELECTION-v1';
+  stageId:
+    | 'DOCQA-LC-S02-IMPORT-V1'
+    | 'DOCQA-LC-S20-IMPORT-SAME-NAME-CHANGED-V2';
+  observationPermit: string;
+  observationRequestId: string;
+  uiActionId: string;
+  expiresAt: string;
+}
+
+export interface DocqaLabImportSelectionArmReceipt {
+  contract: 'DOCQA-LAB-ELECTRON-IMPORT-SELECTION-v1';
+  armed: true;
+  stageId: DocqaLabImportSelectionArmRequest['stageId'];
+  observationRequestId: string;
+  expiresAt: string;
+}
+
+export type DocumentAuthorityPurpose =
+  | 'original_open'
+  | 'document_edit'
+  | 'document_qa'
+  | 'citation'
+  | 'candidate_generation'
+  | 'semantic_search'
+  | 'external_sync';
+
+export type DocumentAuthorityRepresentation = 'original_bytes' | 'machine_text' | 'evidence_chunk';
+
+/**
+ * 单份资料在某个具体用途下的服务器权威回执。
+ * 页面只能消费这张回执，不能从路径、标题或若干投影状态自行推断“当前可用”。
+ */
+export interface DocumentAuthorityReceipt {
+  contract: 'DQA-AUTHORITY-RECEIPT-v1.1';
+  receiptId: string;
+  generatedAt: string;
+  knowledgeCutoff: string;
+  purpose: DocumentAuthorityPurpose;
+  representation: DocumentAuthorityRepresentation;
+  decision: 'allow';
+  reasonCode: 'ACTIVE_QUERYABLE';
+  scopeKind: 'organization' | 'local_isolated';
+  /** 一次性本地隔离沙箱没有组织上级时为 null；正式工作区必须是稳定编号。 */
+  organizationId: string | null;
+  sandboxId: string;
+  actorId: string;
+  clientId: string;
+  documentId: string;
+  answerMessageId: string | null;
+  citationId: string | null;
+  evidenceId: string | null;
+  v2DocumentId: string;
+  knowledgeDocumentId: string;
+  versionFamilyId: string;
+  versionNumber: number;
+  predecessorDocumentId: string | null;
+  predecessorSourceId: string | null;
+  sourceId: string;
+  lifecycle: 'ACTIVE';
+  lifecycleVersion: number;
+  versionState: 'CURRENT';
+  queryable: true;
+  sourceContentSha256: string;
+  representationSha256: string;
+  sectionCount: number;
+  chunkCount: number;
+  activationAttemptId: string;
+  activationGeneration: number;
+  materializationReceiptId: string;
+  materializationKind: string;
+  semanticReady: boolean;
+  semanticGeneration: number;
+}
+
+export interface AuthorizedContentEnvelope {
+  contract: 'DQA-AUTHORIZED-CONTENT-v1';
+  receipt: DocumentAuthorityReceipt;
+  content: {
+    representation: DocumentAuthorityRepresentation;
+    encoding: 'base64' | 'utf8';
+    mediaType: string;
+    fileName: string;
+    title: string;
+    kind: string;
+    revision: string;
+    byteLength: number;
+    sha256: string;
+    body: string;
+  };
+}
+
+export interface ExactFileOpenReceipt {
+  contract: 'exact-file-open-receipt-v1';
+  opened: boolean;
+  requestedPath: string;
+  openedPath: string;
+  contentSha256: string;
+  sizeBytes: number;
+  modifiedAtMs: number;
+  integrityStable: boolean;
+  authorityReceiptId?: string | null;
+  authorityGeneratedAt?: string | null;
+  purpose?: DocumentAuthorityPurpose | null;
+  clientId?: string | null;
+  documentId?: string | null;
+  answerMessageId?: string | null;
+  citationId?: string | null;
+  evidenceId?: string | null;
+  knowledgeDocumentId?: string | null;
+  v2DocumentId?: string | null;
+  versionNumber?: number | null;
+  expectedContentSha256?: string | null;
+  /** 仅一次性 LAB 观察链返回；绑定服务器实际收到的主进程请求。 */
+  labObservationRequestId?: string | null;
+  /** 仅一次性 LAB 观察链返回；为 authorized-content 原始响应正文的 SHA-256。 */
+  labActionResponseSha256?: string | null;
+  /** 仅一次性 LAB 观察链返回；主进程实际发出的业务方法。 */
+  labActionMethod?: 'GET' | null;
+  /** 仅一次性 LAB 观察链返回；不含查询参数的服务器规范业务路径。 */
+  labActionCanonicalPath?: string | null;
+  /** 仅一次性 LAB 观察链返回；主进程实际收到的业务 HTTP 状态。 */
+  labActionStatus?: number | null;
+  errorCode?:
+    | 'missing_path'
+    | 'not_regular_file'
+    | 'symlink_rejected'
+    | 'canonical_path_mismatch'
+    | 'expected_hash_required'
+    | 'content_hash_mismatch'
+    | 'authority_changed_before_open'
+    | 'open_failed'
+    | 'changed_during_open';
+  errorMessage?: string;
 }
 
 export interface KnowledgeMemoryRecord {
   id: string;
   clientId: string;
+  /** 收藏回答对应的人读权威文档稳定编号；不得从 surrogateMdPath 反推。 */
+  documentId?: string | null;
   sourceType: string;
   title: string;
   folderCategory: string;
@@ -7523,6 +7878,7 @@ export interface ObjectStorageSettingsPayload {
   credentials: Record<string, string>;
   extraConfig: Record<string, string>;
   enabled: boolean;
+  clearCredentials?: boolean;
 }
 
 export interface ObjectStorageTestResult {
@@ -7543,6 +7899,9 @@ export interface LocalAsrModelStatus {
   downloadBytesDownloaded: number;
   downloadBytesTotal: number;
   downloadCurrentFile: string;
+  downloadCurrentModel: string;
+  downloadPendingModels: string[];
+  downloadCompletedModels: string[];
   downloadCompleted: boolean;
   downloadError?: string | null;
   downloadElapsedSeconds: number;
@@ -7939,6 +8298,12 @@ export interface IntelligenceItemsResponse {
   total: number;
   page: number;
   pageSize: number;
+  stats: {
+    todayNew: number;
+    pending: number;
+    following: number;
+    converted: number;
+  };
 }
 
 export interface IntelligenceRefreshPayload {
@@ -7950,7 +8315,7 @@ export interface IntelligenceRefreshPayload {
 }
 
 export interface IntelligenceAutoRefreshDuePayload {
-  contentKinds?: Array<Extract<IntelligenceContentKind, 'profile_completion' | 'timely_intelligence'>>;
+  contentKinds?: Array<'timely_intelligence'>;
   scopeType?: 'all' | 'client';
   scopeId?: string | null;
 }
@@ -7960,9 +8325,14 @@ export interface IntelligenceAutoRefreshDueResultItem {
   scopeId: string;
   clientId: string;
   name: string;
-  contentKind: Extract<IntelligenceContentKind, 'profile_completion' | 'timely_intelligence'>;
+  contentKind: 'timely_intelligence';
   queued: boolean;
+  receiptStatus?: 'queued' | 'running' | null;
+  reusedReceipt?: boolean;
+  redispatchedReceipt?: boolean;
   queuedJobId?: string | null;
+  requestGeneration: string;
+  scopeReceiptHash?: string | null;
   lastRunAt?: string | null;
   skippedReason?: string;
   autoDueReason?: string;
@@ -7970,6 +8340,9 @@ export interface IntelligenceAutoRefreshDueResultItem {
 
 export interface IntelligenceAutoRefreshDueResult {
   checkedAt: string;
+  workspaceSandboxId: string;
+  workspaceOrganizationId: string;
+  requestGeneration: string;
   queuedCount: number;
   skippedCount: number;
   results: IntelligenceAutoRefreshDueResultItem[];
@@ -7983,7 +8356,7 @@ export interface IntelligenceRefreshObjectResult {
   projectModuleId?: string | null;
   name: string;
   contentKind: IntelligenceContentKind;
-  status: 'completed' | 'no_results' | 'failed';
+  status: 'queued' | 'completed' | 'no_results' | 'failed';
   intentCount: number;
   diagnosticRunCount: number;
   diagnosticSuccessCount: number;
@@ -8008,6 +8381,7 @@ export interface IntelligenceRefreshObjectResult {
 
 export interface IntelligenceRefreshTotals {
   objectCount: number;
+  queuedCount: number;
   completedCount: number;
   noResultCount: number;
   failedCount: number;
@@ -8023,7 +8397,7 @@ export interface IntelligenceRefreshTotals {
 }
 
 export interface IntelligenceRefreshResult {
-  status: 'completed' | 'no_results' | 'failed' | 'partial_failed';
+  status: 'queued' | 'completed' | 'no_results' | 'failed' | 'partial_failed';
   contentKind: IntelligenceContentKind;
   scopeType: 'all' | IntelligenceWorkObjectType;
   scopeId?: string | null;
@@ -8056,6 +8430,7 @@ export type IntelligenceDismissReasonCode = 'irrelevant' | 'inaccurate' | 'dupli
 
 export interface IntelligenceDismissPayload {
   reasonCode: IntelligenceDismissReasonCode;
+  reasonCodes?: IntelligenceDismissReasonCode[];
   note?: string;
 }
 
@@ -8167,21 +8542,29 @@ export interface IntelligenceFeedbackDiagnosticsResponse {
 declare global {
   interface Window {
     __YIYU_TEST_DIALOGS__?: {
-      selectFiles?: () => Promise<string[]>;
+      selectFiles?: (labUiAction?: DocqaLabUiActionBindingPayload | null) => Promise<string[]>;
       selectFolder?: () => Promise<string | null>;
       selectCollabRepo?: () => Promise<string | null>;
       openPath?: (targetPath: string) => Promise<boolean>;
+      openPathWithReceipt?: (request: ExactFileOpenRequest) => Promise<ExactFileOpenReceipt>;
+      armDocqaLabObservation?: (
+        request: DocqaLabObservationArmRequest
+      ) => Promise<DocqaLabObservationArmReceipt>;
+      armDocqaLabImportSelection?: (
+        request: DocqaLabImportSelectionArmRequest
+      ) => Promise<DocqaLabImportSelectionArmReceipt>;
       revealInFinder?: (targetPath: string) => Promise<boolean>;
       saveFileAs?: (sourcePath: string, suggestedName?: string) => Promise<string | null>;
     };
     yiyuWorkbench: {
       backendBaseUrl: string;
+      allowInsecureCloudHttpForTests?: boolean;
       setMiniMode(enter: boolean): Promise<{ mini: boolean }>;
       setUpdateOrgIdentity(identity: UpdateOrgIdentity | null): Promise<{ ok: boolean; reason?: string }>;
       setUpdateOrgCode(orgCode: string | null): Promise<{ ok: boolean; reason?: string }>;
       getDesktopAppInfo(): Promise<DesktopAppInfo>;
       resumeFromStartupGate(): Promise<DesktopStartupGateResumeResult>;
-      selectFiles(): Promise<string[]>;
+      selectFiles(labUiAction?: DocqaLabUiActionBindingPayload | null): Promise<string[]>;
       selectFolder(): Promise<string | null>;
       selectCollabRepo(): Promise<string | null>;
       getCollabRepoStatus(repoPath?: string | null): Promise<CollabRepoStatus>;
@@ -8206,6 +8589,13 @@ declare global {
       getDroppedFilePath(file: File): string | null;
       readTextFile(targetPath: string): Promise<string>;
       openPath(targetPath: string): Promise<boolean>;
+      openPathWithReceipt(request: ExactFileOpenRequest): Promise<ExactFileOpenReceipt>;
+      armDocqaLabObservation?(
+        request: DocqaLabObservationArmRequest
+      ): Promise<DocqaLabObservationArmReceipt>;
+      armDocqaLabImportSelection?(
+        request: DocqaLabImportSelectionArmRequest
+      ): Promise<DocqaLabImportSelectionArmReceipt>;
       openExternalUrl(targetUrl: string): Promise<boolean>;
       revealInFinder(targetPath: string): Promise<boolean>;
       saveFileAs(sourcePath: string, suggestedName?: string): Promise<string | null>;
@@ -8281,20 +8671,71 @@ export interface BrandMirrorWordCloudItem {
   sourceDiversity: number; // 1-5
 }
 
+export type BrandMirrorPerceivabilityTier = 'covered' | 'partial' | 'missing';
+
+export interface BrandMirrorStakeholderPerceivability {
+  name: string;
+  tier: BrandMirrorPerceivabilityTier;
+  score: number;
+  covered: string[];
+  gap: string[];
+  commentary: string;
+}
+
 export interface BrandMirrorSnapshot {
   id: string;
   corpusDocCount: number;
   corpusCharCount: number;
   websiteAuditId: string | null;
+  sourceInputManifestSha256: string;
+  modelRequestSha256: string;
+  sourceStrategyRevision: number;
   selfPresentation: BrandMirrorSelfPresentation[];
   blindspots: BrandMirrorBlindspot[];
   consistency: string;
   mediaCoverage: BrandMirrorMediaCoverage[];
   partners: BrandMirrorPartner[];
   wordCloud: BrandMirrorWordCloudItem[];
+  stakeholderPerceivability: BrandMirrorStakeholderPerceivability[];
+  strategyAlignmentScore: number | null;
+  strategyAlignmentGrade: string | null;
+  isStale: boolean;
   llmModel: string;
   error: string | null;
   createdAt: string;
+}
+
+export type OfficialChannelKind =
+  | 'homepage'
+  | 'wechat'
+  | 'weibo'
+  | 'bilibili'
+  | 'recruit'
+  | 'partner';
+
+export type OfficialChannelStatus =
+  | 'auto_detected'
+  | 'user_confirmed'
+  | 'user_added'
+  | 'excluded';
+
+export interface OfficialChannel {
+  id: string;
+  kind: OfficialChannelKind;
+  label: string;
+  url: string;
+  identifier: string;
+  confidence: number;
+  status: OfficialChannelStatus;
+  source: string;
+  meta: string;
+}
+
+export interface OfficialChannelCollection {
+  clientId: string;
+  revision: number;
+  channels: OfficialChannel[];
+  updatedAt: string;
 }
 
 // P14-D 战略推演树 (从战略陪伴 .md 抽出的应然结构)
@@ -8321,5 +8762,7 @@ export interface BrandStrategyExtract {
   extractedAt: string;
   confirmedBy: string | null;
   confirmedAt: string | null;
+  revision: number;
+  updatedAt: string;
   isStale: boolean;
 }

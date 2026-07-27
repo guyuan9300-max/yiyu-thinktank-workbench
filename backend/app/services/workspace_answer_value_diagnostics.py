@@ -19,6 +19,7 @@ from app.models import (
     WorkspaceValueValidationSessionRecord,
     WorkspaceValueValidationSessionSummaryRecord,
 )
+from app.services.derived_projection_access import authorize_derived_projection
 from app.services.knowledge_v2 import new_id
 
 
@@ -143,6 +144,26 @@ def build_workspace_answer_value_diagnostics(
         """,
         tuple(params),
     )
+
+    def _diagnostic_sample_readable(row) -> bool:
+        authorization = authorize_derived_projection(
+            db,
+            projection_type="chat_message",
+            projection_id=str(row["id"] or ""),
+            client_id=client_id,
+        )
+        if authorization.allowed:
+            return True
+        # Compatibility window: old diagnostic samples without exact dependency
+        # receipts remain countable as legacy metrics, but samples with exact
+        # receipts still drop out immediately when their sources are revoked.
+        return authorization.reason == "legacy_projection_unverified"
+
+    rows = [
+        row
+        for row in rows
+        if _diagnostic_sample_readable(row)
+    ]
 
     total = len(rows)
     answer_mode_distribution: Counter[str] = Counter()

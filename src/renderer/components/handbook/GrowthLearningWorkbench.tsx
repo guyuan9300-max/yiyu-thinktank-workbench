@@ -41,6 +41,7 @@ import type {
   Task,
 } from '../../../shared/types';
 import { isPersonalOnlyTask } from '../../../shared/taskVisibility';
+import { useModalDialogAccessibility } from '../../hooks/useModalDialogAccessibility';
 
 type FlashLevel = 'success' | 'error';
 
@@ -104,6 +105,11 @@ type GrowthLearningWorkbenchProps = {
   onSeedComposer?: (seed: { title: string; summary: string; sourceType?: string }) => void;
   onNavigate?: (tab: string) => void;
   onOpenContext?: (context: GrowthContextLink) => void;
+  onAppendChecklistToTask?: (
+    taskId: string,
+    phase: string,
+    checklistItems: string[],
+  ) => Promise<{ applied: boolean }>;
 };
 
 type WorkbenchTask = {
@@ -1201,6 +1207,7 @@ export function GrowthLearningWorkbench({
   onSeedComposer,
   onNavigate,
   onOpenContext,
+  onAppendChecklistToTask,
 }: GrowthLearningWorkbenchProps) {
   const realTasks = useMemo(() => {
     const statusRank: Record<Task['status'], number> = { doing: 0, todo: 1, inbox: 2, done: 3, rejected: 4 };
@@ -1291,6 +1298,12 @@ export function GrowthLearningWorkbench({
   const [activeTaskId, setActiveTaskId] = useState(tasks[0]?.id || EMPTY_TASK.id);
   const [activeProcessId, setActiveProcessId] = useState(processStepForPhase(tasks[0]?.phase || EMPTY_TASK.phase).id);
   const [modalType, setModalType] = useState<ModalType>(null);
+  const { dialogRef, initialFocusRef } = useModalDialogAccessibility(
+    modalType !== null,
+    () => setModalType(null),
+    modalType,
+  );
+  const [isApplyingChecklist, setIsApplyingChecklist] = useState(false);
   const lastTaskIdRef = useRef<string | null>(null);
 
   const activeTask = useMemo(() => tasks.find((task) => task.id === activeTaskId) || tasks[0] || EMPTY_TASK, [activeTaskId, tasks]);
@@ -1747,13 +1760,12 @@ export function GrowthLearningWorkbench({
                     </div>
                   ))}
                 </div>
-                <button
-                  type="button"
-                  disabled
-                  className="w-full cursor-not-allowed rounded-2xl bg-slate-200 py-2.5 text-sm font-bold text-slate-400"
+                <div
+                  role="status"
+                  className="w-full rounded-2xl bg-slate-200 py-2.5 text-center text-sm font-bold text-slate-500"
                 >
                   仅支持辅助执行
-                </button>
+                </div>
               </>
             )}
           </div>
@@ -2068,9 +2080,16 @@ export function GrowthLearningWorkbench({
 
       {modalType === 'robot' ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
-          <div className="flex w-full max-w-xl flex-col overflow-hidden rounded-[28px] bg-white shadow-2xl">
+          <div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="growth-learning-robot-title"
+            tabIndex={-1}
+            className="flex w-full max-w-xl flex-col overflow-hidden rounded-[28px] bg-white shadow-2xl"
+          >
             <div className="relative bg-emerald-600 p-6 text-white">
-              <button type="button" onClick={() => setModalType(null)} className="absolute left-4 top-4 text-emerald-200 hover:text-white">
+              <button ref={initialFocusRef} type="button" aria-label="关闭机器人协作边界" onClick={() => setModalType(null)} className="absolute left-4 top-4 text-emerald-200 hover:text-white">
                 <X className="h-5 w-5" />
               </button>
               <div className="flex items-center gap-4">
@@ -2078,7 +2097,7 @@ export function GrowthLearningWorkbench({
                   <Bot className="h-8 w-8" />
                 </div>
                 <div>
-                  <h2 className="text-xl font-bold">机器人可接手包</h2>
+                  <h2 id="growth-learning-robot-title" className="text-xl font-bold">机器人可接手包</h2>
                   <p className="mt-1 text-sm text-emerald-100">先说清机器人能接什么、人必须拍板什么，以及当前为什么只能协助到这一步。</p>
                 </div>
               </div>
@@ -2161,10 +2180,17 @@ export function GrowthLearningWorkbench({
 
       {modalType === 'process' ? (
         <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/30 backdrop-blur-sm">
-          <div className="flex h-full w-full max-w-[480px] flex-col bg-white shadow-2xl animate-in slide-in-from-right duration-300">
+          <div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="growth-learning-process-title"
+            tabIndex={-1}
+            className="flex h-full w-full max-w-[480px] flex-col bg-white shadow-2xl animate-in slide-in-from-right duration-300"
+          >
             <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50 px-6 py-4">
-              <h2 className="font-bold text-slate-900">节点：{activeProcess.name} 标准清单</h2>
-              <button type="button" onClick={() => setModalType(null)} className="p-1 text-slate-400 hover:text-slate-600">
+              <h2 id="growth-learning-process-title" className="font-bold text-slate-900">节点：{activeProcess.name} 标准清单</h2>
+              <button ref={initialFocusRef} type="button" aria-label="关闭节点标准清单" onClick={() => setModalType(null)} className="p-1 text-slate-400 hover:text-slate-600">
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -2218,17 +2244,49 @@ export function GrowthLearningWorkbench({
               <button
                 type="button"
                 onClick={async () => {
-                  setModalType(null);
                   if (activeTask.recommendationId) {
+                    setModalType(null);
                     await onScheduleRecommendation(activeTask.recommendationId);
-                  } else {
+                    return;
+                  }
+                  const taskId = activeTask.linkedTaskId || activeTask.id;
+                  if (!onAppendChecklistToTask || taskId === EMPTY_TASK.id) {
+                    setModalType(null);
                     await handleSecondaryAction('tasks');
+                    return;
+                  }
+                  setIsApplyingChecklist(true);
+                  try {
+                    const result = await onAppendChecklistToTask(
+                      taskId,
+                      activeProcess.name,
+                      processChecklist,
+                    );
+                    setModalType(null);
+                    flash(
+                      'success',
+                      result.applied
+                        ? '已把节点清单写入当前任务'
+                        : '当前任务已包含这份节点清单，未重复追加',
+                    );
+                  } catch (error) {
+                    flash('error', error instanceof Error ? error.message : '节点清单写入任务失败');
+                  } finally {
+                    setIsApplyingChecklist(false);
                   }
                 }}
-                disabled={Boolean(activeTask.recommendationId && schedulingRecommendationId === activeTask.recommendationId)}
+                disabled={
+                  isApplyingChecklist
+                  || Boolean(activeTask.recommendationId && schedulingRecommendationId === activeTask.recommendationId)
+                }
                 className="w-full rounded-2xl bg-slate-900 py-3 font-bold text-white disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {activeTask.recommendationId && schedulingRecommendationId === activeTask.recommendationId ? '处理中...' : '将以上清单加入当前任务'}
+                {
+                  isApplyingChecklist
+                  || (activeTask.recommendationId && schedulingRecommendationId === activeTask.recommendationId)
+                    ? '处理中...'
+                    : '将以上清单加入当前任务'
+                }
               </button>
             </div>
           </div>
@@ -2237,15 +2295,22 @@ export function GrowthLearningWorkbench({
 
       {modalType === 'support' ? (
         <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/30 backdrop-blur-sm">
-          <div className="flex h-full w-full max-w-[400px] flex-col bg-white shadow-2xl animate-in slide-in-from-right duration-300">
+          <div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="growth-learning-support-title"
+            tabIndex={-1}
+            className="flex h-full w-full max-w-[400px] flex-col bg-white shadow-2xl animate-in slide-in-from-right duration-300"
+          >
             <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50 px-6 py-4">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-500">判断依据与沉淀建议</span>
-              <button type="button" onClick={() => setModalType(null)} className="p-1 text-slate-400 hover:text-slate-600">
+              <button ref={initialFocusRef} type="button" aria-label="关闭判断依据与沉淀建议" onClick={() => setModalType(null)} className="p-1 text-slate-400 hover:text-slate-600">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-6">
-              <h2 className="mb-4 text-xl font-bold text-slate-900">{learningSummary.headline}</h2>
+              <h2 id="growth-learning-support-title" className="mb-4 text-xl font-bold text-slate-900">{learningSummary.headline}</h2>
               <div className="space-y-4 text-sm leading-7 text-slate-600">
                 <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
                   <div className="text-[11px] font-bold uppercase tracking-[0.18em] text-slate-400">当前判断模式</div>

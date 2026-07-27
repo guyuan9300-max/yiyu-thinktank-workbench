@@ -68,6 +68,7 @@ import {
 } from '../../lib/api';
 import { GlossaryAttributeReviewSection } from './GlossaryAttributeReviewSection';
 import { UnifiedTodoSection } from './UnifiedTodoSection';
+import { SmartFileImportModal } from '../smart_file_import/SmartFileImportModal';
 // [DEPRECATED 2026-05-22 · 新计划阶段 0] V2.1 8 段组件已废弃, 跟产品手册 §03 钦定
 // 6 段 (essence/cooperation/business_intro/people/timeline/next_steps) 冲突.
 // 主仓库现有 NarrativePanel (走 narrative_generator) 才是真渲染入口.
@@ -77,6 +78,8 @@ interface StrategicClarificationViewProps {
   clientOptions: Array<{ id: string; name: string }>;
   selectedClientId: string;
   onClientChange: (id: string) => void;
+  /** 顶部全局刷新成功持久化 narrative 后递增，触发本面板重新读取镜像。 */
+  refreshVersion?: number;
   flash?: (level: 'success' | 'error' | 'info', message: string) => void;
   /** UnifiedTodoSection 里点 → 时触发, 由 App 接住打开原任务编辑器并预填. */
   onPromoteTodo?: (todo: import('../../lib/api').UnifiedTodo) => void;
@@ -94,6 +97,7 @@ export function StrategicClarificationView({
   clientOptions,
   selectedClientId,
   onClientChange,
+  refreshVersion = 0,
   flash,
   onPromoteTodo,
 }: StrategicClarificationViewProps) {
@@ -106,6 +110,7 @@ export function StrategicClarificationView({
   /** 单维度刷新进行中的维度集合 — 允许多个维度并发刷新但避免同一维度重复点击 */
   const [regeneratingDimensions, setRegeneratingDimensions] = useState<Set<NarrativeDimensionKey>>(new Set());
   const [refreshTodoKey, setRefreshTodoKey] = useState(0);
+  const [importDimension, setImportDimension] = useState<NarrativeDimensionKey | null>(null);
 
   // 根因修复: 切客户竞态 — async 操作(submit clarification / regenerate narrative /
   // regenerate single dim)期间用户可能切到另一客户. await 返回时如果直接 setX(新数据),
@@ -116,8 +121,25 @@ export function StrategicClarificationView({
   // (handleClarify / handleRegenerate / handleRegenerateDimension) 无法用 useEffect cleanup,
   // 必须靠 ref 这条独立路径.
   const selectedClientIdRef = useRef(selectedClientId);
+  selectedClientIdRef.current = selectedClientId;
+  const operationScopeRef = useRef({ clientId: selectedClientId, generation: 0 });
+  if (operationScopeRef.current.clientId !== selectedClientId) {
+    operationScopeRef.current = {
+      clientId: selectedClientId,
+      generation: operationScopeRef.current.generation + 1,
+    };
+  }
+  const regeneratingOperationRef = useRef<string | null>(null);
+  const regeneratingDimensionOperationsRef = useRef(
+    new Map<NarrativeDimensionKey, string>(),
+  );
+
   useEffect(() => {
-    selectedClientIdRef.current = selectedClientId;
+    regeneratingOperationRef.current = null;
+    regeneratingDimensionOperationsRef.current.clear();
+    setRegenerating(false);
+    setRegeneratingDimensions(new Set());
+    setImportDimension(null);
   }, [selectedClientId]);
 
   const loadAll = useCallback(async (clientId: string, isMounted: () => boolean) => {
@@ -157,7 +179,7 @@ export function StrategicClarificationView({
     const isMounted = () => mounted;
     void loadAll(selectedClientId, isMounted);
     return () => { mounted = false; };
-  }, [selectedClientId, loadAll]);
+  }, [selectedClientId, loadAll, refreshVersion]);
 
   // stale 信号检测 (只通知,不自动 regen).
   // 历史版本会自动 regenerate, 但多人协作场景下任意同事打开页面都会触发 → 覆盖别人校准的内容.
@@ -181,34 +203,61 @@ export function StrategicClarificationView({
     return () => { cancelled = true; };
   }, [selectedClientId, narrative?.id, regenerating, flash]);
 
-  const handleClarify = async (dimension: NarrativeDimensionKey, answer: string, question?: string) => {
-    if (!selectedClientId || !answer.trim()) return;
+  const handleClarify = async (
+    dimension: NarrativeDimensionKey,
+    answer: string,
+    question?: string,
+  ): Promise<boolean> => {
+    if (!selectedClientId || !answer.trim()) return false;
     const capturedClientId = selectedClientId;
+    const capturedGeneration = operationScopeRef.current.generation;
+    const isCurrentScope = () =>
+      selectedClientIdRef.current === capturedClientId
+      && operationScopeRef.current.generation === capturedGeneration;
     try {
-      await submitClientNarrativeClarification(capturedClientId, {
+      const created = await submitClientNarrativeClarification(capturedClientId, {
         dimension,
         answer: answer.trim(),
         question,
+        basedOnRev: Math.max(0, narrative?.rev ?? 0),
       });
-      // 切客户后, 旧客户的 success flash 不显示 (避免误导)
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      // POST 的规范化回执已经证明写入成功；先合并回执，避免后续列表刷新失败时
+      // 用户误以为没写入而重复提交同一条澄清。
+      if (!isCurrentScope()) return false;
+      setClarifications((current) => {
+        const next = current.filter((item) => item.id !== created.id);
+        return [...next, created].sort((left, right) =>
+          left.answeredAt.localeCompare(right.answeredAt),
+        );
+      });
       flash?.('success', '已提交澄清, 点"重新生成"让 AI 更新故事网。');
-      const c = await listClientNarrativeClarifications(capturedClientId);
-      if (selectedClientIdRef.current !== capturedClientId) return;
-      setClarifications(c.clarifications);
       setNarrative((cur) =>
         cur ? { ...cur, openClarificationsCount: cur.openClarificationsCount + 1 } : cur,
       );
+      try {
+        const c = await listClientNarrativeClarifications(capturedClientId);
+        if (isCurrentScope()) setClarifications(c.clarifications);
+      } catch {
+        // POST 回执已经持久化，列表刷新失败不应把成功伪装成失败或诱发重复提交。
+      }
+      return true;
     } catch (err) {
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return false;
       flash?.('error', err instanceof Error ? err.message : '提交失败');
+      return false;
     }
   };
 
   const handleRegenerateDimension = async (dim: NarrativeDimensionKey) => {
     if (!selectedClientId) return;
-    if (regeneratingDimensions.has(dim)) return; // 已在刷新此维度,忽略重复点击
+    if (regeneratingDimensionOperationsRef.current.has(dim)) return;
     const capturedClientId = selectedClientId;
+    const capturedGeneration = operationScopeRef.current.generation;
+    const operationToken = `${capturedGeneration}:${dim}:${crypto.randomUUID()}`;
+    regeneratingDimensionOperationsRef.current.set(dim, operationToken);
+    const isCurrentScope = () =>
+      selectedClientIdRef.current === capturedClientId
+      && operationScopeRef.current.generation === capturedGeneration;
     setRegeneratingDimensions((prev) => {
       const next = new Set(prev);
       next.add(dim);
@@ -221,29 +270,34 @@ export function StrategicClarificationView({
         dimensions: [dim],
       });
       // 切客户后, 旧客户的 narrative 不写入新客户 state
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return;
       setNarrative(fresh);
       const c = await listClientNarrativeClarifications(capturedClientId);
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return;
       setClarifications(c.clarifications);
+      if (dim === 'next_steps') setRefreshTodoKey((key) => key + 1);
       const label = DIMENSION_META[dim]?.label || dim;
       flash?.('success', `已重新生成: ${label} (v${fresh.rev}, 其他板块未变)`);
     } catch (err) {
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return;
       flash?.('error', err instanceof Error ? err.message : `${DIMENSION_META[dim]?.label || dim} 生成失败`);
     } finally {
-      // 不论是否切客户都要清掉 regenerating flag (UI 不再 spin),
-      // 切了客户也无所谓 — regeneratingDimensions 本身不影响新客户的 UI
-      setRegeneratingDimensions((prev) => {
-        const next = new Set(prev);
-        next.delete(dim);
-        return next;
-      });
+      if (regeneratingDimensionOperationsRef.current.get(dim) === operationToken) {
+        regeneratingDimensionOperationsRef.current.delete(dim);
+        if (isCurrentScope()) {
+          setRegeneratingDimensions((prev) => {
+            const next = new Set(prev);
+            next.delete(dim);
+            return next;
+          });
+        }
+      }
     }
   };
 
   const handleRegenerate = async () => {
     if (!selectedClientId) return;
+    if (regeneratingOperationRef.current) return;
     // 全部重生会覆盖所有 6 个维度,包括其他同事可能已经校准过的内容.
     // 加 confirm 防止误点; 想精细更新请用维度卡上的单刷按钮.
     const confirmed = window.confirm(
@@ -251,22 +305,35 @@ export function StrategicClarificationView({
     );
     if (!confirmed) return;
     const capturedClientId = selectedClientId;
+    const capturedGeneration = operationScopeRef.current.generation;
+    const operationToken = `${capturedGeneration}:all:${crypto.randomUUID()}`;
+    regeneratingOperationRef.current = operationToken;
+    const isCurrentScope = () =>
+      selectedClientIdRef.current === capturedClientId
+      && operationScopeRef.current.generation === capturedGeneration;
     setRegenerating(true);
     try {
       const fresh = await regenerateClientNarrative(capturedClientId, { trigger: 'manual', force: true });
       // 切客户后, 旧客户的全部重生结果不写入新客户 state
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return;
       setNarrative(fresh);
+      // 旧叙事因来源生命周期变化而失效时，loadAll 会保留错误以展示显式重生出口。
+      // 权威重生回执成功后必须清掉这个旧错误，避免“新叙事已生成”和“请重新生成”
+      // 同屏出现，给用户造成写入失败的错误判断。
+      setError(null);
       const c = await listClientNarrativeClarifications(capturedClientId);
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return;
       setClarifications(c.clarifications);
+      setRefreshTodoKey((key) => key + 1);
       flash?.('success', `已重新生成 v${fresh.rev} (生成方: ${fresh.generator})`);
     } catch (err) {
-      if (selectedClientIdRef.current !== capturedClientId) return;
+      if (!isCurrentScope()) return;
       flash?.('error', err instanceof Error ? err.message : '生成失败');
     } finally {
-      // regenerating spin 始终要清, 否则 UI 永远转
-      setRegenerating(false);
+      if (regeneratingOperationRef.current === operationToken) {
+        regeneratingOperationRef.current = null;
+        if (isCurrentScope()) setRegenerating(false);
+      }
     }
   };
 
@@ -313,7 +380,32 @@ export function StrategicClarificationView({
       {selectedClientId && loading && <EmptyState text="加载中..." />}
       {selectedClientId && error && (
         <div className="rounded-2xl border border-rose-100 bg-rose-50 px-4 py-3 text-[12px] text-rose-700">
-          {error}
+          <div>{error}</div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const capturedClientId = selectedClientId;
+                void loadAll(
+                  capturedClientId,
+                  () => selectedClientIdRef.current === capturedClientId,
+                );
+              }}
+              className="rounded-full border border-rose-200 bg-white px-3 py-1 font-semibold hover:bg-rose-100"
+            >
+              重新加载
+            </button>
+            {!narrative && (
+              <button
+                type="button"
+                onClick={() => { void handleRegenerate(); }}
+                disabled={regenerating}
+                className="rounded-full bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {regenerating ? '重新生成中…' : '用当前资料重新生成'}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -337,6 +429,7 @@ export function StrategicClarificationView({
           regenerating={regenerating}
           onRegenerateDimension={handleRegenerateDimension}
           regeneratingDimensions={regeneratingDimensions}
+          onUploadMaterial={setImportDimension}
           clientName={clientOptions.find((c) => c.id === selectedClientId)?.name ?? ''}
           refreshTodoKey={refreshTodoKey}
           onPromoteTodo={onPromoteTodo}
@@ -355,6 +448,27 @@ export function StrategicClarificationView({
           }}
         />
       )}
+
+      <SmartFileImportModal
+        open={Boolean(selectedClientId && importDimension)}
+        clientId={selectedClientId || undefined}
+        sessionTitle={
+          importDimension
+            ? `客户故事网 · ${DIMENSION_META[importDimension].label}资料导入`
+            : undefined
+        }
+        onClose={() => setImportDimension(null)}
+        onImported={(stats) => {
+          const label = importDimension
+            ? DIMENSION_META[importDimension].label
+            : '故事网';
+          flash?.(
+            'success',
+            `${label}资料已写入客户数据中心（${stats.documents_created} 份文件），请刷新该板块吸纳新资料。`,
+          );
+          setImportDimension(null);
+        }}
+      />
 
       {/* 原"AI 引用源·字典层" (ReferenceLayerSection) 和"数据卫生" (DataHygieneSection)
           两个 section 已删 — ReferenceLayerSection 是 db raw row 调试视图, 核心流程不依赖;
@@ -559,9 +673,15 @@ function StrategicDnaCard({
       return;
     }
     const capturedClientId = clientId;
+    const expectedRevision = docs?.[docType]?.revision ?? 0;
     try {
       const mdContent = await file.text();
-      await uploadStrategicDoc(capturedClientId, { docType, fileName: file.name, mdContent });
+      await uploadStrategicDoc(capturedClientId, {
+        docType,
+        fileName: file.name,
+        mdContent,
+        expectedRevision,
+      });
       // 切客户后, 旧客户的 success flash 不打 (避免误导新客户视角)
       if (clientIdRef.current !== capturedClientId) return;
       flash?.('success', `已上传 ${docType === 'strategy' ? '战略文档' : '方法论文档'}, 正在让 AI 抽取核心 200 字...`);
@@ -590,6 +710,7 @@ function StrategicDnaCard({
     } catch (err) {
       if (clientIdRef.current !== capturedClientId) return;
       flash?.('error', err instanceof Error ? err.message : '上传失败');
+      reload();
     }
   };
 
@@ -615,7 +736,10 @@ function StrategicDnaCard({
     const capturedClientId = clientId;
     setSaving(true);
     try {
-      const resp = await updateBrandStrategyExtract(capturedClientId, editingDraft);
+      const resp = await updateBrandStrategyExtract(capturedClientId, {
+        ...editingDraft,
+        expectedRevision: extract?.revision ?? 0,
+      });
       if (clientIdRef.current !== capturedClientId) return;
       setExtract(resp.extract);
       setEditing(false);
@@ -623,6 +747,7 @@ function StrategicDnaCard({
     } catch (err) {
       if (clientIdRef.current !== capturedClientId) return;
       flash?.('error', err instanceof Error ? err.message : '保存失败');
+      reload();
     } finally {
       // setSaving(false) 写到当前实例的 state, 切客户后是新组件实例, 旧实例无人看, 不影响
       if (clientIdRef.current === capturedClientId) setSaving(false);
@@ -889,6 +1014,7 @@ function NarrativePanel({
   regenerating,
   onRegenerateDimension,
   regeneratingDimensions,
+  onUploadMaterial,
   clientName,
   refreshTodoKey,
   onPromoteTodo,
@@ -896,11 +1022,16 @@ function NarrativePanel({
 }: {
   narrative: ClientNarrative;
   clarifications: NarrativeClarification[];
-  onClarify: (dim: NarrativeDimensionKey, answer: string, question?: string) => void;
+  onClarify: (
+    dim: NarrativeDimensionKey,
+    answer: string,
+    question?: string,
+  ) => Promise<boolean>;
   onRegenerate: () => void;
   regenerating: boolean;
   onRegenerateDimension: (dim: NarrativeDimensionKey) => void;
   regeneratingDimensions: ReadonlySet<NarrativeDimensionKey>;
+  onUploadMaterial: (dim: NarrativeDimensionKey) => void;
   clientName: string;
   refreshTodoKey: number;
   onPromoteTodo?: (todo: import('../../lib/api').UnifiedTodo) => void;
@@ -942,18 +1073,19 @@ function NarrativePanel({
           const dimClars = applied.filter((c) => c.dimension === key);
           const card = (
             <NarrativeDimensionCard
-              key={key}
+              key={`${narrative.clientId}:${key}`}
               dim={dim}
               appliedClarifications={dimClars}
               onClarify={(answer, question) => onClarify(key, answer, question)}
               onRefresh={() => onRegenerateDimension(key)}
+              onUploadMaterial={() => onUploadMaterial(key)}
               refreshing={regeneratingDimensions.has(key)}
             />
           );
           // essence 渲染完后, 紧跟着插入战略定位与发展路径卡
           if (key === 'essence') {
             return (
-              <React.Fragment key="essence-with-dna">
+              <React.Fragment key={`${narrative.clientId}:essence-with-dna`}>
                 {card}
                 <StrategicDnaCard clientId={narrative.clientId} flash={flash} />
               </React.Fragment>
@@ -970,15 +1102,17 @@ function NarrativePanel({
         <MeetingActionItemsCard
           clientId={narrative.clientId}
           onPromote={onPromoteTodo}
-          refreshKey={refreshTodoKey}
+          refreshKey={refreshTodoKey + localRefreshKey}
           onLogChange={() => setLocalRefreshKey((k) => k + 1)}
           onRegenerateNarrative={onRegenerate}
           narrativeRegenerating={regenerating}
+          flash={flash}
         />
         <SuggestionLogCard
           clientId={narrative.clientId}
           refreshKey={localRefreshKey}
           onChange={() => setLocalRefreshKey((k) => k + 1)}
+          flash={flash}
         />
         <PendingClarificationsCard pending={pending} />
         <AppliedClarificationsCard applied={applied} />
@@ -993,13 +1127,15 @@ function NarrativeDimensionCard({
   appliedClarifications,
   onClarify,
   onRefresh,
+  onUploadMaterial,
   refreshing,
 }: {
   dim: NarrativeDimensionRecord;
   appliedClarifications: NarrativeClarification[];
-  onClarify: (answer: string, question?: string) => void;
+  onClarify: (answer: string, question?: string) => Promise<boolean>;
   /** 单维度刷新: 只重生此维度,其他维度保留 cloud 现有内容 */
   onRefresh?: () => void;
+  onUploadMaterial: () => void;
   refreshing?: boolean;
 }) {
   const meta = DIMENSION_META[dim.dimension];
@@ -1010,23 +1146,27 @@ function NarrativeDimensionCard({
   const [clarifyOpen, setClarifyOpen] = useState(false);
   const [clarifyText, setClarifyText] = useState('');
   const [clarifyQuestion, setClarifyQuestion] = useState('');
+  const [clarifySubmitting, setClarifySubmitting] = useState(false);
 
-  const handleSubmit = () => {
-    if (!clarifyText.trim()) return;
-    onClarify(clarifyText, clarifyQuestion || undefined);
-    setClarifyText('');
-    setClarifyQuestion('');
-    setClarifyOpen(false);
+  const handleSubmit = async () => {
+    if (!clarifyText.trim() || clarifySubmitting) return;
+    setClarifySubmitting(true);
+    try {
+      const saved = await onClarify(
+        clarifyText,
+        clarifyQuestion || undefined,
+      );
+      if (!saved) return;
+      setClarifyText('');
+      setClarifyQuestion('');
+      setClarifyOpen(false);
+    } finally {
+      setClarifySubmitting(false);
+    }
   };
 
   const handleUploadClick = () => {
-    // TODO(post-M1): 接 backend POST /clients/{id}/documents/upload-binary?dimension=${dim.dimension}
-    alert(
-      `📤 上传 ${meta.label} 相关资料\n\n` +
-      `请先把文件 (例: 合作合同/项目说明书/财报) 拖入"工作台 → 客户文件夹".\n` +
-      `系统会自动 OCR + ingest + 抽取字典 candidate, 替代你逐条澄清.\n\n` +
-      `下一版会直接在这里上传, 一键到这个客户的"${meta.label}"专属目录.`
-    );
+    onUploadMaterial();
   };
 
   return (
@@ -1071,7 +1211,7 @@ function NarrativeDimensionCard({
             type="button"
             onClick={handleUploadClick}
             className="inline-flex items-center justify-center w-6 h-6 rounded-full text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition"
-            title={`上传 ${meta.label} 相关资料 (例: 合同/项目说明书), 自动替代逐条澄清`}
+            title={`导入 ${meta.label} 相关资料（合同、项目说明书等）`}
           >
             <UploadCloud size={14} />
           </button>
@@ -1180,6 +1320,7 @@ function NarrativeDimensionCard({
             <textarea
               value={clarifyText}
               onChange={(e) => setClarifyText(e.target.value)}
+              disabled={clarifySubmitting}
               rows={3}
               placeholder={`你想补充/纠正的内容 (会被 AI 在下次生成时吸纳进 ${meta.label})`}
               className="w-full rounded-lg border border-slate-200 px-3 py-2 text-[12px] resize-none focus:outline-none focus:border-blue-400"
@@ -1187,11 +1328,11 @@ function NarrativeDimensionCard({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleSubmit}
-                disabled={!clarifyText.trim()}
+                onClick={() => { void handleSubmit(); }}
+                disabled={!clarifyText.trim() || clarifySubmitting}
                 className="rounded-full bg-blue-600 text-white px-3 py-1 text-[11px] font-bold hover:bg-blue-700 disabled:opacity-50"
               >
-                提交澄清
+                {clarifySubmitting ? '提交中…' : '提交澄清'}
               </button>
               <button
                 type="button"
@@ -1200,6 +1341,7 @@ function NarrativeDimensionCard({
                   setClarifyText('');
                   setClarifyQuestion('');
                 }}
+                disabled={clarifySubmitting}
                 className="text-[11px] text-slate-500 hover:text-slate-700"
               >
                 取消
@@ -1218,6 +1360,7 @@ const KIND_META: Record<NextStepItem['kind'], { label: string; bg: string; text:
   task:            { label: '任务',   bg: 'bg-amber-100',   text: 'text-amber-700' },
   meeting_action:  { label: '会议待办', bg: 'bg-emerald-100', text: 'text-emerald-700' },
   event_line:      { label: '主线',   bg: 'bg-violet-100',  text: 'text-violet-700' },
+  narrative_candidate: { label: '故事网建议', bg: 'bg-cyan-100', text: 'text-cyan-700' },
 };
 
 function MeetingActionItemsCard({
@@ -1227,6 +1370,7 @@ function MeetingActionItemsCard({
   onLogChange,
   onRegenerateNarrative,
   narrativeRegenerating,
+  flash,
 }: {
   clientId: string;
   onPromote?: (todo: import('../../lib/api').UnifiedTodo) => void;
@@ -1236,24 +1380,44 @@ function MeetingActionItemsCard({
   onRegenerateNarrative?: () => void;
   /** narrative 全局重生进行中 — disable 按钮 + 旋转动画 */
   narrativeRegenerating?: boolean;
+  flash?: (level: 'success' | 'error' | 'info', message: string) => void;
 }) {
   const [items, setItems] = useState<NextStepItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [busyFingerprints, setBusyFingerprints] = useState<Set<string>>(new Set());
+  const busyFingerprintsRef = useRef(new Set<string>());
+  const nextStepsClientIdRef = useRef(clientId);
+  nextStepsClientIdRef.current = clientId;
 
   useEffect(() => {
     let alive = true;
     if (!clientId) return;
+    busyFingerprintsRef.current.clear();
+    setBusyFingerprints(new Set());
     setLoading(true);
+    setLoadError(null);
     getNextSteps(clientId)
       .then((d) => { if (alive) setItems(d.items || []); })
-      .catch(() => { if (alive) setItems([]); })
+      .catch((error) => {
+        if (!alive) return;
+        setLoadError(error instanceof Error ? error.message : '下一步加载失败');
+      })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [clientId, refreshKey]);
+  }, [clientId, refreshKey, reloadKey]);
 
-  const writeLog = async (it: NextStepItem, action: SuggestionAction) => {
+  const writeLog = async (
+    it: NextStepItem,
+    action: Exclude<SuggestionAction, 'promoted'>,
+  ): Promise<boolean> => {
+    if (busyFingerprintsRef.current.has(it.fingerprint)) return false;
+    const capturedClientId = clientId;
+    busyFingerprintsRef.current.add(it.fingerprint);
+    setBusyFingerprints((current) => new Set(current).add(it.fingerprint));
     try {
-      await logSuggestionAction(clientId, {
+      await logSuggestionAction(capturedClientId, {
         fingerprint: it.fingerprint,
         action,
         actor: it.actor,
@@ -1266,72 +1430,141 @@ function MeetingActionItemsCard({
       if (it.rawId && (it.kind === 'commitment' || it.kind === 'task' || it.kind === 'meeting_action')) {
         try {
           const legacyAction = action === 'completed' ? 'complete' : 'cancel';
-          await dismissUnifiedTodo(clientId, it.rawId, legacyAction);
-        } catch { /* legacy endpoint 失败不阻塞 */ }
+          await dismissUnifiedTodo(capturedClientId, it.rawId, legacyAction);
+        } catch (error) {
+          if (nextStepsClientIdRef.current === capturedClientId) {
+            flash?.(
+              'error',
+              `操作已经记入推荐历史，但旧待办状态同步失败：${
+                error instanceof Error ? error.message : '请刷新后确认'
+              }`,
+            );
+          }
+        }
       }
-    } catch { /* suggestion_log 写失败也不阻塞 UI */ }
-    setItems((prev) => prev.filter((x) => x.fingerprint !== it.fingerprint));
-    onLogChange?.();
+      if (nextStepsClientIdRef.current !== capturedClientId) return false;
+      setItems((prev) => prev.filter((x) => x.fingerprint !== it.fingerprint));
+      onLogChange?.();
+      return true;
+    } catch (error) {
+      if (nextStepsClientIdRef.current !== capturedClientId) return false;
+      flash?.(
+        'error',
+        error instanceof Error ? error.message : '操作未保存，请重试',
+      );
+      return false;
+    } finally {
+      busyFingerprintsRef.current.delete(it.fingerprint);
+      if (nextStepsClientIdRef.current === capturedClientId) {
+        setBusyFingerprints((current) => {
+          const next = new Set(current);
+          next.delete(it.fingerprint);
+          return next;
+        });
+      }
+    }
   };
 
   const handlePromote = async (it: NextStepItem) => {
     if (!onPromote) return;
-    const firstActor = (it.actor || '').split(',')[0]?.trim() || '';
-    // 结构化兜底描述: 同步可得, 不依赖网络。即使背景超时也保证弹窗有富信息预填(承诺方向/负责人/截止/关联任务)。
-    const dirLabel: Record<string, string> = {
-      do: '我方做', follow_up: '催客户', wait_for: '等客户给', confirm: '双方确认',
-    };
-    const structuredLines: string[] = [];
-    if (it.actionDirection && dirLabel[it.actionDirection]) structuredLines.push(`方向: ${dirLabel[it.actionDirection]}`);
-    if (firstActor) structuredLines.push(`负责人: ${firstActor}`);
-    if (it.dueDate) structuredLines.push(`截止: ${it.dueDate}`);
-    if (it.matchedTaskTitle) structuredLines.push(`关联已有任务: ${it.matchedTaskTitle}`);
-    const structuredDesc = structuredLines.join('\n');
-
-    // 拿 LLM 背景说明 (cache 命中瞬时)。关键: 用有界竞速 2.5s, 杜绝无界 hang——
-    // 否则后端 cache miss 同步走云端/LLM 慢或抖动时, await 永不返回 → 弹窗永远开不出来。
-    let description = '';
-    let sourceLabel = '';
+    if (busyFingerprintsRef.current.has(it.fingerprint)) return;
+    const capturedClientId = clientId;
+    busyFingerprintsRef.current.add(it.fingerprint);
+    setBusyFingerprints((current) => new Set(current).add(it.fingerprint));
     try {
-      const bgPromise = getNextStepBackground(clientId, {
-        fingerprint: it.fingerprint,
-        kind: it.kind,
-        actor: it.actor,
-        text: it.text,
-      });
-      bgPromise.catch(() => undefined); // 落败方挂 catch, 防超时后真请求再 reject 造成 unhandledRejection
-      const timeoutPromise = new Promise<null>((resolve) => { setTimeout(() => resolve(null), 2500); });
-      const bg = await Promise.race([bgPromise, timeoutPromise]);
-      if (bg) {
-        description = bg.background || '';
-        sourceLabel = bg.sourceLabel || '';
+      const firstActor = (it.actor || '').split(',')[0]?.trim() || '';
+      // 结构化兜底描述: 同步可得, 不依赖网络。即使背景超时也保证弹窗有富信息预填(承诺方向/负责人/截止/关联任务)。
+      const dirLabel: Record<string, string> = {
+        do: '我方做', follow_up: '催客户', wait_for: '等客户给', confirm: '双方确认',
+      };
+      const structuredLines: string[] = [];
+      if (it.actionDirection && dirLabel[it.actionDirection]) structuredLines.push(`方向: ${dirLabel[it.actionDirection]}`);
+      if (firstActor) structuredLines.push(`负责人: ${firstActor}`);
+      if (it.dueDate) structuredLines.push(`截止: ${it.dueDate}`);
+      if (it.matchedTaskTitle) structuredLines.push(`关联已有任务: ${it.matchedTaskTitle}`);
+      const structuredDesc = structuredLines.join('\n');
+
+      // 拿 LLM 背景说明 (cache 命中瞬时)。关键: 用有界竞速 2.5s, 杜绝无界 hang——
+      // 否则后端 cache miss 同步走云端/LLM 慢或抖动时, await 永不返回 → 弹窗永远开不出来。
+      let description = '';
+      let sourceLabel = '';
+      try {
+        const bgPromise = getNextStepBackground(clientId, {
+          fingerprint: it.fingerprint,
+          kind: it.kind,
+          actor: it.actor,
+          text: it.text,
+        });
+        bgPromise.catch(() => undefined); // 落败方挂 catch, 防超时后真请求再 reject 造成 unhandledRejection
+        const timeoutPromise = new Promise<null>((resolve) => { setTimeout(() => resolve(null), 2500); });
+        const bg = await Promise.race([bgPromise, timeoutPromise]);
+        if (bg) {
+          description = bg.background || '';
+          sourceLabel = bg.sourceLabel || '';
+        }
+      } catch { /* 失败也继续, 用结构化兜底 */ }
+      if (description && sourceLabel) {
+        description = `${description}\n\n— 来源: 《${sourceLabel}》`;
       }
-    } catch { /* 失败也继续, 用结构化兜底 */ }
-    if (description && sourceLabel) {
-      description = `${description}\n\n— 来源: 《${sourceLabel}》`;
+      if (!description) description = structuredDesc; // 背景超时/为空 → 结构化兜底, 弹窗不会空
+      const fakeTodo: import('../../lib/api').UnifiedTodo = {
+        id: it.rawId || `meeting:${it.fingerprint}`,
+        source: it.kind === 'meeting' ? 'meeting_action' : it.kind,
+        title: it.text,
+        owner: firstActor,
+        due_date: it.dueDate || '',
+        status: 'pending',
+        direction: '下一步',
+        related_to: it.matchedTaskTitle || '',
+        // Regex-only meeting suggestions have no durable source row. Their
+        // fingerprint is still stable and must distinguish task idempotency keys.
+        raw_id: it.rawId || it.fingerprint,
+        severity: it.severity,
+        description,
+        suggestionFingerprint: it.fingerprint,
+        suggestionActor: it.actor,
+        suggestionText: it.text,
+      };
+      if (nextStepsClientIdRef.current !== capturedClientId) return;
+      onPromote(fakeTodo);
+      // 这里只打开任务草稿，不能提前把建议记成“已分配”。正式任务保存成功时，
+      // createTask 会用 narrative_candidate + fingerprint 在后端原子落终态；
+      // 用户取消草稿时，这条建议仍应保留。
+    } finally {
+      busyFingerprintsRef.current.delete(it.fingerprint);
+      if (nextStepsClientIdRef.current === capturedClientId) {
+        setBusyFingerprints((current) => {
+          const next = new Set(current);
+          next.delete(it.fingerprint);
+          return next;
+        });
+      }
     }
-    if (!description) description = structuredDesc; // 背景超时/为空 → 结构化兜底, 弹窗不会空
-    const fakeTodo: import('../../lib/api').UnifiedTodo = {
-      id: it.rawId || `meeting:${it.fingerprint}`,
-      source: it.kind === 'meeting' ? 'meeting_action' : (it.kind as 'task' | 'commitment' | 'meeting_action'),
-      title: it.text,
-      owner: firstActor,
-      due_date: it.dueDate || '',
-      status: 'pending',
-      direction: '下一步',
-      related_to: it.matchedTaskTitle || '',
-      raw_id: it.rawId,
-      severity: it.severity,
-      description,
-    };
-    onPromote(fakeTodo);
-    await writeLog(it, 'promoted');
   };
 
   if (loading) {
     return (
       <section className="rounded-2xl border border-slate-100 bg-slate-50/40 px-4 py-3">
         <div className="text-[11px] text-slate-400">加载下一步...</div>
+      </section>
+    );
+  }
+  if (loadError) {
+    return (
+      <section className="rounded-2xl border border-rose-100 bg-rose-50/60 px-4 py-3">
+        <div className="flex items-center gap-2">
+          <AlertCircle size={13} className="text-rose-600" />
+          <div className="min-w-0 flex-1 text-[11px] text-rose-700">
+            下一步加载失败：{loadError}
+          </div>
+          <button
+            type="button"
+            onClick={() => setReloadKey((key) => key + 1)}
+            className="rounded-full border border-rose-200 bg-white px-2.5 py-1 text-[10px] font-bold text-rose-700 hover:bg-rose-100"
+          >
+            重试
+          </button>
+        </div>
       </section>
     );
   }
@@ -1390,8 +1623,9 @@ function MeetingActionItemsCard({
             key={it.fingerprint}
             item={it}
             onPromote={onPromote ? () => handlePromote(it) : undefined}
-            onComplete={() => writeLog(it, 'completed')}
-            onDismiss={() => writeLog(it, 'dismissed')}
+            onComplete={() => { void writeLog(it, 'completed'); }}
+            onDismiss={() => { void writeLog(it, 'dismissed'); }}
+            busy={busyFingerprints.has(it.fingerprint)}
           />
         ))}
       </div>
@@ -1404,11 +1638,13 @@ function ActionRow({
   onPromote,
   onComplete,
   onDismiss,
+  busy,
 }: {
   item: NextStepItem;
   onPromote?: () => void;
   onComplete?: () => void;
   onDismiss?: () => void;
+  busy?: boolean;
 }) {
   const meta = KIND_META[item.kind] ?? KIND_META.meeting;
   return (
@@ -1438,8 +1674,9 @@ function ActionRow({
             <button
               type="button"
               onClick={onPromote}
+              disabled={busy}
               title="制定任务"
-              className="inline-flex items-center justify-center w-6 h-6 rounded-full text-slate-600 hover:bg-slate-100 hover:text-slate-800"
+              className="inline-flex items-center justify-center w-6 h-6 rounded-full text-slate-600 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <ArrowRight size={13} />
             </button>
@@ -1448,8 +1685,9 @@ function ActionRow({
             <button
               type="button"
               onClick={onComplete}
+              disabled={busy}
               title="已完成"
-              className="inline-flex items-center justify-center w-6 h-6 rounded-full text-emerald-600 hover:bg-emerald-100"
+              className="inline-flex items-center justify-center w-6 h-6 rounded-full text-emerald-600 hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <CheckCircle size={12} />
             </button>
@@ -1458,8 +1696,9 @@ function ActionRow({
             <button
               type="button"
               onClick={onDismiss}
+              disabled={busy}
               title="删除"
-              className="inline-flex items-center justify-center w-6 h-6 rounded-full text-slate-400 hover:bg-rose-100 hover:text-rose-600"
+              className="inline-flex items-center justify-center w-6 h-6 rounded-full text-slate-400 hover:bg-rose-100 hover:text-rose-600 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <X size={13} />
             </button>
@@ -1492,40 +1731,96 @@ function SuggestionLogCard({
   clientId,
   refreshKey,
   onChange,
+  flash,
 }: {
   clientId: string;
   refreshKey: number;
   onChange: () => void;
+  flash?: (level: 'success' | 'error' | 'info', message: string) => void;
 }) {
   const [log, setLog] = useState<{ promoted: SuggestionLogEntry[]; completed: SuggestionLogEntry[]; dismissed: SuggestionLogEntry[] }>(
     { promoted: [], completed: [], dismissed: [] },
   );
   const [tab, setTab] = useState<SuggestionAction>('dismissed');
   const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [restoringFingerprint, setRestoringFingerprint] = useState('');
+  const suggestionClientIdRef = useRef(clientId);
+  suggestionClientIdRef.current = clientId;
 
   useEffect(() => {
     if (!clientId) return;
     let alive = true;
+    setRestoringFingerprint('');
+    setLoading(true);
+    setLoadError(null);
     getSuggestionLog(clientId).then((d) => {
       if (!alive) return;
       setLog({ promoted: d.promoted || [], completed: d.completed || [], dismissed: d.dismissed || [] });
-    }).catch(() => {});
+    }).catch((error) => {
+      if (!alive) return;
+      setLoadError(error instanceof Error ? error.message : '推荐历史加载失败');
+    }).finally(() => {
+      if (alive) setLoading(false);
+    });
     return () => { alive = false; };
-  }, [clientId, refreshKey]);
+  }, [clientId, refreshKey, reloadKey]);
 
   const total = log.promoted.length + log.completed.length + log.dismissed.length;
+  if (loading && total === 0) {
+    return (
+      <section className="rounded-2xl border border-slate-100 bg-white px-4 py-3 text-[11px] text-slate-400">
+        加载推荐历史...
+      </section>
+    );
+  }
+  if (loadError && total === 0) {
+    return (
+      <section className="rounded-2xl border border-rose-100 bg-rose-50/60 px-4 py-3">
+        <div className="flex items-center gap-2">
+          <AlertCircle size={13} className="text-rose-600" />
+          <span className="min-w-0 flex-1 text-[11px] text-rose-700">
+            推荐历史加载失败：{loadError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setReloadKey((key) => key + 1)}
+            className="rounded-full border border-rose-200 bg-white px-2.5 py-1 text-[10px] font-bold text-rose-700 hover:bg-rose-100"
+          >
+            重试
+          </button>
+        </div>
+      </section>
+    );
+  }
   if (total === 0) return null;
 
   const restore = async (entry: SuggestionLogEntry) => {
+    if (restoringFingerprint) return;
+    const capturedClientId = clientId;
+    setRestoringFingerprint(entry.fingerprint);
     try {
-      await removeSuggestionLogEntry(clientId, entry.fingerprint);
+      await removeSuggestionLogEntry(capturedClientId, entry.fingerprint);
+      if (suggestionClientIdRef.current !== capturedClientId) return;
       setLog((prev) => ({
         promoted: prev.promoted.filter((e) => e.fingerprint !== entry.fingerprint),
         completed: prev.completed.filter((e) => e.fingerprint !== entry.fingerprint),
         dismissed: prev.dismissed.filter((e) => e.fingerprint !== entry.fingerprint),
       }));
       onChange();
-    } catch {}
+    } catch (error) {
+      if (suggestionClientIdRef.current !== capturedClientId) return;
+      flash?.(
+        'error',
+        error instanceof Error ? error.message : '找回失败，请重试',
+      );
+    } finally {
+      if (suggestionClientIdRef.current === capturedClientId) {
+        setRestoringFingerprint('');
+      }
+    }
   };
 
   const current = log[tab];
@@ -1546,6 +1841,18 @@ function SuggestionLogCard({
       </button>
       {open && (
         <div className="px-4 pb-3 border-t border-slate-100">
+          {loadError && (
+            <div className="mt-2 flex items-center gap-2 rounded-lg bg-rose-50 px-2.5 py-2 text-[10px] text-rose-700">
+              <span className="min-w-0 flex-1">刷新失败：{loadError}</span>
+              <button
+                type="button"
+                onClick={() => setReloadKey((key) => key + 1)}
+                className="font-bold hover:underline"
+              >
+                重试
+              </button>
+            </div>
+          )}
           <div className="flex items-center gap-1 my-2">
             {(['dismissed', 'promoted', 'completed'] as const).map((k) => {
               const label = k === 'dismissed' ? '已删除' : k === 'promoted' ? '已分配' : '已完成';
@@ -1577,11 +1884,12 @@ function SuggestionLogCard({
                     <p className="text-[11px] text-slate-700 leading-snug flex-1 min-w-0">{e.suggestionText}</p>
                     <button
                       type="button"
-                      onClick={() => restore(e)}
+                      onClick={() => { void restore(e); }}
+                      disabled={Boolean(restoringFingerprint)}
                       title="找回 — 让这条重新出现在'下一步要做什么'"
-                      className="shrink-0 text-[10px] text-blue-600 hover:text-blue-800 opacity-0 group-hover:opacity-100"
+                      className="shrink-0 text-[10px] text-blue-600 hover:text-blue-800 opacity-0 group-hover:opacity-100 disabled:opacity-40"
                     >
-                      找回
+                      {restoringFingerprint === e.fingerprint ? '找回中…' : '找回'}
                     </button>
                   </div>
                   <div className="text-[9px] text-slate-400 mt-0.5 truncate">
@@ -2148,24 +2456,22 @@ function QuestionCard({ question }: {
         </div>
       )}
       <div className="flex gap-1.5">
-        <button
-          type="button"
-          disabled
-          className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 py-1 text-[10px] font-bold text-slate-400 cursor-not-allowed"
-          title="等 Phase 3 上线"
+        <span
+          role="status"
+          className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 py-1 text-[10px] font-bold text-slate-400"
+          title="旧字典层未接入当前六段叙事主链"
         >
           <Mic size={10} />
-          语音
-        </button>
-        <button
-          type="button"
-          disabled
-          className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 py-1 text-[10px] font-bold text-slate-400 cursor-not-allowed"
-          title="等 Phase 3 上线"
+          旧版语音入口未启用
+        </span>
+        <span
+          role="status"
+          className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 py-1 text-[10px] font-bold text-slate-400"
+          title="当前澄清请使用上方六段叙事卡的补充入口"
         >
           <Type size={10} />
-          打字
-        </button>
+          请使用六段叙事澄清
+        </span>
       </div>
     </div>
   );

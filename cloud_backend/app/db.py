@@ -209,6 +209,20 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_clients_org_updated
                     ON clients(organization_id, updated_at DESC);
 
+                -- 客户删除生命周期墓碑。它不能引用 clients，否则客户删除会把
+                -- “这个稳定编号已被明确删除”的事实一并级联清掉。
+                CREATE TABLE IF NOT EXISTS client_deletion_tombstones (
+                    client_id TEXT PRIMARY KEY,
+                    organization_id TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    deleted_by_user_id TEXT,
+                    reason TEXT NOT NULL DEFAULT 'manual_delete',
+                    deletion_version INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_client_deletion_tombstones_org_deleted
+                    ON client_deletion_tombstones(organization_id, deleted_at DESC);
+
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
                     organization_id TEXT NOT NULL,
@@ -1622,6 +1636,7 @@ class Database:
                     generator TEXT NOT NULL DEFAULT 'ai',
                     generated_at TEXT NOT NULL,
                     model_name TEXT NOT NULL DEFAULT '',
+                    client_name_snapshot TEXT NOT NULL DEFAULT '',
                     dim_essence_json TEXT NOT NULL DEFAULT '{}',
                     dim_people_json TEXT NOT NULL DEFAULT '{}',
                     dim_history_json TEXT NOT NULL DEFAULT '{}',
@@ -1686,6 +1701,25 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_client_narrative_revisions_org_created
                     ON client_narrative_revisions(organization_id, created_at DESC);
+
+                -- 本地生成叙事推送到云端的幂等回执。
+                -- operation_id 由一次业务广播稳定产生；同一操作重试必须返回同一版本。
+                CREATE TABLE IF NOT EXISTS client_narrative_ingest_operations (
+                    organization_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    narrative_version_id TEXT NOT NULL,
+                    narrative_rev INTEGER NOT NULL,
+                    result_json TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (organization_id, client_id, operation_id),
+                    FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                    FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE,
+                    FOREIGN KEY(narrative_version_id) REFERENCES client_narrative_versions(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_client_narrative_ingest_operations_version
+                    ON client_narrative_ingest_operations(narrative_version_id);
                 """
             )
             # v1.0 事实澄清模块 6 层重构 — 新增 4 个 layer 字段 (essence + people 复用旧字段)
@@ -1703,6 +1737,8 @@ class Database:
             self._ensure_column("client_narrative_versions", "dim_timeline_json", "TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column("client_narrative_versions", "dim_next_steps_json", "TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column("client_narrative_versions", "schema_version", "TEXT NOT NULL DEFAULT 'v0'")
+            self._ensure_column("client_narrative_versions", "client_name_snapshot", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("client_narrative_ingest_operations", "result_json", "TEXT NOT NULL DEFAULT ''")
 
             self._ensure_column("org_ai_config", "ai_provider_label", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("org_ai_config", "ai_base_url", "TEXT NOT NULL DEFAULT ''")

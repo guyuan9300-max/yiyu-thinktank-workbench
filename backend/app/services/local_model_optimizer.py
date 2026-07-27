@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from threading import Event
 from typing import Any
@@ -15,6 +16,12 @@ from app.services.local_inference_governor import (
     collect_machine_health,
     decide_run,
     health_summary,
+)
+from app.services.sandbox_registry import (
+    DEFAULT_LOCAL_SANDBOX_ID,
+    get_active_sandbox_id,
+    get_sandbox_setting,
+    set_sandbox_setting,
 )
 
 logger = logging.getLogger(__name__)
@@ -191,14 +198,32 @@ def normalize_local_model_optimization_settings(value: object | None) -> dict[st
     return settings
 
 
-def get_local_model_optimization_settings(db: Database) -> dict[str, object]:
-    return normalize_local_model_optimization_settings(db.get_setting(SETTINGS_KEY, "{}"))
+def _resolve_sandbox_id(db: Database, sandbox_id: str | None = None) -> str:
+    resolved = str(sandbox_id or "").strip()
+    if resolved:
+        return resolved
+    return get_active_sandbox_id(db) or DEFAULT_LOCAL_SANDBOX_ID
 
 
-def save_local_model_optimization_settings(db: Database, payload: object) -> dict[str, object]:
+def get_local_model_optimization_settings(
+    db: Database,
+    sandbox_id: str | None = None,
+) -> dict[str, object]:
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
+    return normalize_local_model_optimization_settings(
+        get_sandbox_setting(db, resolved_sandbox_id, SETTINGS_KEY, "{}")
+    )
+
+
+def save_local_model_optimization_settings(
+    db: Database,
+    payload: object,
+    sandbox_id: str | None = None,
+) -> dict[str, object]:
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
     settings = normalize_local_model_optimization_settings(payload)
     settings["updatedAt"] = _now_iso()
-    db.set_setting(SETTINGS_KEY, to_json(settings))
+    set_sandbox_setting(db, resolved_sandbox_id, SETTINGS_KEY, to_json(settings))
     return settings
 
 
@@ -236,24 +261,56 @@ def next_window_label(settings: object | None, now: datetime | None = None) -> s
     return prefix + "；".join(labels[:2])
 
 
-def _count_tasks(db: Database, status: str, client_id: str | None = None) -> int:
+def _count_tasks(
+    db: Database,
+    status: str,
+    client_id: str | None = None,
+    *,
+    sandbox_id: str,
+) -> int:
     if client_id:
-        return int(db.scalar("SELECT COUNT(1) AS count FROM local_model_tasks WHERE client_id = ? AND status = ?", (client_id, status)))
-    return int(db.scalar("SELECT COUNT(1) AS count FROM local_model_tasks WHERE status = ?", (status,)))
+        return int(
+            db.scalar(
+                """
+                SELECT COUNT(1) AS count
+                  FROM local_model_tasks
+                 WHERE sandbox_id = ? AND client_id = ? AND status = ?
+                """,
+                (sandbox_id, client_id, status),
+            )
+        )
+    return int(
+        db.scalar(
+            "SELECT COUNT(1) AS count FROM local_model_tasks WHERE sandbox_id = ? AND status = ?",
+            (sandbox_id, status),
+        )
+    )
 
 
-def get_local_model_optimization_stats(db: Database, client_id: str | None = None) -> dict[str, object]:
-    settings = get_local_model_optimization_settings(db)
-    client_filter = "WHERE kd.client_id = ?" if client_id else ""
-    params: tuple[object, ...] = (client_id,) if client_id else ()
+def get_local_model_optimization_stats(
+    db: Database,
+    client_id: str | None = None,
+    *,
+    sandbox_id: str | None = None,
+) -> dict[str, object]:
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
+    settings = get_local_model_optimization_settings(db, resolved_sandbox_id)
+    client_filter = "AND kd.client_id = ?" if client_id else ""
+    params: tuple[object, ...] = (
+        (resolved_sandbox_id, client_id)
+        if client_id
+        else (resolved_sandbox_id,)
+    )
     pending_cards = int(
         db.scalar(
             f"""
             SELECT COUNT(1) AS count
             FROM knowledge_documents kd
+            JOIN clients c ON c.id = kd.client_id
             LEFT JOIN document_cards dc ON dc.knowledge_document_id = kd.id
+            WHERE COALESCE(c.sandbox_id, '') = ?
             {client_filter}
-            {"AND" if client_filter else "WHERE"} dc.id IS NULL
+              AND dc.id IS NULL
             """,
             params,
         )
@@ -263,22 +320,30 @@ def get_local_model_optimization_stats(db: Database, client_id: str | None = Non
             f"""
             SELECT COUNT(1) AS count
             FROM knowledge_documents kd
+            JOIN clients c ON c.id = kd.client_id
             LEFT JOIN document_path_optimizations dpo ON dpo.knowledge_document_id = kd.id
+            WHERE COALESCE(c.sandbox_id, '') = ?
             {client_filter}
-            {"AND" if client_filter else "WHERE"} dpo.id IS NULL
+              AND dpo.id IS NULL
             """,
             params,
         )
     )
-    path_params: tuple[object, ...] = (client_id,) if client_id else ()
-    path_where = "WHERE client_id = ?" if client_id else ""
+    path_params: tuple[object, ...] = (
+        (resolved_sandbox_id, client_id)
+        if client_id
+        else (resolved_sandbox_id,)
+    )
+    path_client_filter = "AND dpo.client_id = ?" if client_id else ""
     applied_paths = int(
         db.scalar(
             f"""
             SELECT COUNT(1) AS count
-            FROM document_path_optimizations
-            {path_where}
-            {"AND" if path_where else "WHERE"} apply_status = 'applied'
+            FROM document_path_optimizations dpo
+            JOIN clients c ON c.id = dpo.client_id
+            WHERE COALESCE(c.sandbox_id, '') = ?
+            {path_client_filter}
+              AND dpo.apply_status = 'applied'
             """,
             path_params,
         )
@@ -287,22 +352,39 @@ def get_local_model_optimization_stats(db: Database, client_id: str | None = Non
         db.scalar(
             f"""
             SELECT COUNT(1) AS count
-            FROM document_path_optimizations
-            {path_where}
-            {"AND" if path_where else "WHERE"} apply_status = 'pending_confirmation'
+            FROM document_path_optimizations dpo
+            JOIN clients c ON c.id = dpo.client_id
+            WHERE COALESCE(c.sandbox_id, '') = ?
+            {path_client_filter}
+              AND dpo.apply_status = 'pending_confirmation'
             """,
             path_params,
         )
     )
-    task_where = "WHERE client_id = ?" if client_id else ""
-    task_params: tuple[object, ...] = (client_id,) if client_id else ()
-    queue_total = int(db.scalar(f"SELECT COUNT(1) AS count FROM local_model_tasks {task_where}", task_params))
+    task_client_filter = "AND client_id = ?" if client_id else ""
+    task_params: tuple[object, ...] = (
+        (resolved_sandbox_id, client_id)
+        if client_id
+        else (resolved_sandbox_id,)
+    )
+    queue_total = int(
+        db.scalar(
+            f"""
+            SELECT COUNT(1) AS count
+              FROM local_model_tasks
+             WHERE sandbox_id = ?
+             {task_client_filter}
+            """,
+            task_params,
+        )
+    )
     last_completed = db.fetchone(
         f"""
         SELECT completed_at
         FROM local_model_tasks
-        {task_where}
-        {"AND" if task_where else "WHERE"} status = 'completed'
+        WHERE sandbox_id = ?
+        {task_client_filter}
+          AND status = 'completed'
         ORDER BY completed_at DESC
         LIMIT 1
         """,
@@ -312,8 +394,10 @@ def get_local_model_optimization_stats(db: Database, client_id: str | None = Non
         f"""
         SELECT last_error
         FROM local_model_tasks
-        {task_where}
-        {"AND" if task_where else "WHERE"} status = 'failed' AND COALESCE(last_error, '') <> ''
+        WHERE sandbox_id = ?
+        {task_client_filter}
+          AND status = 'failed'
+          AND COALESCE(last_error, '') <> ''
         ORDER BY updated_at DESC
         LIMIT 1
         """,
@@ -328,10 +412,18 @@ def get_local_model_optimization_stats(db: Database, client_id: str | None = Non
         "modelName": str(settings.get("modelName") or ""),
         "concurrency": int(settings.get("concurrency") or 1),
         "queueTotal": queue_total,
-        "queuedTasks": _count_tasks(db, "queued", client_id),
-        "runningTasks": _count_tasks(db, "running", client_id),
-        "completedTasks": _count_tasks(db, "completed", client_id),
-        "failedTasks": _count_tasks(db, "failed", client_id),
+        "queuedTasks": _count_tasks(
+            db, "queued", client_id, sandbox_id=resolved_sandbox_id
+        ),
+        "runningTasks": _count_tasks(
+            db, "running", client_id, sandbox_id=resolved_sandbox_id
+        ),
+        "completedTasks": _count_tasks(
+            db, "completed", client_id, sandbox_id=resolved_sandbox_id
+        ),
+        "failedTasks": _count_tasks(
+            db, "failed", client_id, sandbox_id=resolved_sandbox_id
+        ),
         "pendingDocumentCards": pending_cards,
         "pendingPathOptimizations": pending_paths,
         "appliedPathOptimizations": applied_paths,
@@ -344,11 +436,12 @@ def get_local_model_optimization_stats(db: Database, client_id: str | None = Non
 def _document_rows_for_enqueue(
     db: Database,
     *,
+    sandbox_id: str,
     client_id: str | None,
     document_ids: list[str] | None,
 ) -> list[dict[str, object]]:
-    filters: list[str] = []
-    params: list[object] = []
+    filters: list[str] = ["COALESCE(c.sandbox_id, '') = ?"]
+    params: list[object] = [sandbox_id]
     if client_id:
         filters.append("kd.client_id = ?")
         params.append(client_id)
@@ -359,6 +452,8 @@ def _document_rows_for_enqueue(
         params.extend(clean_ids)
         params.extend(clean_ids)
     where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
+    # WorkspaceContext is materialized as the required sandbox_id filter on
+    # clients; optional client_id narrows the same sandbox further.
     rows = db.fetchall(
         f"""
         SELECT
@@ -370,6 +465,7 @@ def _document_rows_for_enqueue(
             kd.normalized_hash AS normalized_hash,
             COALESCE(v.raw_hash, '') AS raw_hash
         FROM knowledge_documents kd
+        JOIN clients c ON c.id = kd.client_id
         LEFT JOIN knowledge_document_versions v
             ON v.knowledge_document_id = kd.id
            AND v.version_no = (
@@ -402,6 +498,7 @@ def _input_hash(task_type: str, row: dict[str, object]) -> str:
 def enqueue_local_model_optimization_tasks(
     db: Database,
     *,
+    sandbox_id: str | None = None,
     client_id: str | None = None,
     document_ids: list[str] | None = None,
     task_types: list[str] | None = None,
@@ -409,13 +506,19 @@ def enqueue_local_model_optimization_tasks(
     model_name: str = "",
     priority: int = 100,
 ) -> dict[str, object]:
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
     # E 2026-05-27: 默认只入 card-gen。path_opt 处理仍调未定义的 generate_local_model_json 必失败,
     # 且 /local-ai/backfill 等不传 task_types 的调用方会被默认带上 path_opt → 凭空塞一堆废任务。
     # 要 path_opt 必须显式传(且先修 _process_path_optimization_task)。
     clean_task_types = [item for item in (task_types or [TASK_TYPE_DOCUMENT_CARD]) if item in TASK_TYPES]
     if not clean_task_types:
         clean_task_types = [TASK_TYPE_DOCUMENT_CARD]
-    rows = _document_rows_for_enqueue(db, client_id=client_id, document_ids=document_ids)
+    rows = _document_rows_for_enqueue(
+        db,
+        sandbox_id=resolved_sandbox_id,
+        client_id=client_id,
+        document_ids=document_ids,
+    )
     created = 0
     attempted = 0
     now = _now_iso()
@@ -429,14 +532,15 @@ def enqueue_local_model_optimization_tasks(
             db.execute(
                 """
                 INSERT OR IGNORE INTO local_model_tasks(
-                    id, task_type, client_id, knowledge_document_id, model_profile_id, model_name,
+                    id, sandbox_id, task_type, client_id, knowledge_document_id, model_profile_id, model_name,
                     status, priority, attempts, max_attempts, input_hash, result_json,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, 3, ?, '{}', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, 3, ?, '{}', ?, ?)
                 """,
                 (
                     task_id,
+                    resolved_sandbox_id,
                     task_type,
                     str(row.get("client_id") or ""),
                     str(row.get("knowledge_document_id") or ""),
@@ -457,14 +561,16 @@ def enqueue_local_model_optimization_tasks(
 def retry_failed_local_model_optimization_tasks(
     db: Database,
     *,
+    sandbox_id: str | None = None,
     client_id: str | None = None,
     task_ids: list[str] | None = None,
 ) -> int:
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
     clean_ids = [str(item).strip() for item in (task_ids or []) if str(item).strip()]
 
     def _update(conn) -> int:
-        params: list[object] = [_now_iso()]
-        filters = ["status = 'failed'"]
+        params: list[object] = [_now_iso(), resolved_sandbox_id]
+        filters = ["sandbox_id = ?", "status = 'failed'"]
         if client_id:
             filters.append("client_id = ?")
             params.append(client_id)
@@ -492,7 +598,13 @@ def retry_failed_local_model_optimization_tasks(
     return int(db.run_in_transaction(_update))
 
 
-def requeue_interrupted_local_model_tasks(db: Database) -> int:
+def requeue_interrupted_local_model_tasks(
+    db: Database,
+    *,
+    sandbox_id: str | None = None,
+) -> int:
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
+
     def _update(conn) -> int:
         now = _now_iso()
         cursor = conn.execute(
@@ -503,28 +615,60 @@ def requeue_interrupted_local_model_tasks(db: Database) -> int:
                 locked_at = NULL,
                 started_at = NULL,
                 updated_at = ?
-            WHERE status = 'running'
+            WHERE sandbox_id = ?
+              AND status = 'running'
             """,
-            (now,),
+            (now, resolved_sandbox_id),
         )
         return int(cursor.rowcount or 0)
 
     return int(db.run_in_transaction(_update))
 
 
-def _claim_next_task(db: Database, worker_id: str, priority_client_id: str = "") -> dict[str, object] | None:
+def _claim_next_task(
+    db: Database,
+    worker_id: str,
+    sandbox_id: str,
+    priority_client_id: str = "",
+) -> dict[str, object] | None:
     def _claim(conn) -> dict[str, object] | None:
         row = conn.execute(
             """
-            SELECT *
-            FROM local_model_tasks
-            WHERE status = 'queued'
+            SELECT lmt.*
+            FROM local_model_tasks lmt
+            JOIN knowledge_documents kd
+              ON kd.id = lmt.knowledge_document_id
+             AND kd.client_id = lmt.client_id
+            JOIN clients c
+              ON c.id = lmt.client_id
+             AND COALESCE(c.sandbox_id, '') = lmt.sandbox_id
+            JOIN documents d
+              ON d.id = kd.document_id AND d.client_id = kd.client_id
+            JOIN v2_documents vd
+              ON vd.document_id = d.id AND vd.client_id = d.client_id
+            WHERE lmt.status = 'queued'
+              AND lmt.sandbox_id = ?
+              AND kd.lifecycle_status = 'current'
+              AND kd.vector_status = 'chunk_indexed'
+              AND d.lifecycle_status = 'active'
+              AND COALESCE(d.is_searchable, 0) = 1
+              AND vd.lifecycle_status = 'active'
+              AND COALESCE(vd.is_searchable, 0) = 1
+              AND vd.parse_status IN ('ready', 'partial_ready')
+              AND EXISTS (
+                    SELECT 1
+                      FROM source_registry sr
+                     WHERE sr.client_id = lmt.client_id
+                       AND sr.raw_reference = vd.id
+                       AND sr.status = 'active'
+              )
             -- E: 客户优先(下拉菜单选某客户)→ 该客户任务先 claim; 传空串=不影响。
             -- 然后修饥饿: attempts ASC 优先(没试过的先), 失败重试(attempts>0)沉队尾, priority/created_at 兜底。
-            ORDER BY CASE WHEN client_id = ? THEN 0 ELSE 1 END, attempts ASC, priority ASC, created_at ASC
+            ORDER BY CASE WHEN lmt.client_id = ? THEN 0 ELSE 1 END,
+                     lmt.attempts ASC, lmt.priority ASC, lmt.created_at ASC
             LIMIT 1
             """,
-            (priority_client_id,),
+            (sandbox_id, priority_client_id),
         ).fetchone()
         if row is None:
             return None
@@ -539,17 +683,25 @@ def _claim_next_task(db: Database, worker_id: str, priority_client_id: str = "")
                 started_at = COALESCE(started_at, ?),
                 updated_at = ?,
                 last_error = NULL
-            WHERE id = ? AND status = 'queued'
+            WHERE id = ? AND sandbox_id = ? AND status = 'queued'
             """,
-            (worker_id, now, now, now, row["id"]),
+            (worker_id, now, now, now, row["id"], sandbox_id),
         )
-        updated = conn.execute("SELECT * FROM local_model_tasks WHERE id = ?", (row["id"],)).fetchone()
+        updated = conn.execute(
+            "SELECT * FROM local_model_tasks WHERE id = ? AND sandbox_id = ?",
+            (row["id"], sandbox_id),
+        ).fetchone()
         return dict(updated) if updated is not None else None
 
     return db.run_in_transaction(_claim)
 
 
-def _load_document_context(db: Database, knowledge_document_id: str) -> dict[str, object]:
+def _load_document_context(
+    db: Database,
+    knowledge_document_id: str,
+    *,
+    sandbox_id: str,
+) -> dict[str, object]:
     row = db.fetchone(
         """
         SELECT
@@ -588,8 +740,23 @@ def _load_document_context(db: Database, knowledge_document_id: str) -> dict[str
                WHERE knowledge_document_id = kd.id
            )
         WHERE kd.id = ?
+          AND COALESCE(c.sandbox_id, '') = ?
+          AND kd.lifecycle_status = 'current'
+          AND kd.vector_status = 'chunk_indexed'
+          AND d.lifecycle_status = 'active'
+          AND COALESCE(d.is_searchable, 0) = 1
+          AND vd.lifecycle_status = 'active'
+          AND COALESCE(vd.is_searchable, 0) = 1
+          AND vd.parse_status IN ('ready', 'partial_ready')
+          AND EXISTS (
+                SELECT 1
+                  FROM source_registry sr
+                 WHERE sr.client_id = kd.client_id
+                   AND sr.raw_reference = vd.id
+                   AND sr.status = 'active'
+          )
         """,
-        (knowledge_document_id,),
+        (knowledge_document_id, sandbox_id),
     )
     if row is None:
         raise RuntimeError("待优化文件不存在。")
@@ -680,7 +847,14 @@ _DOCUMENT_PATH_SCHEMA = {
 
 def _process_document_card_task(db: Database, ai_service: Any, task: dict[str, object]) -> dict[str, object]:
     knowledge_document_id = str(task.get("knowledge_document_id") or "").strip()
-    context = _load_document_context(db, knowledge_document_id)
+    sandbox_id = str(task.get("sandbox_id") or "").strip()
+    if not sandbox_id:
+        raise RuntimeError("深度解析任务缺少工作空间归属。")
+    context = _load_document_context(
+        db,
+        knowledge_document_id,
+        sandbox_id=sandbox_id,
+    )
     prompt = _card_prompt(context)
     # M1 修复: `generate_local_model_json` 从未在 AiService 实现(全仓无定义)→ 历史上每个
     # document_card 任务都 AttributeError 失败 → 队列卡死 → 无 document_cards → 深读地基全断。
@@ -695,7 +869,10 @@ def _process_document_card_task(db: Database, ai_service: Any, task: dict[str, o
     # parseModelMode：用户在解析卡选的"解析用模型"。local→强制本地 qwen3-vl:32b(deep_read_local=True)；
     # online(默认)→跟主模型走标准 deep_analysis 路由(主模型优先, openclaw 则走 openclaw)。
     try:
-        _parse_local = get_local_model_optimization_settings(db).get("parseModelMode") == "local"
+        _parse_local = (
+            get_local_model_optimization_settings(db, sandbox_id).get("parseModelMode")
+            == "local"
+        )
     except Exception:
         _parse_local = False
     _raw = ai_service._qwen_generate(  # noqa: SLF001 — 复用现有生成入口, 走标准 mode 路由
@@ -776,13 +953,23 @@ def _process_document_card_task(db: Database, ai_service: Any, task: dict[str, o
 
 def _process_path_optimization_task(db: Database, ai_service: Any, task: dict[str, object]) -> dict[str, object]:
     knowledge_document_id = str(task.get("knowledge_document_id") or "").strip()
-    context = _load_document_context(db, knowledge_document_id)
+    sandbox_id = str(task.get("sandbox_id") or "").strip()
+    if not sandbox_id:
+        raise RuntimeError("深度解析任务缺少工作空间归属。")
+    context = _load_document_context(
+        db,
+        knowledge_document_id,
+        sandbox_id=sandbox_id,
+    )
     prompt = _path_prompt(context)
     # M-path 修复(2026-05-30): generate_local_model_json 从未实现 → 历史上每个 path_opt
     # 任务都 AttributeError 失败。改用与 card-gen 一致的真实生成入口 _qwen_generate,
     # 走标准 deep_analysis 路由,尊重用户的解析模型设置(parseModelMode)。
     try:
-        _parse_local = get_local_model_optimization_settings(db).get("parseModelMode") == "local"
+        _parse_local = (
+            get_local_model_optimization_settings(db, sandbox_id).get("parseModelMode")
+            == "local"
+        )
     except Exception:
         _parse_local = False
     _raw = ai_service._qwen_generate(  # noqa: SLF001 — 复用现有生成入口(同 card-gen)
@@ -854,7 +1041,12 @@ def _process_path_optimization_task(db: Database, ai_service: Any, task: dict[st
     }
 
 
-def _mark_task_completed(db: Database, task_id: str, result: dict[str, object]) -> None:
+def _mark_task_completed(
+    db: Database,
+    task_id: str,
+    sandbox_id: str,
+    result: dict[str, object],
+) -> None:
     now = _now_iso()
     result_json = to_json(result)
     db.execute(
@@ -867,9 +1059,9 @@ def _mark_task_completed(db: Database, task_id: str, result: dict[str, object]) 
             locked_at = NULL,
             completed_at = ?,
             updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND sandbox_id = ?
         """,
-        (_sha256(result_json), result_json, now, now, task_id),
+        (_sha256(result_json), result_json, now, now, task_id, sandbox_id),
     )
 
 
@@ -886,16 +1078,27 @@ def _mark_task_failed(db: Database, task: dict[str, object], error: Exception) -
             locked_by = NULL,
             locked_at = NULL,
             updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND sandbox_id = ?
         """,
-        (final_status, str(error), now, str(task.get("id") or "")),
+        (
+            final_status,
+            str(error),
+            now,
+            str(task.get("id") or ""),
+            str(task.get("sandbox_id") or ""),
+        ),
     )
 
 
 def _governor_check(normalized: dict[str, object]) -> Decision:
     """采集一次机器健康，按 settings 阈值给出 Decision。Phase 0 新增。"""
+    ollama_required = str(normalized.get("parseModelMode") or "online") == "local"
     health = collect_machine_health(
-        ollama_base_url=str(normalized.get("ollamaBaseUrl") or "") or None,
+        ollama_base_url=(
+            str(normalized.get("ollamaBaseUrl") or "") or None
+            if ollama_required
+            else None
+        ),
     )
     return decide_run(
         health=health,
@@ -903,15 +1106,24 @@ def _governor_check(normalized: dict[str, object]) -> Decision:
         min_idle_seconds=float(normalized.get("minIdleSeconds") or 0),
         min_battery_percent=int(normalized.get("minBatteryPercent") or 30),
         require_ac_power=bool(normalized.get("requireACPower")),
-        require_ollama=True,
+        require_ollama=ollama_required,
     )
 
 
-def inspect_local_inference_health(db: Database) -> dict[str, object]:
+def inspect_local_inference_health(
+    db: Database,
+    sandbox_id: str | None = None,
+) -> dict[str, object]:
     """给 UI / 监控端点用：返回 governor 当前判定 + 健康快照。"""
-    normalized = get_local_model_optimization_settings(db)
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
+    normalized = get_local_model_optimization_settings(db, resolved_sandbox_id)
+    ollama_required = str(normalized.get("parseModelMode") or "online") == "local"
     health = collect_machine_health(
-        ollama_base_url=str(normalized.get("ollamaBaseUrl") or "") or None,
+        ollama_base_url=(
+            str(normalized.get("ollamaBaseUrl") or "") or None
+            if ollama_required
+            else None
+        ),
     )
     decision = decide_run(
         health=health,
@@ -919,13 +1131,13 @@ def inspect_local_inference_health(db: Database) -> dict[str, object]:
         min_idle_seconds=float(normalized.get("minIdleSeconds") or 0),
         min_battery_percent=int(normalized.get("minBatteryPercent") or 30),
         require_ac_power=bool(normalized.get("requireACPower")),
-        require_ollama=True,
+        require_ollama=ollama_required,
     )
     return {
         "verdict": decision.verdict,
         "reason": decision.reason,
         "retry_after_seconds": decision.retry_after_seconds,
-        "summary": health_summary(health),
+        "summary": health_summary(health, include_ollama=ollama_required),
         "thermal_state": health.thermal_state,
         "cpu_speed_limit": health.cpu_speed_limit,
         "user_idle_seconds": health.user_idle_seconds,
@@ -933,6 +1145,8 @@ def inspect_local_inference_health(db: Database) -> dict[str, object]:
         "on_ac_power": health.on_ac_power,
         "memory_pressure": health.memory_pressure,
         "ollama_reachable": health.ollama_reachable,
+        "parse_model_mode": str(normalized.get("parseModelMode") or "online"),
+        "ollama_required": ollama_required,
         "in_run_window": is_within_run_window(normalized),
         "enabled": bool(normalized.get("enabled")),
         "paused": bool(normalized.get("paused")),
@@ -943,12 +1157,19 @@ def run_due_local_model_tasks(
     db: Database,
     ai_service: Any,
     *,
+    sandbox_id: str | None = None,
     settings: object | None = None,
     worker_id: str | None = None,
     batch_size: int | None = None,
     force: bool = False,
+    background_work_dispatcher: Any | None = None,
 ) -> dict[str, object]:
-    normalized = normalize_local_model_optimization_settings(settings if settings is not None else get_local_model_optimization_settings(db))
+    resolved_sandbox_id = _resolve_sandbox_id(db, sandbox_id)
+    normalized = normalize_local_model_optimization_settings(
+        settings
+        if settings is not None
+        else get_local_model_optimization_settings(db, resolved_sandbox_id)
+    )
     if not force:
         if not bool(normalized.get("enabled")):
             return {"processed": 0, "failed": 0, "skipped": 0, "status": "disabled"}
@@ -978,34 +1199,57 @@ def run_due_local_model_tasks(
     processed = 0
     failed = 0
     skipped = 0
+    first_failure_reason = ""
     for iteration in range(limit):
-        task = _claim_next_task(db, resolved_worker, str(normalized.get("priorityClientId") or ""))
+        task = _claim_next_task(
+            db,
+            resolved_worker,
+            resolved_sandbox_id,
+            str(normalized.get("priorityClientId") or ""),
+        )
         if task is None:
             break
         try:
             task_type = str(task.get("task_type") or "")
-            if task_type == TASK_TYPE_DOCUMENT_CARD:
-                result = _process_document_card_task(db, ai_service, task)
-            elif task_type == TASK_TYPE_PATH_OPTIMIZATION:
-                result = _process_path_optimization_task(db, ai_service, task)
-            elif task_type == TASK_TYPE_VISUAL_OCR:
-                # Phase 1 会接入；先 placeholder：跳过 + 标 failed
-                # 等 visual_ocr_runner 落地后改为 dispatch
-                from app.services.task_runners import visual_ocr_runner  # type: ignore[import-not-found]
-                result = visual_ocr_runner.process(db, ai_service, task)
-            elif task_type == TASK_TYPE_NARRATIVE_SYNTHESIS:
-                from app.services.task_runners import narrative_synthesis_runner  # type: ignore[import-not-found]
-                result = narrative_synthesis_runner.process(db, ai_service, task)
-            elif task_type == TASK_TYPE_FACT_EXTRACT:
-                from app.services.task_runners import fact_extract_runner
-                result = fact_extract_runner.process(db, ai_service, task)
-            else:
-                skipped += 1
-                raise RuntimeError(f"不支持的本地优化任务类型：{task_type}")
-            _mark_task_completed(db, str(task.get("id") or ""), result)
+            use_sandbox = getattr(ai_service, "use_sandbox", None)
+            ai_scope = (
+                use_sandbox(resolved_sandbox_id)
+                if callable(use_sandbox)
+                else nullcontext(ai_service)
+            )
+            with ai_scope:
+                if task_type == TASK_TYPE_DOCUMENT_CARD:
+                    result = _process_document_card_task(db, ai_service, task)
+                elif task_type == TASK_TYPE_PATH_OPTIMIZATION:
+                    result = _process_path_optimization_task(db, ai_service, task)
+                elif task_type == TASK_TYPE_VISUAL_OCR:
+                    from app.services.task_runners import visual_ocr_runner  # type: ignore[import-not-found]
+                    result = visual_ocr_runner.process(db, ai_service, task)
+                elif task_type == TASK_TYPE_NARRATIVE_SYNTHESIS:
+                    from app.services.task_runners import narrative_synthesis_runner  # type: ignore[import-not-found]
+                    result = narrative_synthesis_runner.process(db, ai_service, task)
+                elif task_type == TASK_TYPE_FACT_EXTRACT:
+                    from app.services.task_runners import fact_extract_runner
+                    result = fact_extract_runner.process(
+                        db,
+                        ai_service,
+                        task,
+                        background_work_dispatcher=background_work_dispatcher,
+                    )
+                else:
+                    skipped += 1
+                    raise RuntimeError(f"不支持的本地优化任务类型：{task_type}")
+            _mark_task_completed(
+                db,
+                str(task.get("id") or ""),
+                resolved_sandbox_id,
+                result,
+            )
             processed += 1
         except Exception as error:
             failed += 1
+            if not first_failure_reason:
+                first_failure_reason = str(error)[:300] or error.__class__.__name__
             _mark_task_failed(db, task, error)
         # 每条任务跑完后：(1) 散热冷却 (2) 重新检查 window + governor
         if cooldown_seconds > 0 and iteration < limit - 1:
@@ -1020,7 +1264,13 @@ def run_due_local_model_tasks(
                     governor_decision.reason,
                 )
                 break
-    return {"processed": processed, "failed": failed, "skipped": skipped, "status": "completed"}
+    return {
+        "processed": processed,
+        "failed": failed,
+        "skipped": skipped,
+        "status": "completed",
+        "failure_reason": first_failure_reason or None,
+    }
 
 
 def local_model_optimizer_worker_loop(
@@ -1029,6 +1279,7 @@ def local_model_optimizer_worker_loop(
     stop_event: Event,
     *,
     poll_seconds: float = 60.0,
+    background_work_dispatcher: Any | None = None,
 ) -> None:
     try:
         requeue_interrupted_local_model_tasks(db)
@@ -1038,12 +1289,24 @@ def local_model_optimizer_worker_loop(
         # manualActive=「现在开始解析」：force=True 绕夜间窗口/enabled/paused 立刻跑，并把轮询压到 5s
         # 让它快速排空；关闭(「停止」)后回到受 enabled/窗口/governor 约束的常规节流。
         manual = False
+        sandbox_id = ""
         try:
-            manual = bool(get_local_model_optimization_settings(db).get("manualActive"))
+            sandbox_id = _resolve_sandbox_id(db)
+            manual = bool(
+                get_local_model_optimization_settings(db, sandbox_id).get(
+                    "manualActive"
+                )
+            )
         except Exception:
             manual = False
         try:
-            run_due_local_model_tasks(db, ai_service, force=manual)
+            run_due_local_model_tasks(
+                db,
+                ai_service,
+                sandbox_id=sandbox_id or None,
+                force=manual,
+                background_work_dispatcher=background_work_dispatcher,
+            )
         except Exception:
             pass
         stop_event.wait(5.0 if manual else max(5.0, float(poll_seconds)))

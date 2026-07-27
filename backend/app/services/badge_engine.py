@@ -1130,7 +1130,10 @@ def _award_badge_xp(
     unlocked_at: str,
     sandbox_id: str,
 ) -> None:
-    dedupe_key = f"badge_unlock:{user_id}:{badge.id}"
+    # The same person may legitimately earn the same badge in two isolated
+    # sandboxes.  The ledger has a global UNIQUE(dedupe_key), so the authority
+    # scope must be part of the key instead of being checked only in WHERE.
+    dedupe_key = f"badge_unlock:{sandbox_id}:{user_id}:{badge.id}"
     existing = db.fetchone(
         "SELECT id FROM growth_signal_events WHERE dedupe_key = ? AND COALESCE(sandbox_id, '') = ?",
         (dedupe_key, sandbox_id),
@@ -1260,7 +1263,19 @@ def build_badge_board(
     unlock_map = _fetch_unlock_map(db, user_id, sandbox_id=sandbox_id)
     badges = [_build_badge_progress(definition, events, unlock_map) for definition in _badge_definitions()]
     if auto_sync:
-        _sync_badge_unlocks(db, user_id=user_id, user_name=user_name, badges=badges, sandbox_id=sandbox_id)
+        # Badge settlement is a write command: an unlock row and its signal,
+        # evidence and XP ledger row are one atomic effect.  BEGIN IMMEDIATE
+        # also serializes simultaneous page loads so XP is awarded exactly once.
+        db.run_in_transaction(
+            lambda _conn: _sync_badge_unlocks(
+                db,
+                user_id=user_id,
+                user_name=user_name,
+                badges=badges,
+                sandbox_id=sandbox_id,
+            ),
+            mode="IMMEDIATE",
+        )
         unlock_map = _fetch_unlock_map(db, user_id, sandbox_id=sandbox_id)
         badges = [_build_badge_progress(definition, events, unlock_map) for definition in _badge_definitions()]
 

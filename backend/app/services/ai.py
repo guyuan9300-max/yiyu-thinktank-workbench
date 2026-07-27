@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -10,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 from time import perf_counter
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -18,6 +20,10 @@ import httpx
 
 from app.db import Database
 from app.models import AiStructuredResponse
+from app.services.lab_runtime_authority import (
+    external_models_are_allowed,
+    require_external_models_allowed,
+)
 from app.services.sandbox_registry import (
     ACTIVE_SANDBOX_SETTING_KEY,
     get_active_sandbox,
@@ -40,6 +46,7 @@ _TRANSIENT_TOKENS = (
     "timeout",
     "timed out",
     "connection",
+    "disconnect",
     "econnreset",
     "429",
     "502",
@@ -134,6 +141,22 @@ def classify_llm_error_kind(detail: str | None) -> str:
     text = str(detail or "").strip().lower()
     if not text:
         return "unknown"
+    if "握手超时" in text:
+        return "ssl_handshake_timeout"
+    if (
+        "读取超时" in text
+        or "响应超时" in text
+        or "请求超时" in text
+        or "硬超时" in text
+        or "总时限已到" in text
+    ):
+        return "read_timeout"
+    if "连接超时" in text:
+        return "connect_timeout"
+    if "鉴权失败" in text or "密钥无效" in text or "403" in text or "forbidden" in text:
+        return "auth_error"
+    if "请求过多" in text or "限流" in text:
+        return "rate_limit"
     if (
         "ssl" in text
         or "handshake" in text
@@ -142,12 +165,23 @@ def classify_llm_error_kind(detail: str | None) -> str:
         return "ssl_handshake_timeout"
     if "read timeout" in text or "read operation timed out" in text:
         return "read_timeout"
+    if "disconnect" in text or "connection reset" in text or "econnreset" in text:
+        return "transport_disconnect"
     if ("connect timeout" in text or "connection timed out" in text) and "read" not in text:
         return "connect_timeout"
     if "401" in text or "unauthorized" in text or "invalid api key" in text or "api key" in text:
         return "auth_error"
     if "429" in text or "rate limit" in text or "too many requests" in text:
         return "rate_limit"
+    if any(code in text for code in ("500", "502", "503", "504")) or "server error" in text:
+        return "provider_error"
+    if (
+        "非结构化" in text
+        or "json" in text
+        or "schema" in text
+        or "结构化结果" in text
+    ):
+        return "schema_error"
     if "timeout" in text or "timed out" in text:
         return "read_timeout"
     return "unknown"
@@ -237,6 +271,11 @@ class AiService:
         )
         self._scoped_memory_secrets: dict[tuple[str, str], str] = {}
         self._last_model_snapshot: dict[str, str] = {}
+        # Strict source-only transforms are intentionally single-flight.  A
+        # browser AbortController cannot interrupt an already-running sync
+        # provider request, so this gate prevents a close/retry sequence from
+        # starting overlapping paid model calls.
+        self._source_only_generation_lock = Lock()
         self._initialize_settings()
 
     def _initialize_settings(self) -> None:
@@ -890,6 +929,22 @@ class AiService:
         model_override: str | None = None,
     ) -> list[AiResolvedProfile]:
         normalized_task = task_kind if task_kind in AI_TASK_KINDS else "default"
+        if not external_models_are_allowed():
+            # The execution authority outranks database settings, overrides and
+            # inherited credentials. A mock-only lab can never resolve a real
+            # provider even if local configuration is stale or malicious.
+            return [AiResolvedProfile(
+                profile_key="lab_mock_authority",
+                provider=MOCK_PROVIDER,
+                provider_label=PROVIDER_LABELS[MOCK_PROVIDER],
+                base_url="",
+                model=DEFAULT_MODELS[MOCK_PROVIDER],
+                api_key="",
+                credential_source="lab_authority",
+                fingerprint=None,
+                capability=normalized_task,
+                is_local=True,
+            )]
         if provider_override is not None or model_override is not None:
             profile = self._unified_profile()
             requested_provider = provider_override or profile.provider
@@ -982,6 +1037,22 @@ class AiService:
             if profile is not None:
                 profiles[key] = profile
         return {key: self._profile_to_health(profile) for key, profile in profiles.items()}
+
+    def organization_direct_configuration_health(self) -> AiHealth:
+        """Inspect the synchronized organization credential without invoking routing policy.
+
+        Execution authority may deliberately force model resolution to Mock in an
+        isolated lab. That must not make a successfully fetched and securely stored
+        organization configuration look as though cloud synchronization failed.
+        """
+
+        profile = self._unified_profile()
+        if self.advanced_ai_routing_enabled():
+            configured = self.current_ai_model_profiles().get("online_primary") or {}
+            online_profile = self._profile_from_config("online_primary", configured)
+            if online_profile is not None:
+                profile = online_profile
+        return self._profile_to_health(profile)
 
     def resolved_model_snapshot(self, *, task_kind: str = "default") -> dict[str, str]:
         health = self._health_for_task(task_kind)
@@ -1201,6 +1272,53 @@ class AiService:
             return self._qwen_generate_structured_with_retry(prompt, system_instruction, context_summary)
         return self._mock_generate(prompt, context_summary)
 
+    def generate_fast_structured(
+        self,
+        prompt: str,
+        system_instruction: str,
+        context_summary: str = "",
+        *,
+        timeout_seconds: float = 6.0,
+        max_tokens: int = 900,
+        streaming: bool = False,
+    ) -> AiStructuredResponse:
+        """Generate a small structured draft with a short single-attempt budget."""
+        health = self._health_for_task("fast_structured")
+        if health.provider != "mock" and health.ready:
+            try:
+                if streaming:
+                    payload = self._qwen_generate_structured_streaming(
+                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        response_schema=self._structured_schema(),
+                        timeout_seconds=timeout_seconds,
+                        max_tokens=max_tokens,
+                        temperature=0.24,
+                        top_p=0.86,
+                        enable_thinking=False,
+                        task_kind="fast_structured",
+                    )
+                else:
+                    payload = self._qwen_generate(
+                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        response_schema=self._structured_schema(),
+                        timeout_seconds=timeout_seconds,
+                        max_tokens=max_tokens,
+                        temperature=0.24,
+                        top_p=0.86,
+                        enable_thinking=False,
+                        task_kind="fast_structured",
+                        single_attempt=True,
+                    )
+                if not isinstance(payload, dict):
+                    raise RuntimeError(f"{self.current_model_label()}返回了非结构化数据。")
+                return self._structured_from_payload(payload)
+            except Exception as error:
+                detail = self._format_provider_error(error)
+                raise AiInvocationError(health.provider, detail) from error
+        return self._mock_generate(prompt, context_summary)
+
     def generate_general_fallback(self, prompt: str, note: str = "", *, subject_name: str = "") -> AiStructuredResponse:
         health = self.get_health()
         if health.provider != "mock" and health.ready:
@@ -1391,6 +1509,58 @@ class AiService:
                 detail = self._format_provider_error(error)
                 raise AiInvocationError(health.provider, detail) from error
         return str(self._mock_generate(prompt, "").content or "").strip()
+
+    def generate_source_only_text_response(
+        self,
+        prompt: str,
+        system_instruction: str,
+        *,
+        timeout_seconds: float = 30.0,
+        max_tokens: int = 700,
+    ) -> str:
+        """Generate a stateless text transform with a real direct provider.
+
+        Source-only transforms must not fall back to mock output or an OpenClaw
+        agent session.  Even a fresh OpenClaw session still carries the agent's
+        own instructions, memory and tools, while a direct compatible endpoint
+        preserves the system/user boundary used by this call.
+        """
+        health = self._health_for_task("fast_structured")
+        if not health.ready or health.provider == MOCK_PROVIDER:
+            raise AiInvocationError(
+                health.provider,
+                "没有可用的真实大模型，无法执行严格来源限定的文本转换。",
+            )
+        if health.provider == OPENCLAW_PROVIDER:
+            raise AiInvocationError(
+                health.provider,
+                "严格来源限定的文本转换需要无会话的兼容接口。",
+            )
+        if not self._source_only_generation_lock.acquire(blocking=False):
+            raise AiInvocationError(
+                health.provider,
+                "上一条严格来源限定的文本转换仍在处理中，请等待完成后再试。",
+            )
+        try:
+            try:
+                text = self._qwen_generate(
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    response_schema=None,
+                    timeout_seconds=timeout_seconds,
+                    max_tokens=max_tokens,
+                    temperature=0.2,
+                    top_p=0.85,
+                    enable_thinking=False,
+                    task_kind="fast_structured",
+                    single_attempt=True,
+                )
+                return str(text or "").strip()
+            except Exception as error:
+                detail = self._format_provider_error(error)
+                raise AiInvocationError(health.provider, detail) from error
+        finally:
+            self._source_only_generation_lock.release()
 
     def generate_raw_evidence_response(
         self,
@@ -1793,9 +1963,10 @@ class AiService:
                             if part
                         ),
                     ) from second_error
-        fallback = context_summary.strip().splitlines()
-        best_line = next((line.strip() for line in fallback if line.strip()), "")
-        return self._clean_template_field_value(best_line or "【待确认】当前缺少可直接填写该字段的资料。", field_type=field_type)
+        # 没有可用模型时，上下文第一行通常只是“当前客户/模板/字段”等提示。
+        # 把它直接写进 Word 会把运行环境说明冒充为已核验答案。模板交付物必须
+        # 显式失败关闭，等待模型恢复后重试或由用户确认，不能用本地一句话伪装填完。
+        return "【待确认】模型服务当前不可用，尚未生成可核验的字段内容。"
 
     def generate_template_field_values_batch(
         self,
@@ -4005,10 +4176,13 @@ class AiService:
         page_number: int | None = None,
         source_kind: str = "视觉资料",
         mode: str = "strict",
+        stop_event: Any | None = None,
     ) -> str:
         """视觉 OCR。mode='strict' 默认严格模式；mode='exhaustive' 穷尽模式
         用于含印章/手写/图章的边缘页面，要求 LLM 尽力提取所有可见字符。
         """
+        if stop_event is not None and stop_event.is_set():
+            return ""
         health = self._health_for_task("vision_ocr")
         if not health.ready or not image_base64:
             return ""
@@ -4055,6 +4229,8 @@ class AiService:
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
         for profile in self._resolve_llm_candidates(task_kind="vision_ocr"):
+            if stop_event is not None and stop_event.is_set():
+                return ""
             if not self._profile_is_usable(profile):
                 continue
             payload = {
@@ -4079,6 +4255,7 @@ class AiService:
             }
 
             def _do_request() -> dict:
+                require_external_models_allowed()
                 with httpx.Client(timeout=self._build_http_timeout(45.0)) as _client:
                     _resp = _client.post(
                         f"{profile.base_url}/chat/completions",
@@ -4091,7 +4268,20 @@ class AiService:
             pool = ThreadPoolExecutor(max_workers=1)
             future = pool.submit(_do_request)
             try:
-                result = future.result(timeout=60.0)
+                deadline = time.monotonic() + 60.0
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        future.cancel()
+                        return ""
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise FutureTimeout()
+                    try:
+                        result = future.result(timeout=min(0.25, remaining))
+                        break
+                    except FutureTimeout:
+                        if time.monotonic() >= deadline:
+                            raise
             except FutureTimeout:
                 future.cancel()
                 continue
@@ -4206,6 +4396,7 @@ class AiService:
             }
 
             def _do_request() -> dict:
+                require_external_models_allowed()
                 with httpx.Client(timeout=self._build_http_timeout(60.0)) as _client:
                     _resp = _client.post(
                         f"{profile.base_url}/chat/completions",
@@ -4269,6 +4460,7 @@ class AiService:
         page_number: int,
         image_base64: str,
         mime_type: str = "image/png",
+        stop_event: Any | None = None,
     ) -> str:
         return self.generate_visual_markdown(
             title=title,
@@ -4276,6 +4468,7 @@ class AiService:
             image_base64=image_base64,
             mime_type=mime_type,
             source_kind="PDF 页面",
+            stop_event=stop_event,
         )
 
     def generate_memory_surrogate(
@@ -4325,6 +4518,10 @@ class AiService:
     ) -> dict[str, object]:
         health = self.get_health()
         if not health.ready:
+            logger.warning(
+                "[strategic-insights] skipped because AI is not ready: %s",
+                health.detail or health.provider,
+            )
             return {"insights": []}
         # P-E.2: 字典权威包注入战略洞察
         _glossary_pack_si = ""
@@ -4399,16 +4596,30 @@ class AiService:
             f"上下文资料包：\n{json.dumps(context_pack, ensure_ascii=False)}"
         )
         try:
-            result = self._qwen_generate(
-                prompt,
-                system_instruction,
-                schema,
+            # Strategic insights are another long structured response. Receive
+            # it as one complete SSE JSON object so an idle proxy does not
+            # disconnect before the full 5k-token body is available. The
+            # organization provider rejects native json_schema together with
+            # stream=true, so keep the exact schema in the prompt and validate
+            # the complete JSON object after stop + [DONE].
+            result = self._qwen_generate_structured_streaming(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                response_schema=schema,
                 timeout_seconds=75.0,
                 max_tokens=5200,
                 temperature=0.35,
+                top_p=0.9,
+                enable_thinking=False,
+                task_kind="default",
+                use_native_json_schema=False,
             )
             return result if isinstance(result, dict) else {"insights": []}
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "[strategic-insights] generation failed: %s",
+                self._format_provider_error(exc),
+            )
             return {"insights": []}
 
     def enrich_retrieval_summary(
@@ -5033,23 +5244,38 @@ class AiService:
 
     def _structured_schema(self) -> dict[str, object]:
         return {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "content": {"type": "STRING"},
-                "judgment": {"type": "STRING"},
-                "analysis": {"type": "STRING"},
-                "actions": {"type": "STRING"},
-                "timeline": {"type": "STRING"},
+                "content": {"type": "string"},
+                "judgment": {"type": "string"},
+                "analysis": {"type": "string"},
+                "actions": {"type": "string"},
+                "timeline": {"type": "string"},
             },
+            "required": ["content", "judgment", "analysis", "actions", "timeline"],
+            "additionalProperties": False,
         }
 
     def _structured_from_payload(self, payload: dict[str, object]) -> AiStructuredResponse:
+        required_fields = ("content", "judgment", "analysis", "actions", "timeline")
+        missing_fields = [field for field in required_fields if field not in payload]
+        if missing_fields:
+            raise RuntimeError(f"结构化结果缺少字段：{','.join(missing_fields)}")
+        invalid_fields = [
+            field for field in required_fields if not isinstance(payload.get(field), str)
+        ]
+        if invalid_fields:
+            raise RuntimeError(f"结构化结果字段类型错误：{','.join(invalid_fields)}")
+        if not str(payload["content"]).strip():
+            raise RuntimeError("结构化结果正文为空")
+        if not str(payload["judgment"]).strip():
+            raise RuntimeError("结构化结果执行摘要为空")
         return AiStructuredResponse(
-            content=str(payload.get("content", "")),
-            judgment=str(payload.get("judgment", "")),
-            analysis=str(payload.get("analysis", "")),
-            actions=str(payload.get("actions", "")),
-            timeline=str(payload.get("timeline", "")),
+            content=str(payload["content"]),
+            judgment=str(payload["judgment"]),
+            analysis=str(payload["analysis"]),
+            actions=str(payload["actions"]),
+            timeline=str(payload["timeline"]),
         )
 
     def _build_http_timeout(self, read_timeout_seconds: float) -> httpx.Timeout:
@@ -5134,6 +5360,7 @@ class AiService:
         response_schema: dict | None,
         timeout_seconds: float = 60.0,
     ) -> object:
+        require_external_models_allowed()
         user_prompt = prompt
         if response_schema:
             user_prompt = (
@@ -5270,6 +5497,7 @@ class AiService:
         model_override: str | None = None,
         task_kind: str = "default",
         deep_read_local: bool = False,
+        single_attempt: bool = False,
     ) -> object:
         active_provider = provider_override or self.current_provider()
         # deep_read_local：深度解析选了「本地」档——绕过 openclaw 短路，强制走本地 qwen3-vl:32b。
@@ -5306,6 +5534,12 @@ class AiService:
                 provider_override=provider_override,
                 model_override=model_override,
             )
+        if single_attempt and candidates:
+            # Resolve once, pin one usable provider snapshot, and never switch
+            # candidates during this call.  This is required for user-confirmed
+            # source-only transforms where one click must mean one model call.
+            selected = next((item for item in candidates if self._profile_is_usable(item)), candidates[0])
+            candidates = [selected]
         errors: list[str] = []
         hard_limit = timeout_seconds + HTTP_TIMEOUT_GRACE_SECONDS
         for profile in candidates:
@@ -5324,10 +5558,24 @@ class AiService:
                 "max_tokens": max_tokens,
                 "stream": False,
             }
+            if (
+                response_schema
+                and response_schema.get("additionalProperties") is False
+                and isinstance(response_schema.get("required"), list)
+            ):
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "yiyu_structured_response",
+                        "strict": True,
+                        "schema": response_schema,
+                    },
+                }
             if enable_thinking:
                 payload["enable_thinking"] = True
 
             def _do_request() -> dict:
+                require_external_models_allowed()
                 with httpx.Client(timeout=self._build_http_timeout(timeout_seconds)) as _client:
                     _resp = _client.post(
                         f"{profile.base_url}/chat/completions",
@@ -5339,7 +5587,7 @@ class AiService:
 
             # 同一候选允许瞬时失败重试，但所有尝试共享一个总预算，
             # 避免一次短问答因连续重试被拖到九十秒以上。
-            candidate_attempts = 3
+            candidate_attempts = 1 if single_attempt else 3
             candidate_backoff = (1.0, 2.0)
             candidate_deadline = time.monotonic() + hard_limit
             for attempt in range(1, candidate_attempts + 1):
@@ -5408,8 +5656,6 @@ class AiService:
         """流式版本的 ``_qwen_generate``：用 OpenAI 兼容 SSE 接口逐 token 拉回内容。
 
         每收到一个 delta 调用 ``on_token(delta)``；返回累计完整文本。
-        不支持 response_schema —— 仅用于自由文本生成（multipass Pass 2 写每段）。
-
         与同步版本的区别：
         - ``stream=True`` 让接口逐 token 推送 SSE
         - ``on_token`` 让调用方在 token 流入时实时拿到（可用于 partial 推送 db / 前端打字机）
@@ -5459,9 +5705,10 @@ class AiService:
             }
             if enable_thinking:
                 payload["enable_thinking"] = True
-
             accumulated: list[str] = []
+            overall_deadline = time.monotonic() + timeout_seconds + HTTP_TIMEOUT_GRACE_SECONDS
             try:
+                require_external_models_allowed()
                 with httpx.stream(
                     "POST",
                     f"{profile.base_url}/chat/completions",
@@ -5471,6 +5718,10 @@ class AiService:
                 ) as response:
                     response.raise_for_status()
                     for raw_line in response.iter_lines():
+                        if time.monotonic() > overall_deadline:
+                            raise TimeoutError(
+                                f"流式生成总时限已到（{timeout_seconds + HTTP_TIMEOUT_GRACE_SECONDS:.0f}秒）"
+                            )
                         if not raw_line:
                             continue
                         # httpx 的 iter_lines 已自动去掉行尾换行
@@ -5513,13 +5764,185 @@ class AiService:
                                 # 回调失败不应阻断 LLM 流式接收
                                 pass
                 self._record_resolved_profile(profile)
-                return "".join(accumulated)
+                text = "".join(accumulated)
+                return text
             except Exception as error:
                 detail = self._format_provider_error(error) if hasattr(self, "_format_provider_error") else str(error)
                 errors.append(f"{display_label} 流式调用失败：{detail}")
                 # 流式失败不 fallback 到下一个 candidate（已经发了一半 token 切换会乱）
                 break
         raise RuntimeError("；".join(errors) or "没有可用的大模型配置。")
+
+    def _qwen_generate_structured_streaming(
+        self,
+        prompt: str,
+        system_instruction: str,
+        *,
+        response_schema: dict,
+        timeout_seconds: float,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        enable_thinking: bool,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+        task_kind: str = "fast_structured",
+        use_native_json_schema: bool = True,
+    ) -> dict[str, object]:
+        """Receive one strict JSON object over SSE without exposing partial output.
+
+        This is intentionally separate from the UI typing stream.  A result is
+        usable only after the provider has emitted both ``finish_reason=stop``
+        and ``[DONE]`` inside one absolute deadline.  Timeout, disconnect,
+        truncation and unsupported providers all fail closed.
+        """
+        active_provider = provider_override or self.current_provider()
+        if active_provider == OPENCLAW_PROVIDER:
+            raise RuntimeError("OpenClaw 不支持客户 DNA 严格结构化流式回执")
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("严格结构化流式调用不能在正在运行的事件循环中同步启动")
+
+        candidates = self._resolve_llm_candidates(
+            task_kind=task_kind,
+            provider_override=provider_override,
+            model_override=model_override,
+        )
+        errors: list[str] = []
+        for profile in candidates:
+            display_label = llm_display_label(profile.provider, profile.model, profile.provider_label)
+            if not self._profile_is_usable(profile):
+                errors.append(f"{display_label} 配置不可用：{self._profile_to_health(profile).detail}")
+                continue
+            try:
+                result = asyncio.run(
+                    self._qwen_generate_structured_streaming_async(
+                        profile=profile,
+                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        response_schema=response_schema,
+                        timeout_seconds=timeout_seconds,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        enable_thinking=enable_thinking,
+                        use_native_json_schema=use_native_json_schema,
+                    )
+                )
+                self._record_resolved_profile(profile)
+                return result
+            except Exception as error:
+                detail = self._format_provider_error(error)
+                errors.append(f"{display_label} 严格流式调用失败：{detail}")
+                # A half-consumed structured response must never fall through
+                # to another provider and accidentally publish a mixed receipt.
+                break
+        raise RuntimeError("；".join(errors) or "没有可用的大模型配置。")
+
+    async def _qwen_generate_structured_streaming_async(
+        self,
+        *,
+        profile: AiResolvedProfile,
+        prompt: str,
+        system_instruction: str,
+        response_schema: dict,
+        timeout_seconds: float,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        enable_thinking: bool,
+        use_native_json_schema: bool = True,
+    ) -> dict[str, object]:
+        user_prompt = (
+            "请严格返回一个 JSON 对象，不要使用 Markdown，不要添加解释。"
+            "请确保返回结构满足下面这个 JSON Schema。\n"
+            f"{json.dumps(response_schema, ensure_ascii=False)}\n\n"
+            f"{prompt}"
+        )
+        payload: dict[str, Any] = {
+            "model": profile.model,
+            "messages": [
+                {"role": "system", "content": system_instruction or "你是系统助手。"},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        # Some OpenAI-compatible providers accept native json_schema only for
+        # non-streaming requests.  Callers may still use the schema-in-prompt
+        # contract and this method's complete-SSE + JSON-object validation
+        # without sending the unsupported response_format field.
+        if use_native_json_schema:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "yiyu_structured_response",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            }
+        if enable_thinking:
+            payload["enable_thinking"] = True
+
+        accumulated: list[str] = []
+        accumulated_chars = 0
+        saw_done = False
+        finish_reason = ""
+        try:
+            require_external_models_allowed()
+            async with asyncio.timeout(max(0.1, float(timeout_seconds))):
+                async with httpx.AsyncClient(timeout=self._build_http_timeout(timeout_seconds)) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{profile.base_url}/chat/completions",
+                        headers=self._build_openai_compatible_headers(profile.api_key),
+                        json=payload,
+                    ) as response:
+                        response.raise_for_status()
+                        async for raw_line in response.aiter_lines():
+                            if not raw_line or not raw_line.startswith("data:"):
+                                continue
+                            chunk = raw_line[len("data:"):].strip()
+                            if not chunk:
+                                continue
+                            if chunk == "[DONE]":
+                                saw_done = True
+                                break
+                            try:
+                                data = json.loads(chunk)
+                            except json.JSONDecodeError as error:
+                                raise RuntimeError("严格结构化流包含无效 JSON 分片") from error
+                            choices = data.get("choices") or []
+                            if not choices:
+                                continue
+                            choice = choices[0]
+                            observed_finish = str(choice.get("finish_reason") or "").strip().lower()
+                            if observed_finish:
+                                finish_reason = observed_finish
+                            delta = choice.get("delta") or {}
+                            token = delta.get("content") or ""
+                            if token:
+                                token_text = str(token)
+                                accumulated_chars += len(token_text)
+                                if accumulated_chars > 200_000:
+                                    raise RuntimeError("严格结构化流超过安全长度限制")
+                                accumulated.append(token_text)
+        except TimeoutError as error:
+            raise TimeoutError(f"严格结构化流式生成超过绝对时限 {timeout_seconds:.1f} 秒") from error
+
+        if not saw_done:
+            raise RuntimeError("严格结构化流未收到 [DONE] 终止回执")
+        if finish_reason != "stop":
+            raise RuntimeError(f"严格结构化流异常结束：finish_reason={finish_reason or 'missing'}")
+        parsed = self._load_relaxed_json("".join(accumulated))
+        if not isinstance(parsed, dict):
+            raise RuntimeError("严格结构化流未返回 JSON 对象")
+        return parsed
 
     def _qwen_generate_structured_with_retry(
         self,
@@ -5801,13 +6224,68 @@ class AiService:
             return cleaned
         normalized = str(field_type or "general")
         if normalized == "precise_fact":
-            if any(marker in cleaned for marker in process_hint_markers) or any(marker in cleaned for marker in ("可能", "大约", "约", "左右", "公开招聘页面显示", "建设中")):
+            if any(marker in cleaned for marker in process_hint_markers) or any(
+                marker in cleaned
+                for marker in (
+                    "可能",
+                    "或许",
+                    "预计",
+                    "大约",
+                    "大致",
+                    "差不多",
+                    "约",
+                    "左右",
+                    "公开招聘页面显示",
+                    "建设中",
+                )
+            ):
                 return "【待确认】当前资料不足以直接确认该精确事实字段。"
         if normalized == "governance_mechanism":
             if any(marker in cleaned for marker in process_hint_markers):
                 return "【待确认】当前缺少可直接支撑该治理/党建字段的章程、制度或会议记录。"
+            generic_governance_markers = (
+                "党建引领",
+                "强化协同",
+                "协同联动",
+                "深度融合",
+                "有效结合",
+                "充分发挥",
+                "持续推进",
+            )
+            concrete_governance_markers = (
+                "章程",
+                "制度",
+                "理事会",
+                "监事",
+                "党支部",
+                "会议",
+                "纪要",
+                "审议",
+                "审批",
+                "复核",
+                "监督",
+                "职责",
+                "负责人",
+                "台账",
+                "每月",
+                "每季度",
+                "每年",
+            )
+            if any(marker in cleaned for marker in generic_governance_markers) and not any(
+                marker in cleaned for marker in concrete_governance_markers
+            ):
+                return "【待确认】当前内容只有治理口号，缺少可执行机制或制度证据。"
         if normalized == "quantitative_result":
-            if not re.search(r"\d", cleaned):
+            without_calendar_year = re.sub(r"(?:19|20)\d{2}\s*年", "", cleaned)
+            has_bare_number = bool(re.fullmatch(r"\s*\d+(?:\.\d+)?\s*", without_calendar_year))
+            has_quantity = bool(
+                re.search(
+                    r"(?:\d+(?:\.\d+)?|[一二三四五六七八九十百千万两]+)\s*"
+                    r"(?:%|％|个|名|人次|人|次|项|家|所|户|场|期|份|件|套|万元|元|天|个月)",
+                    without_calendar_year,
+                )
+            )
+            if not (has_bare_number or has_quantity):
                 return "【待确认】当前缺少可直接引用的数量或统计口径。"
         if normalized == "attachment_material":
             if "已备" in cleaned or "待补" in cleaned:

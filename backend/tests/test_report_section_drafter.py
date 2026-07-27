@@ -132,6 +132,27 @@ def test_happy_path_with_chart() -> None:
 
 
 @pytest.mark.unit
+def test_mock_mode_drafts_and_materializes_without_http_call() -> None:
+    ai = MagicMock()
+    ai.get_health.return_value.provider = "mock"
+
+    content = draft_section(
+        ai,
+        plan=_plan_with_timeline(),
+        context=_empty_context(),
+        blueprint_title="报告",
+        blueprint_audience="验收组",
+        blueprint_tone="事实优先",
+        section_idx=0,
+    )
+
+    assert "本地流程联调" in content.markdown
+    assert content.charts[0].png_bytes_base64
+    assert content.warnings == ["章节 #1 使用本地 Mock 生成，仅用于流程验证。"]
+    ai._qwen_generate.assert_not_called()
+
+
+@pytest.mark.unit
 def test_retry_on_empty_markdown() -> None:
     ai = MagicMock()
     bad = _valid_llm_section_payload()

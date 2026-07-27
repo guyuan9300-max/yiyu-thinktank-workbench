@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -37,7 +38,9 @@ def test_closed_loop_meeting_badge_unlocks_and_awards_xp(tmp_path: Path):
 
     for index in range(3):
         meeting_id = f"meeting_{index}"
-        date = f"2026-03-1{index + 1}T10:00:00"
+        occurred_at = datetime.now() - timedelta(days=3 - index)
+        date = occurred_at.isoformat(timespec="seconds")
+        due_date = (occurred_at + timedelta(days=7)).date().isoformat()
         db.execute(
             """
             INSERT INTO meetings(id, client_id, title, stage, scheduled_at, transcript_text, notes, created_at, updated_at)
@@ -55,16 +58,16 @@ def test_closed_loop_meeting_badge_unlocks_and_awards_xp(tmp_path: Path):
         db.execute(
             """
             INSERT INTO action_items(id, meeting_id, title, owner_name, due_date, confidence, publish_status, created_at)
-            VALUES(?, ?, '跟进行动项', '测试用户', '2026-03-20', 0.9, 'published', ?)
+            VALUES(?, ?, '跟进行动项', '测试用户', ?, 0.9, 'published', ?)
             """,
-            (f"action_{index}", meeting_id, date),
+            (f"action_{index}", meeting_id, due_date, date),
         )
         db.execute(
             """
-            INSERT INTO tasks(id, title, description, status, priority, list_id, owner_name, ddl, source_type, source_id, tags_json, tag_ids_json, created_at, updated_at)
-            VALUES(?, '会议行动项', '', 'done', 'normal', 'list_1', '测试用户', '2026-03-20T18:00:00', 'meeting', ?, '[]', '[]', ?, ?)
+            INSERT INTO tasks(id, title, description, status, priority, list_id, owner_id, owner_name, creator_id, ddl, source_type, source_id, tags_json, tag_ids_json, created_at, updated_at)
+            VALUES(?, '会议行动项', '', 'done', 'normal', 'list_1', 'op_1', '测试用户', 'op_1', ?, 'meeting', ?, '[]', '[]', ?, ?)
             """,
-            (f"task_{index}", meeting_id, date, date),
+            (f"task_{index}", f"{due_date}T18:00:00", meeting_id, date, date),
         )
 
     board = build_badge_board(db, user_id="op_1", user_name="测试用户", auto_sync=True)
@@ -273,3 +276,188 @@ def test_growth_badges_get_does_not_unlock_or_award_badge_xp(tmp_path: Path):
     assert response.status_code == 200
     assert len(db.fetchall("SELECT id FROM badge_unlock_records")) == before_unlocks
     assert len(db.fetchall("SELECT id FROM xp_ledger")) == before_xp
+
+
+def _seed_current_operator_task(app, task_id: str) -> tuple[str, str]:
+    db = app.state.app_state.db
+    operator = db.fetchone("SELECT * FROM operators ORDER BY created_at LIMIT 1")
+    assert operator is not None
+    operator_id = str(operator["id"])
+    operator_name = str(operator["name"])
+    list_row = db.fetchone("SELECT id FROM task_lists ORDER BY sort_order LIMIT 1")
+    assert list_row is not None
+    now_value = datetime.now().isoformat(timespec="seconds")
+    db.execute(
+        """
+        INSERT INTO tasks(
+            id, title, description, status, priority, list_id, owner_id,
+            owner_name, creator_id, ddl, source_type, source_id, scope_mode,
+            tags_json, tag_ids_json, created_at, updated_at
+        ) VALUES(?, '徽章结算任务', '', 'todo', 'normal', ?, ?, ?, ?, '',
+                 'manual', NULL, 'COLLAB_SHARED', '[]', '[]', ?, ?)
+        """,
+        (
+            task_id,
+            str(list_row["id"]),
+            operator_id,
+            operator_name,
+            operator_id,
+            now_value,
+            now_value,
+        ),
+    )
+    return operator_id, operator_name
+
+
+def test_badge_reconcile_post_is_idempotent_and_get_stays_read_only(tmp_path: Path):
+    app = create_app(tmp_path / "data")
+    client = TestClient(app)
+    db = app.state.app_state.db
+    operator_id, _operator_name = _seed_current_operator_task(app, "task_reconcile")
+
+    first = client.post("/api/v1/growth/badges/reconcile")
+    assert first.status_code == 200
+    spark = next(
+        badge
+        for category in first.json()["categories"]
+        for badge in category["badges"]
+        if badge["id"] == "spark_start"
+    )
+    assert spark["state"] in {"lit", "mastered"}
+    assert spark["unlockedAt"]
+
+    counts_after_first = (
+        len(
+            db.fetchall(
+                "SELECT id FROM badge_unlock_records WHERE user_id = ? AND badge_id = 'spark_start'",
+                (operator_id,),
+            )
+        ),
+        len(
+            db.fetchall(
+                "SELECT id FROM xp_ledger WHERE dedupe_key LIKE ?",
+                (f"badge_unlock:%:{operator_id}:spark_start",),
+            )
+        ),
+    )
+    assert counts_after_first == (1, 1)
+
+    second = client.post("/api/v1/growth/badges/reconcile")
+    readonly = client.get("/api/v1/growth/badges")
+    assert second.status_code == 200
+    assert readonly.status_code == 200
+    assert (
+        len(
+            db.fetchall(
+                "SELECT id FROM badge_unlock_records WHERE user_id = ? AND badge_id = 'spark_start'",
+                (operator_id,),
+            )
+        ),
+        len(
+            db.fetchall(
+                "SELECT id FROM xp_ledger WHERE dedupe_key LIKE ?",
+                (f"badge_unlock:%:{operator_id}:spark_start",),
+            )
+        ),
+    ) == counts_after_first
+
+
+def test_badge_reconcile_rolls_back_unlock_when_xp_insert_fails(tmp_path: Path):
+    app = create_app(tmp_path / "data")
+    client = TestClient(app, raise_server_exceptions=False)
+    db = app.state.app_state.db
+    operator_id, _operator_name = _seed_current_operator_task(app, "task_rollback")
+    db.execute(
+        """
+        CREATE TRIGGER fail_badge_xp
+        BEFORE INSERT ON xp_ledger
+        WHEN NEW.dedupe_key LIKE '%:spark_start'
+        BEGIN
+            SELECT RAISE(ABORT, 'injected badge xp failure');
+        END
+        """
+    )
+
+    response = client.post("/api/v1/growth/badges/reconcile")
+    assert response.status_code == 500
+    assert (
+        db.fetchone(
+            "SELECT id FROM badge_unlock_records WHERE user_id = ? AND badge_id = 'spark_start'",
+            (operator_id,),
+        )
+        is None
+    )
+    assert (
+        db.fetchone(
+            "SELECT id FROM growth_signal_events WHERE dedupe_key LIKE ?",
+            (f"badge_unlock:%:{operator_id}:spark_start",),
+        )
+        is None
+    )
+    assert (
+        db.fetchone(
+            "SELECT id FROM xp_ledger WHERE dedupe_key LIKE ?",
+            (f"badge_unlock:%:{operator_id}:spark_start",),
+        )
+        is None
+    )
+
+
+def test_concurrent_badge_reconcile_awards_once(tmp_path: Path):
+    app = create_app(tmp_path / "data")
+    client = TestClient(app)
+    db = app.state.app_state.db
+    operator_id, _operator_name = _seed_current_operator_task(app, "task_concurrent")
+
+    def reconcile_once(_index: int) -> int:
+        return client.post("/api/v1/growth/badges/reconcile").status_code
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        statuses = list(pool.map(reconcile_once, range(5)))
+
+    assert statuses == [200] * 5
+    assert len(
+        db.fetchall(
+            "SELECT id FROM badge_unlock_records WHERE user_id = ? AND badge_id = 'spark_start'",
+            (operator_id,),
+        )
+    ) == 1
+    assert len(
+        db.fetchall(
+            "SELECT id FROM xp_ledger WHERE dedupe_key LIKE ?",
+            (f"badge_unlock:%:{operator_id}:spark_start",),
+        )
+    ) == 1
+
+
+def test_badge_unlock_unique_key_is_scoped_by_sandbox(tmp_path: Path):
+    db = make_db(tmp_path)
+    values = (
+        "测试用户",
+        "spark_start",
+        "task_progress.spark_start",
+        "开工火花",
+        "task_progress",
+        "exec",
+        10,
+        "[]",
+        "2026-07-24T20:00:00",
+        0,
+        "2026-07-24T20:00:00",
+    )
+    for sandbox_id in ("sbx_a", "sbx_b"):
+        db.execute(
+            """
+            INSERT INTO badge_unlock_records(
+                id, sandbox_id, user_id, user_name, badge_id, badge_code,
+                badge_name, category_id, ability_key, xp, evidence_ids_json,
+                unlocked_at, historical, created_at
+            ) VALUES(?, ?, 'same_user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (f"unlock_{sandbox_id}", sandbox_id, *values),
+        )
+    assert len(
+        db.fetchall(
+            "SELECT id FROM badge_unlock_records WHERE user_id = 'same_user'"
+        )
+    ) == 2

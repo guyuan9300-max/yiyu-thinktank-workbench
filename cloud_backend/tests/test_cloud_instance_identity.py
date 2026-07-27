@@ -16,6 +16,10 @@ def test_cloud_instance_id_is_stable_for_deployment(tmp_path, monkeypatch) -> No
     monkeypatch.setenv("YIYU_CLOUD_DEPLOYMENT_NAME", "test-deployment")
     client = TestClient(create_app())
 
+    health = client.get("/health")
+    assert health.status_code == 200, health.text
+    assert health.json()["dataDir"] == str((tmp_path / "cloud-data").resolve())
+
     first = client.get("/api/v1/cloud-instance")
     second = client.get("/api/v1/cloud-instance")
 

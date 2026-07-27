@@ -28,6 +28,12 @@ from app.modules.commitment import (
     CommitmentRepository,
     get_commitment_repository,
 )
+from app.services.event_line_access import EventLineAccessPolicy
+from app.services.derived_projection_access import list_authorized_client_dna_rows
+from app.services.task_participation_policy import (
+    TaskParticipant,
+    project_task_participation,
+)
 
 from .facts import (
     AtomicFactRef,
@@ -80,6 +86,8 @@ class ClientFactView:
         *,
         sandbox_id: str = "",
         organization_id: str = "",
+        viewer_actor_ids: frozenset[str] | None = None,
+        event_line_access_policy: EventLineAccessPolicy | None = None,
     ) -> None:
         self._db = _wrap_db(db)
         # 注入或自动 new (跟 W1 organization 模式一致)
@@ -87,24 +95,47 @@ class ClientFactView:
         self._commitment_repo = commitment_repo or get_commitment_repository(db)
         self._sandbox_id = str(sandbox_id or "").strip()
         self._organization_id = str(organization_id or "").strip()
+        self._viewer_actor_ids = frozenset(
+            str(actor_id or "").strip()
+            for actor_id in (viewer_actor_ids or frozenset())
+            if str(actor_id or "").strip()
+        )
+        self._event_line_access_policy = event_line_access_policy
         self._fact_changed_callbacks: list[FactChangedCallback] = []
+
+    def _has_authoritative_access_context(self) -> bool:
+        """Require one frozen actor set and its matching event-line tollgate.
+
+        ClientFactView is consumed by frontends and model context builders, so an
+        omitted or mismatched policy must never fall back to tenant-wide reads.
+        """
+        policy = self._event_line_access_policy
+        return bool(
+            self._sandbox_id
+            and self._viewer_actor_ids
+            and policy is not None
+            and policy.has_verified_actor
+            and policy.sandbox_id == self._sandbox_id
+            and policy.organization_id == self._organization_id
+            and policy.actor_ids == self._viewer_actor_ids
+        )
 
     def _client_is_in_scope(self, client_id: str) -> bool:
         """Resolve the parent client inside the frozen workspace before any child read."""
+        if not self._has_authoritative_access_context():
+            return False
         row = self._db.fetchone(
             """
             SELECT c.id
             FROM clients c
             LEFT JOIN sandboxes s ON s.id = c.sandbox_id
             WHERE c.id = ?
-              AND (? = '' OR COALESCE(c.sandbox_id, '') = ?)
-              AND (? = '' OR COALESCE(s.organization_id, '') = ?)
+              AND COALESCE(c.sandbox_id, '') = ?
+              AND COALESCE(s.organization_id, '') = ?
             """,
             (
                 client_id,
                 self._sandbox_id,
-                self._sandbox_id,
-                self._organization_id,
                 self._organization_id,
             ),
         )
@@ -173,41 +204,15 @@ class ClientFactView:
         if self._client_repo.is_archived(client_id):
             return None
 
-        # 用 COUNT 查询代替全量 fetch
+        # Event-line/task counts must use the same row-level tollgates as the
+        # full payload; direct COUNT queries leak the existence of private rows.
         counts = {
-            "event_lines": self._count(
-                """SELECT COUNT(*) AS n FROM event_lines
-                   WHERE primary_client_id = ?
-                     AND (? = '' OR COALESCE(sandbox_id, '') = ?)
-                     AND (? = '' OR COALESCE(organization_id, '') = ?)""",
-                (
-                    client_id,
-                    self._sandbox_id,
-                    self._sandbox_id,
-                    self._organization_id,
-                    self._organization_id,
-                ),
-            ),
-            "tasks": self._count(
-                "SELECT COUNT(*) AS n FROM tasks WHERE client_id = ? "
-                "AND (? = '' OR COALESCE(sandbox_id, '') = ?) "
-                "AND (? = '' OR COALESCE(organization_id, '') = ?) "
-                "AND status NOT IN ('done', 'completed', 'cancelled', 'archived')",
-                (
-                    client_id,
-                    self._sandbox_id,
-                    self._sandbox_id,
-                    self._organization_id,
-                    self._organization_id,
-                ),
-            ),
+            "event_lines": len(self.list_event_lines(client_id)),
+            "tasks": self._count_readable_tasks(client_id),
             "commitments": len(
                 self._commitment_repo.list_for_client_status_grouped(client_id)
             ),
-            "dna_documents": self._count(
-                "SELECT COUNT(*) AS n FROM client_dna_documents WHERE client_id = ?",
-                (client_id,),
-            ),
+            "dna_documents": len(self.list_dna_documents(client_id)),
             "atomic_facts": self._count(
                 "SELECT COUNT(*) AS n FROM atomic_facts "
                 "WHERE client_id = ? AND status = 'active'",
@@ -238,7 +243,7 @@ class ClientFactView:
     # ── 细粒度查询 ────────────────────────────────────────────
     def list_event_lines(self, client_id: str) -> list[EventLineFact]:
         """客户的事件线列表 (按 updated_at DESC)"""
-        if not client_id:
+        if not client_id or not self._client_is_in_scope(client_id):
             return []
         try:
             rows = self._db.fetchall(
@@ -247,23 +252,28 @@ class ClientFactView:
                        current_blocker, recent_decision, next_step,
                        evidence_count, owner_id, owner_name,
                        primary_client_id, primary_client_name,
+                       sandbox_id, organization_id, visibility_scope,
+                       participant_ids_json,
                        created_at, updated_at
                 FROM event_lines
                 WHERE primary_client_id = ?
-                  AND (? = '' OR COALESCE(sandbox_id, '') = ?)
-                  AND (? = '' OR COALESCE(organization_id, '') = ?)
+                  AND COALESCE(sandbox_id, '') = ?
+                  AND COALESCE(organization_id, '') = ?
+                  AND LOWER(COALESCE(status, '')) NOT IN (
+                      'archived', 'deleted', 'cancelled', 'canceled', 'terminated'
+                  )
                 ORDER BY updated_at DESC
                 """,
                 (
                     client_id,
                     self._sandbox_id,
-                    self._sandbox_id,
-                    self._organization_id,
                     self._organization_id,
                 ),
             )
         except Exception:
             return []
+        policy = self._event_line_access_policy
+        rows = [row for row in rows if policy is not None and policy.can_read(row)]
         return [
             EventLineFact(
                 id=str(r["id"]),
@@ -295,14 +305,25 @@ class ClientFactView:
         limit: int = 200,
     ) -> list[TaskFact]:
         """客户的任务列表 (按 deadline ASC, 然后 updated_at DESC)"""
-        if not client_id:
+        if (
+            not client_id
+            or limit <= 0
+            or not self._client_is_in_scope(client_id)
+        ):
             return []
         if include_done:
-            status_clause = ""
+            status_clause = (
+                "AND LOWER(COALESCE(status, '')) "
+                "NOT IN ('archived', 'deleted')"
+            )
         else:
             status_clause = (
-                "AND status NOT IN ('done', 'completed', 'cancelled', 'archived')"
+                "AND LOWER(COALESCE(status, '')) NOT IN "
+                "('done', 'completed', 'cancelled', 'canceled', "
+                "'terminated', 'rejected', 'archived', 'deleted')"
             )
+        actor_ids = tuple(sorted(self._viewer_actor_ids))
+        actor_placeholders = ", ".join("?" for _ in actor_ids)
         try:
             rows = self._db.fetchall(
                 f"""
@@ -312,12 +333,24 @@ class ClientFactView:
                        event_line_id, business_category,
                        current_blocker, next_action, recent_decision,
                        evidence_count, source_type, source_id,
+                       sandbox_id, organization_id,
                        created_at, updated_at
                 FROM tasks
                 WHERE client_id = ?
-                  AND (? = '' OR COALESCE(sandbox_id, '') = ?)
-                  AND (? = '' OR COALESCE(organization_id, '') = ?)
+                  AND COALESCE(sandbox_id, '') = ?
+                  AND COALESCE(organization_id, '') = ?
                   {status_clause}
+                  AND (
+                        creator_id IN ({actor_placeholders})
+                     OR owner_id IN ({actor_placeholders})
+                     OR EXISTS (
+                            SELECT 1
+                            FROM task_collaborators tc
+                            WHERE tc.task_id = tasks.id
+                              AND COALESCE(tc.organization_id, '') = ?
+                              AND tc.user_id IN ({actor_placeholders})
+                        )
+                  )
                 ORDER BY COALESCE(deadline_at, due_date) ASC,
                          updated_at DESC
                 LIMIT ?
@@ -325,14 +358,27 @@ class ClientFactView:
                 (
                     client_id,
                     self._sandbox_id,
-                    self._sandbox_id,
                     self._organization_id,
+                    *actor_ids,
+                    *actor_ids,
                     self._organization_id,
+                    *actor_ids,
                     limit,
                 ),
             )
         except Exception:
             return []
+        participants_by_task = self._task_participants_by_id(
+            [str(row["id"]) for row in rows]
+        )
+        rows = [
+            row
+            for row in rows
+            if self._task_row_is_readable(
+                row,
+                participants_by_task.get(str(row["id"]), ()),
+            )
+        ][:limit]
         return [
             TaskFact(
                 id=str(r["id"]),
@@ -366,9 +412,112 @@ class ClientFactView:
             for r in rows
         ]
 
+    def _count_readable_tasks(self, client_id: str) -> int:
+        """Count task rows through the same frozen viewer contract as ``list_tasks``.
+
+        The old lightweight bundle materialized every task and every collaborator
+        before taking ``len``.  Besides making the client-list endpoint grow with
+        the entire task history, that path could build an enormous ``IN`` clause.
+        Readability only depends on the verified actor being creator, owner, or an
+        authoritative collaborator, so it can be counted directly in SQLite.
+        """
+        if not client_id or not self._client_is_in_scope(client_id):
+            return 0
+        actor_ids = tuple(sorted(self._viewer_actor_ids))
+        if not actor_ids:
+            return 0
+        actor_placeholders = ", ".join("?" for _ in actor_ids)
+        return self._count(
+            f"""
+            SELECT COUNT(*) AS n
+            FROM tasks
+            WHERE client_id = ?
+              AND COALESCE(sandbox_id, '') = ?
+              AND COALESCE(organization_id, '') = ?
+              AND LOWER(COALESCE(status, '')) NOT IN (
+                    'done', 'completed', 'cancelled', 'canceled',
+                    'terminated', 'rejected', 'archived', 'deleted'
+              )
+              AND (
+                    creator_id IN ({actor_placeholders})
+                 OR owner_id IN ({actor_placeholders})
+                 OR EXISTS (
+                        SELECT 1
+                        FROM task_collaborators tc
+                        WHERE tc.task_id = tasks.id
+                          AND COALESCE(tc.organization_id, '') = ?
+                          AND tc.user_id IN ({actor_placeholders})
+                    )
+              )
+            """,
+            (
+                client_id,
+                self._sandbox_id,
+                self._organization_id,
+                *actor_ids,
+                *actor_ids,
+                self._organization_id,
+                *actor_ids,
+            ),
+        )
+
+    def _task_participants_by_id(
+        self,
+        task_ids: list[str],
+    ) -> dict[str, tuple[TaskParticipant, ...]]:
+        """Load only the frozen organization's authoritative task membership."""
+        if not task_ids or not self._has_authoritative_access_context():
+            return {}
+        placeholders = ", ".join("?" for _ in task_ids)
+        try:
+            rows = self._db.fetchall(
+                f"""
+                SELECT task_id, user_id, inbox_status, is_owner
+                FROM task_collaborators
+                WHERE task_id IN ({placeholders})
+                  AND COALESCE(organization_id, '') = ?
+                """,
+                (*task_ids, self._organization_id),
+            )
+        except Exception:
+            return {}
+        grouped: dict[str, list[TaskParticipant]] = {}
+        for row in rows:
+            task_id = str(row["task_id"] or "").strip()
+            user_id = str(row["user_id"] or "").strip()
+            if not task_id or not user_id:
+                continue
+            grouped.setdefault(task_id, []).append(
+                TaskParticipant(
+                    user_id=user_id,
+                    inbox_status=str(row["inbox_status"] or "pending"),
+                    is_owner=bool(row["is_owner"]),
+                )
+            )
+        return {
+            task_id: tuple(participants)
+            for task_id, participants in grouped.items()
+        }
+
+    def _task_row_is_readable(
+        self,
+        row: Any,
+        participants: tuple[TaskParticipant, ...],
+    ) -> bool:
+        if not self._has_authoritative_access_context():
+            return False
+        projection = project_task_participation(
+            actor_ids=self._viewer_actor_ids,
+            creator_id=str(row["creator_id"] or ""),
+            owner_id=str(row["owner_id"] or ""),
+            task_status=str(row["status"] or ""),
+            participants=participants,
+        )
+        return "readDetail" in projection.capabilities
+
     def list_commitments(self, client_id: str) -> list[CommitmentFact]:
         """复用 W3 CommitmentRepository"""
-        if not client_id:
+        if not client_id or not self._client_is_in_scope(client_id):
             return []
         try:
             commitments = self._commitment_repo.list_for_client_status_grouped(
@@ -393,20 +542,10 @@ class ClientFactView:
 
     def list_dna_documents(self, client_id: str) -> list[DnaDocumentRef]:
         """客户 DNA 模块列表 (轻量, 不带 markdown_content)"""
-        if not client_id:
+        if not client_id or not self._client_is_in_scope(client_id):
             return []
         try:
-            rows = self._db.fetchall(
-                """
-                SELECT module_key, title, summary, file_name, source_kind,
-                       updated_at, updated_by,
-                       length(markdown_content) AS has_md_content
-                FROM client_dna_documents
-                WHERE client_id = ?
-                ORDER BY updated_at DESC
-                """,
-                (client_id,),
-            )
+            rows = list_authorized_client_dna_rows(self._db, client_id)
         except Exception:
             return []
         return [
@@ -418,7 +557,7 @@ class ClientFactView:
                 source_kind=str(r["source_kind"] or "manual"),
                 updated_at=str(r["updated_at"]),
                 updated_by=str(r["updated_by"] or ""),
-                has_full_content=int(r["has_md_content"] or 0) > 0,
+                has_full_content=bool(str(r["markdown_content"] or "")),
             )
             for r in rows
         ]
@@ -427,7 +566,11 @@ class ClientFactView:
         self, client_id: str, *, limit: int = 200
     ) -> list[AtomicFactRef]:
         """客户的原子事实 (按 confidence DESC, status='active')"""
-        if not client_id:
+        if (
+            not client_id
+            or limit <= 0
+            or not self._client_is_in_scope(client_id)
+        ):
             return []
         try:
             rows = self._db.fetchall(
@@ -469,13 +612,20 @@ class ClientFactView:
     # ── 大字段 lazy load ────────────────────────────────────────
     def load_dna_full(self, client_id: str, module_key: str) -> str | None:
         """按需加载 DNA 模块的 markdown_content (大字段)"""
-        if not client_id or not module_key:
+        if (
+            not client_id
+            or not module_key
+            or not self._client_is_in_scope(client_id)
+        ):
             return None
         try:
-            row = self._db.fetchone(
-                "SELECT markdown_content FROM client_dna_documents "
-                "WHERE client_id = ? AND module_key = ?",
-                (client_id, module_key),
+            row = next(
+                (
+                    item
+                    for item in list_authorized_client_dna_rows(self._db, client_id)
+                    if str(item["module_key"] or "") == module_key
+                ),
+                None,
             )
         except Exception:
             return None
@@ -483,15 +633,31 @@ class ClientFactView:
 
     def load_task_full(self, task_id: str) -> str | None:
         """按需加载 task 的完整 description (大字段)"""
-        if not task_id:
+        if not task_id or not self._has_authoritative_access_context():
             return None
         try:
             row = self._db.fetchone(
-                "SELECT description FROM tasks WHERE id = ?", (task_id,)
+                """
+                SELECT id, client_id, creator_id, owner_id, status, description,
+                       sandbox_id, organization_id
+                FROM tasks
+                WHERE id = ?
+                  AND COALESCE(sandbox_id, '') = ?
+                  AND COALESCE(organization_id, '') = ?
+                  AND LOWER(COALESCE(status, '')) NOT IN (
+                      'archived', 'deleted', 'cancelled', 'canceled', 'terminated'
+                  )
+                """,
+                (task_id, self._sandbox_id, self._organization_id),
             )
         except Exception:
             return None
-        return str(row["description"]) if row else None
+        if row is None or not self._client_is_in_scope(str(row["client_id"] or "")):
+            return None
+        participants = self._task_participants_by_id([task_id]).get(task_id, ())
+        if not self._task_row_is_readable(row, participants):
+            return None
+        return str(row["description"]) if row["description"] is not None else None
 
     # ── 事件通知 (为 F3 NarrativeKernel 准备) ───────────────────
     def on_fact_changed(self, callback: FactChangedCallback) -> None:
@@ -514,6 +680,8 @@ class ClientFactView:
         self, *, limit: int = 50, lite: bool = True
     ) -> list[ClientFactBundle]:
         """所有活跃客户的 fact bundle (默认轻量, 给客户列表)"""
+        if not self._has_authoritative_access_context() or limit <= 0:
+            return []
         clients = self._client_repo.list_active()[:limit]
         bundles: list[ClientFactBundle] = []
         getter = self.get_fact_bundle_lite if lite else self.get_fact_bundle
@@ -529,10 +697,14 @@ def get_client_fact_view(
     *,
     sandbox_id: str = "",
     organization_id: str = "",
+    viewer_actor_ids: frozenset[str] | None = None,
+    event_line_access_policy: EventLineAccessPolicy | None = None,
 ) -> ClientFactView:
     """工厂 (跟 W1 / W3 工厂模式一致)"""
     return ClientFactView(
         db,
         sandbox_id=sandbox_id,
         organization_id=organization_id,
+        viewer_actor_ids=viewer_actor_ids,
+        event_line_access_policy=event_line_access_policy,
     )

@@ -43,7 +43,10 @@ CREATE VIEW v_client_facts AS
   SELECT
     c.id, c.name, c.alias, c.domain, c.type, c.stage,
     (SELECT COUNT(*) FROM event_lines el WHERE el.primary_client_id = c.id AND el.status = 'active') AS active_event_count,
-    (SELECT COUNT(*) FROM commitments cm WHERE cm.client_id = c.id AND cm.status NOT IN ('fulfilled','cancelled')) AS open_commitments,
+    (SELECT COUNT(*) FROM commitments cm
+      WHERE cm.client_id = c.id
+        AND cm.status NOT IN ('fulfilled','cancelled','candidate')
+        AND LOWER(TRIM(COALESCE(cm.source_type, ''))) != 'ai_inferred') AS open_commitments,
     (SELECT COUNT(*) FROM tasks t WHERE t.client_id = c.id AND t.status IN ('todo','doing')) AS pending_tasks_count,
     (SELECT COUNT(*) FROM glossary_attributes ga WHERE ga.client_id = c.id) AS glossary_attribute_count
   FROM v_active_clients c;

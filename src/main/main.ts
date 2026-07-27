@@ -20,21 +20,89 @@ import {
 } from './runtimeManifest.js';
 import { setupAutoUpdater, setUpdateOrgCode, setUpdateOrgIdentity } from './autoUpdater.js';
 import type { UpdateOrgIdentity } from './autoUpdater.js';
+import {
+  buildCloudBackendHealthUrl,
+  cloudBackendHealthRequestGetter,
+} from './cloudBackendProbe.js';
+import {
+  parseRuntimePortOverride,
+  validateLifecycleLabRuntime,
+  writeExternalLifecycleLabManifestFingerprint,
+  writeImmutableLifecycleLabManifest,
+} from './runtimePortPolicy.js';
+import {
+  assertLabSupervisorLease,
+  loadSupervisedLabExecutionPermit,
+  resolveAuthorizedDocqaLabImportFixture,
+  type LoadedLabExecutionPermit,
+  writeImmutableLabAuthorityBinding,
+} from './labExecutionAuthority.js';
+import {
+  clearLabCloudBackendTargets,
+  requireDisabledLabCloudBackend,
+} from './labCloudBackendPolicy.js';
+import {
+  cleanupExpiredAuthorityOpenSnapshots,
+  openAuthorizedContentSnapshot,
+  openGenericUserFile,
+  resolveGenericUserFilePath,
+} from './exactFileOpenPolicy.js';
+import {
+  cleanupExpiredExportStaging,
+  cleanupOwnedExportStagingSource,
+} from './exportStagingPolicy.js';
+import { parseAuthorizedContentEnvelope } from '../shared/documentAuthorityReceipt.js';
+import {
+  backendHealthBelongsToLabRun,
+  backendHealthProvesManagedLabProcess,
+  type ExpectedLabBackendAuthority,
+} from './labBackendOwnership.js';
+import { requireExactDocqaLabClickBinding } from './docqaLabClickBinding.js';
+import {
+  DocqaLabImportSelectionAuthority,
+  DOCQA_LAB_IMPORT_SELECTION_CONTRACT,
+} from './docqaLabImportSelectionAuthority.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // V2.1 Lab 模式 (顾源源 5/22 方案 C): ENV YIYU_LAB_MODE=1 触发, 跟主仓库 app 物理隔离
-// - 端口避开主仓库 47829/47830, 用 47831/47832
-// - userData 独立到 YiyuThinkTankWorkbench2_V21Lab, db 不冲突
+// - 隔离实验必须显式提供独立端口、全新双数据目录和 secret namespace
+// - 4173/4174 与 47829-47832 均视为共享 DEV 端口，不得用于破坏性实验
 // - bundle id + display name 不同, macOS Electron 允许双 app 同跑
 // - 默认 (无 ENV) 行为完全跟主仓库一致, cherry-pick 主仓库 bug fix 不破坏
 const LAB_MODE = process.env.YIYU_LAB_MODE === '1';
+if (LAB_MODE && app.isPackaged) {
+  throw new Error('隔离生命周期实验室只允许从开发工作树启动，拒绝复用已安装软件数据目录');
+}
 const COLLAB_PREVIEW_MODE = process.env.YIYU_COLLAB_PREVIEW_MODE === '1';
+const LAB_CLOUD_BACKEND_CONTRACT = requireDisabledLabCloudBackend({
+  labMode: LAB_MODE,
+  remoteWritesEnabled: false,
+  externalModelsEnabled: false,
+});
 const DEFAULT_BACKEND_PORT = LAB_MODE ? 47831 : 47829;
 const DEFAULT_CLOUD_BACKEND_PORT = LAB_MODE ? 47832 : 47830;
+const EXPLICIT_RENDERER_PORT = parseRuntimePortOverride(
+  process.env.YIYU_RENDERER_PORT,
+  'YIYU_RENDERER_PORT',
+);
+const EXPLICIT_BACKEND_PORT = parseRuntimePortOverride(
+  process.env.YIYU_BACKEND_PORT,
+  'YIYU_BACKEND_PORT',
+);
+const EXPLICIT_CLOUD_BACKEND_PORT = parseRuntimePortOverride(
+  process.env.YIYU_CLOUD_BACKEND_PORT,
+  'YIYU_CLOUD_BACKEND_PORT',
+);
 const DEFAULT_PACKAGED_REMOTE_CLOUD_API_URL = '';
 const projectRoot = path.resolve(__dirname, '../..');
 const isDev = !app.isPackaged && Boolean(process.env.VITE_DEV_SERVER_URL);
-const REQUIRED_BACKEND_FEATURES = ['knowledge.vectorize-answer', 'knowledge.reclass-events', 'chat.general-answer', 'chat.async-status'];
+const REQUIRED_BACKEND_FEATURES = [
+  'knowledge.vectorize-answer',
+  'knowledge.reclass-events',
+  'chat.general-answer',
+  'chat.async-status',
+  'task-projection-v1',
+];
 const REQUIRED_BACKEND_SCHEMA_VERSION = 20260420;
 const APP_DISPLAY_NAME = COLLAB_PREVIEW_MODE ? '益语智库 协作预览' : LAB_MODE ? '益语智库 V2.1 Lab' : '益语智库自用平台 V2.0';
 const APP_BUNDLE_ID = COLLAB_PREVIEW_MODE ? 'com.yiyu.selfworkbench2.collabpreview' : LAB_MODE ? 'com.yiyu.selfworkbench2.v21lab' : 'com.yiyu.selfworkbench2';
@@ -44,11 +112,92 @@ const USER_DATA_DIR_NAME = COLLAB_PREVIEW_MODE ? 'YiyuThinkTankWorkbench2_Collab
 const explicitDevUserDataPath = !app.isPackaged && process.env.YIYU_WORKBENCH_DATA_DIR
   ? path.resolve(process.env.YIYU_WORKBENCH_DATA_DIR)
   : '';
-const fixedUserDataPath = explicitDevUserDataPath
+let fixedUserDataPath = explicitDevUserDataPath
   ? explicitDevUserDataPath
   : path.join(app.getPath('appData'), USER_DATA_DIR_NAME);
+let labSupervisorMonitor: ReturnType<typeof setInterval> | null = null;
+let expectedLabBackendAuthority: ExpectedLabBackendAuthority | null = null;
+let loadedLabExecutionPermit: LoadedLabExecutionPermit | null = null;
+if (LAB_MODE) {
+  loadedLabExecutionPermit = loadSupervisedLabExecutionPermit(
+    process.env,
+    String(process.env.YIYU_LAB_BUILD_RECEIPT_DIGEST || '').trim(),
+  );
+  const appDataRoot = app.getPath('appData');
+  const labRuntime = validateLifecycleLabRuntime({
+    env: process.env,
+    evidenceDirectoryPhase: 'supervised-child',
+    workbenchDirectoryPhase: 'template-installed',
+    forbiddenDataRoots: [
+      projectRoot,
+      path.join(appDataRoot, 'YiyuThinkTankWorkbench2'),
+      path.join(appDataRoot, 'YiyuThinkTankWorkbench2_V21Lab'),
+      path.join(appDataRoot, 'YiyuThinkTankWorkbench2_CollabPreview'),
+      path.join(appDataRoot, 'YiyuThinkTankCloud'),
+    ],
+  });
+  fixedUserDataPath = labRuntime.workbenchDataDir;
+  process.env.YIYU_WORKBENCH_DATA_DIR = labRuntime.workbenchDataDir;
+  process.env.YIYU_CLOUD_DATA_DIR = labRuntime.cloudDataDir;
+  process.env.VITE_DEV_SERVER_URL = labRuntime.rendererUrl;
+  const runtimeRunId = crypto.randomUUID();
+  const labManifestPath = writeImmutableLifecycleLabManifest(labRuntime, {
+    runId: runtimeRunId,
+    createdAt: new Date().toISOString(),
+    pid: process.pid,
+  });
+  const authorityBinding = writeImmutableLabAuthorityBinding(
+    labRuntime,
+    { runtimeManifestPath: labManifestPath, runtimeRunId },
+    process.env,
+  );
+  const bindingPayload = JSON.parse(
+    fs.readFileSync(authorityBinding.bindingPath, 'utf8'),
+  ) as Record<string, unknown>;
+  expectedLabBackendAuthority = {
+    experimentId: String(bindingPayload.experimentId || ''),
+    runNamespace: String(bindingPayload.runNamespace || ''),
+    runtimeRunId: String(bindingPayload.runtimeRunId || ''),
+    bindingSha256: authorityBinding.bindingSha256,
+  };
+  clearLabCloudBackendTargets(process.env);
+  console.log(
+    `[lifecycle-lab] 权威运行绑定已验证 bindingPath=${authorityBinding.bindingPath} bindingSha256=${authorityBinding.bindingSha256}`,
+  );
+  labSupervisorMonitor = setInterval(() => {
+    try {
+      assertLabSupervisorLease(process.env);
+    } catch (error) {
+      console.error(`[lifecycle-lab] 总监督租约失效，关闭本地后端与 Electron：${error instanceof Error ? error.message : String(error)}`);
+      stopBackend();
+      stopCloudBackend();
+      app.exit(1);
+    }
+  }, 1_000);
+  labSupervisorMonitor.unref();
+  if (labRuntime.lifecycleLabStartupMode === 'fresh') {
+    const authorityReceipt = writeExternalLifecycleLabManifestFingerprint(
+      labRuntime,
+      labManifestPath,
+    );
+    console.log(
+      `[lifecycle-lab] 外部权威指纹已签发 fingerprintPath=${authorityReceipt.fingerprintPath} manifestSha256=${authorityReceipt.manifestSha256}`,
+    );
+  }
+}
 const runtimeLogsDir = path.join(fixedUserDataPath, 'runtime', 'logs');
 const runtimeUiDir = path.join(fixedUserDataPath, 'runtime', 'ui');
+// 通用文件 IPC 只能处理用户自选/生成的非资料文件。这份清单是唯一门禁输入，
+// 打开、读取、监听、Finder 定位和另存为必须全部复用，避免新增局部旁路。
+const MANAGED_AUTHORITY_FILE_ROOTS = [
+  path.join(fixedUserDataPath, 'runtime', 'authority-open-cache'),
+  path.join(fixedUserDataPath, 'client_workspace'),
+  path.join(fixedUserDataPath, 'blob_storage'),
+  path.resolve(process.env.YIYU_CLOUD_DATA_DIR || path.join(fixedUserDataPath, 'cloud-data')),
+  path.join(fixedUserDataPath, 'vector_store'),
+  path.join(fixedUserDataPath, '.trash'),
+  path.join(fixedUserDataPath, '.yiyu_restore_stage'),
+];
 const electronLaunchLogPath = path.join(runtimeLogsDir, 'electron-launch.log');
 const collabRebuildLogPath = path.join(runtimeLogsDir, 'collab-rebuild.log');
 const emergencyBootstrapLogPath = '/tmp/yiyu-thinktank-electron-bootstrap.log';
@@ -117,12 +266,14 @@ type PackagedRuntimeSeed = {
 
 let mainWindow: BrowserWindow | null = null;
 let backendProcess: ChildProcessWithoutNullStreams | null = null;
+let labBackendProofSecret: Buffer | null = null;
+let labBackendSpawnGenerationId: string | null = null;
 let cloudBackendProcess: ChildProcessWithoutNullStreams | null = null;
 let rendererStaticServer: http.Server | null = null;
 let rendererProtocolRegistered = false;
 let backendPort = DEFAULT_BACKEND_PORT;
 let cloudBackendPort = DEFAULT_CLOUD_BACKEND_PORT;
-let rendererPort = 4173;
+let rendererPort = EXPLICIT_RENDERER_PORT ?? 4173;
 let uvBinaryPath: string | null = null;
 let backendRuntimeVenv = '';
 let cloudBackendRuntimeVenv = '';
@@ -177,6 +328,7 @@ function localDevCloudSeedEnv() {
 }
 
 function remoteCloudBackendUrl() {
+  if (LAB_MODE) return null;
   const configuredUrl = (
     normalizeHttpUrl(process.env.YIYU_REMOTE_CLOUD_API_URL)
     || normalizeHttpUrl(process.env.YIYU_PACKAGED_REMOTE_CLOUD_API_URL)
@@ -193,7 +345,7 @@ function shouldUseRemoteCloudBackend() {
 }
 
 function shouldUseBundledLocalCloudBackend() {
-  return !app.isPackaged && !shouldUseRemoteCloudBackend();
+  return !LAB_MODE && !app.isPackaged && !shouldUseRemoteCloudBackend();
 }
 
 function rendererLaunchQuery() {
@@ -1060,6 +1212,28 @@ function backendEnv(extraEnv: NodeJS.ProcessEnv = {}) {
   if (!env.YIYU_WORKBENCH_DATA_DIR) {
     env.YIYU_WORKBENCH_DATA_DIR = fixedUserDataPath;
   }
+  // A lab is one physical runtime boundary. Its local collaboration backend
+  // must never fall through to the machine-wide YiyuThinkTankCloud database.
+  if (LAB_MODE && !env.YIYU_CLOUD_DATA_DIR) {
+    env.YIYU_CLOUD_DATA_DIR = path.join(fixedUserDataPath, 'cloud-data');
+  }
+  if (LAB_MODE) {
+    // Defence in depth: validation above already rejects inherited targets.
+    // Removing them again here ensures neither Python child can acquire a
+    // remote write destination through a later environment merge.
+    for (const key of [
+      'YIYU_REMOTE_CLOUD_API_URL',
+      'YIYU_PACKAGED_REMOTE_CLOUD_API_URL',
+      'YIYU_FEEDBACK_CENTRAL_BASE_URL',
+      'YIYU_FEISHU_OAUTH_RELAY_BASE_URL',
+      'YIYU_TOS_BUCKET',
+      'YIYU_TOS_PUBLIC_BASE_URL',
+    ]) {
+      delete env[key];
+    }
+    clearLabCloudBackendTargets(env);
+    env.YIYU_BACKEND_NO_RELOAD = '1';
+  }
   env.YIYU_BACKEND_RUNTIME_MODE = app.isPackaged ? 'packaged' : 'dev';
   env.PYTHONDONTWRITEBYTECODE = '1';
   env.PYTHONNOUSERSITE = '1';
@@ -1189,6 +1363,7 @@ async function assertPythonRuntimeUsable(pythonPath: string, label: string, env:
   await runCommand(
     pythonPath,
     [
+      '-B',
       '-c',
       [
         'import encodings',
@@ -1453,7 +1628,7 @@ async function extractPlatformDnaText(targetPath: string) {
   }
   const payload = await runJsonCommand(
     pythonPath,
-    [platformDnaExtractorScriptPath, targetPath],
+    ['-B', platformDnaExtractorScriptPath, targetPath],
     backendEnv({ VIRTUAL_ENV: path.dirname(path.dirname(pythonPath)) }),
     'platform-dna:extract',
   );
@@ -1747,7 +1922,7 @@ async function ensurePackagedBackendRuntime(venvPath: string) {
       // 回退兼容路径:旧版本 build 没生成预装 venv 时仍走 pip install
       // 这条路径将随老版本淘汰,新版本统一走 hasPrebuiltVenv=true
       appendElectronLaunchLog('INFO', '[backend:packaged-runtime] no pre-built venv found, falling back to legacy pip install path');
-      await runCommand(seed.seedPython, ['-m', 'venv', '--without-pip', '--copies', tempVenvPath], backendEnv(), 'backend:packaged-venv');
+      await runCommand(seed.seedPython, ['-B', '-m', 'venv', '--without-pip', '--copies', tempVenvPath], backendEnv(), 'backend:packaged-venv');
       if (seed.manifest.python?.dynamicLibrary) {
         const seedLibPython = path.join(seed.root, seed.manifest.python.dynamicLibrary);
         const venvLibPython = path.join(tempVenvPath, 'lib', path.basename(seed.manifest.python.dynamicLibrary));
@@ -1757,13 +1932,14 @@ async function ensurePackagedBackendRuntime(venvPath: string) {
       }
       await runCommand(
         runtimePythonPath(tempVenvPath, seed.manifest),
-        ['-m', 'ensurepip', '--upgrade', '--default-pip'],
+        ['-B', '-m', 'ensurepip', '--upgrade', '--default-pip'],
         backendEnv({ VIRTUAL_ENV: tempVenvPath }),
         'backend:packaged-ensurepip',
       );
       await runCommand(
         runtimePythonPath(tempVenvPath, seed.manifest),
         [
+          '-B',
           '-m',
           'pip',
           'install',
@@ -1892,6 +2068,217 @@ function requestBackendJson<T>(pathName: string, timeoutMs = 6000): Promise<T> {
   });
 }
 
+type DocqaLabObservationArmRequest = import('../shared/types.js').DocqaLabObservationArmRequest;
+type DocqaLabObservationStageId = DocqaLabObservationArmRequest['stageId'];
+type DocqaLabImportSelectionArmRequest = import('../shared/types.js').DocqaLabImportSelectionArmRequest;
+
+type ArmedDocqaLabObservation = DocqaLabObservationArmRequest & {
+  senderId: number;
+  expiresAtMs: number;
+};
+
+const DOCQA_LAB_OBSERVATION_CONTRACT = 'DOCQA-LAB-ELECTRON-OPEN-OBSERVATION-v1' as const;
+const DOCQA_LAB_OBSERVATION_HEADERS = {
+  permit: 'X-Yiyu-Lab-Observation-Permit',
+  stage: 'X-Yiyu-Lab-Stage-Id',
+  uiAction: 'X-Yiyu-Lab-Ui-Action-Id',
+  requestId: 'x-yiyu-lab-api-request-id',
+} as const;
+const DOCQA_LAB_OPEN_STAGE_PURPOSE = new Map<DocqaLabObservationStageId, 'original_open' | 'citation'>([
+  ['DOCQA-LC-S04-OPEN-V1-ORIGINAL', 'original_open'],
+  ['DOCQA-LC-S08-OPEN-V1-CITATION', 'citation'],
+  ['DOCQA-LC-S18-OPEN-RESTORED-V1-CITATION', 'citation'],
+  ['DOCQA-LC-S19-OPEN-RESTORED-V1-ORIGINAL', 'original_open'],
+  ['DOCQA-LC-S25-OPEN-V2-CITATION', 'citation'],
+  ['DOCQA-LC-S26-OPEN-V2-ORIGINAL', 'original_open'],
+]);
+const DOCQA_LAB_PERMIT_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
+const DOCQA_LAB_CORRELATION_PATTERN = /^[A-Za-z0-9:_-]{8,160}$/;
+const consumedDocqaLabObservationPermits = new Set<string>();
+const consumedDocqaLabObservationRequestIds = new Set<string>();
+const consumedDocqaLabUiActionIds = new Set<string>();
+let armedDocqaLabObservation: ArmedDocqaLabObservation | null = null;
+const docqaLabImportSelectionAuthority = new DocqaLabImportSelectionAuthority({
+  observationPermits: consumedDocqaLabObservationPermits,
+  observationRequestIds: consumedDocqaLabObservationRequestIds,
+  uiActionIds: consumedDocqaLabUiActionIds,
+});
+
+function requireStrictDocqaLabObservationArm(
+  value: unknown,
+  senderId: number,
+  nowMs = Date.now(),
+): ArmedDocqaLabObservation {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('LAB 原文观察许可必须是严格对象');
+  }
+  const raw = value as Record<string, unknown>;
+  const expectedKeys = [
+    'contract',
+    'expiresAt',
+    'observationPermit',
+    'observationRequestId',
+    'stageId',
+    'uiActionId',
+  ];
+  if (JSON.stringify(Object.keys(raw).sort()) !== JSON.stringify(expectedKeys)) {
+    throw new Error('LAB 原文观察许可字段不属于冻结合同');
+  }
+  if (raw.contract !== DOCQA_LAB_OBSERVATION_CONTRACT) {
+    throw new Error('LAB 原文观察许可合同版本无效');
+  }
+  if (typeof raw.stageId !== 'string'
+    || typeof raw.observationPermit !== 'string'
+    || typeof raw.observationRequestId !== 'string'
+    || typeof raw.uiActionId !== 'string'
+    || typeof raw.expiresAt !== 'string') {
+    throw new Error('LAB 原文观察许可字段类型无效');
+  }
+  const stageId = String(raw.stageId || '') as DocqaLabObservationStageId;
+  const observationPermit = String(raw.observationPermit || '');
+  const observationRequestId = String(raw.observationRequestId || '');
+  const uiActionId = String(raw.uiActionId || '');
+  const expiresAt = String(raw.expiresAt || '');
+  const expiresAtMs = Date.parse(expiresAt);
+  if (!DOCQA_LAB_OPEN_STAGE_PURPOSE.has(stageId)) {
+    throw new Error('当前阶段不允许通过 Electron 打开资料');
+  }
+  if (!DOCQA_LAB_PERMIT_PATTERN.test(observationPermit)
+    || !DOCQA_LAB_CORRELATION_PATTERN.test(observationRequestId)
+    || !DOCQA_LAB_CORRELATION_PATTERN.test(uiActionId)) {
+    throw new Error('LAB 原文观察许可或关联编号格式无效');
+  }
+  if (!expiresAt || expiresAt.length > 64 || !Number.isFinite(expiresAtMs)
+    || expiresAtMs <= nowMs || expiresAtMs > nowMs + 300_000) {
+    throw new Error('LAB 原文观察许可已过期或有效期超出短期上限');
+  }
+  if (consumedDocqaLabObservationPermits.has(observationPermit)
+    || consumedDocqaLabObservationRequestIds.has(observationRequestId)
+    || consumedDocqaLabUiActionIds.has(uiActionId)) {
+    throw new Error('LAB 原文观察许可或关联编号已经使用，拒绝重放');
+  }
+  return {
+    contract: DOCQA_LAB_OBSERVATION_CONTRACT,
+    stageId,
+    observationPermit,
+    observationRequestId,
+    uiActionId,
+    expiresAt,
+    expiresAtMs,
+    senderId,
+  };
+}
+
+function consumeArmedDocqaLabObservation(
+  senderId: number,
+  purpose: unknown,
+  clickedUiActionId: unknown,
+  nowMs = Date.now(),
+): ArmedDocqaLabObservation {
+  const armed = armedDocqaLabObservation;
+  // 任意一次打开尝试都会销毁当前许可，避免修正参数后重放同一个观察窗口。
+  armedDocqaLabObservation = null;
+  if (!armed) {
+    throw new Error('LAB 原文打开缺少一次性观察许可');
+  }
+  consumedDocqaLabObservationPermits.add(armed.observationPermit);
+  consumedDocqaLabObservationRequestIds.add(armed.observationRequestId);
+  consumedDocqaLabUiActionIds.add(armed.uiActionId);
+  if (armed.senderId !== senderId) {
+    throw new Error('LAB 原文观察许可不属于当前页面');
+  }
+  if (armed.expiresAtMs <= nowMs) {
+    throw new Error('LAB 原文观察许可已过期');
+  }
+  if (DOCQA_LAB_OPEN_STAGE_PURPOSE.get(armed.stageId) !== purpose) {
+    throw new Error('LAB 原文观察阶段与打开用途不一致');
+  }
+  requireExactDocqaLabClickBinding(armed.uiActionId, clickedUiActionId);
+  return armed;
+}
+
+function exactNodeResponseHeader(
+  rawHeaders: string[],
+  headerName: string,
+): string {
+  const values: string[] = [];
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    if (rawHeaders[index]?.toLowerCase() === headerName.toLowerCase()) {
+      values.push(String(rawHeaders[index + 1] || '').trim());
+    }
+  }
+  return values.length === 1 ? values[0] : '';
+}
+
+function requestBackendJsonWithLabObservation<T>(
+  pathName: string,
+  observation: ArmedDocqaLabObservation,
+  timeoutMs = 6000,
+): Promise<{
+  payload: T;
+  observationRequestId: string;
+  responseSha256: string;
+  method: 'GET';
+  canonicalPath: string;
+  status: number;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(`${backendUrl()}${pathName}`, {
+      headers: {
+        [DOCQA_LAB_OBSERVATION_HEADERS.permit]: observation.observationPermit,
+        [DOCQA_LAB_OBSERVATION_HEADERS.stage]: observation.stageId,
+        [DOCQA_LAB_OBSERVATION_HEADERS.uiAction]: observation.uiActionId,
+      },
+    }, (res) => {
+      const responseRequestId = exactNodeResponseHeader(
+        res.rawHeaders,
+        DOCQA_LAB_OBSERVATION_HEADERS.requestId,
+      );
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      res.on('end', () => {
+        const bodyBytes = Buffer.concat(chunks);
+        const responseSha256 = crypto.createHash('sha256').update(bodyBytes).digest('hex');
+        if (!responseRequestId || responseRequestId !== observation.observationRequestId) {
+          reject(new Error('LAB 服务端没有返回与一次性许可一致的请求编号'));
+          return;
+        }
+        const body = bodyBytes.toString('utf8');
+        let payload: unknown = null;
+        if (body.trim()) {
+          try {
+            payload = JSON.parse(body);
+          } catch {
+            reject(new Error(body.slice(0, 240) || `HTTP ${res.statusCode || 500}`));
+            return;
+          }
+        }
+        if ((res.statusCode || 500) >= 400) {
+          const detail = payload && typeof payload === 'object' && 'detail' in payload
+            ? String((payload as { detail?: unknown }).detail || '')
+            : '';
+          reject(new Error(detail || `HTTP ${res.statusCode || 500}`));
+          return;
+        }
+        resolve({
+          payload: payload as T,
+          observationRequestId: responseRequestId,
+          responseSha256,
+          method: 'GET',
+          canonicalPath: new URL(pathName, backendUrl()).pathname,
+          status: res.statusCode || 500,
+        });
+      });
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('本地服务响应超时，请稍后重试。'));
+    });
+    req.on('error', reject);
+  });
+}
+
 function postBackendJson<T>(pathName: string, payload: unknown, timeoutMs = 6000): Promise<T> {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload ?? {});
@@ -1943,7 +2330,14 @@ async function requireActiveMaintenanceMode(actionLabel: string) {
   }
 }
 
+function requireNoLabExternalSideEffect(actionLabel: string) {
+  if (LAB_MODE) {
+    throw new Error(`隔离实验室禁止${actionLabel}，避免安装、发布或协作链路影响外部环境。`);
+  }
+}
+
 function cloudBackendUrl() {
+  if (LAB_MODE) return '';
   return remoteCloudBackendUrl() || (shouldUseBundledLocalCloudBackend() ? `http://127.0.0.1:${cloudBackendPort}` : '');
 }
 
@@ -2016,7 +2410,7 @@ async function registerRendererProtocol() {
 async function checkBackendHealthAt(port: number, requiredFeatures: string[]): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get(`http://127.0.0.1:${port}/api/v1/system/health`, (res) => {
-      if ((res.statusCode ?? 500) >= 500) {
+      if (res.statusCode !== 200) {
         res.resume();
         resolve(false);
         return;
@@ -2028,7 +2422,18 @@ async function checkBackendHealthAt(port: number, requiredFeatures: string[]): P
           const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as BackendHealthPayload;
           const featureFlags = Array.isArray(payload.featureFlags) ? payload.featureFlags : [];
           const missing = requiredFeatures.filter((feature) => !featureFlags.includes(feature));
-          resolve(missing.length === 0);
+          const runtimeOwnsDataDir = typeof payload.dataDir === 'string'
+            && path.resolve(payload.dataDir) === path.resolve(fixedUserDataPath);
+          const runtimeHasCompatibleSchema = Number(payload.backendSchemaVersion || 0)
+            >= REQUIRED_BACKEND_SCHEMA_VERSION;
+          const runtimeOwnsLabAuthority = !LAB_MODE
+            || backendHealthBelongsToLabRun(payload, expectedLabBackendAuthority);
+          resolve(
+            missing.length === 0
+            && runtimeOwnsDataDir
+            && runtimeHasCompatibleSchema
+            && runtimeOwnsLabAuthority,
+          );
         } catch {
           resolve(false);
         }
@@ -2049,8 +2454,29 @@ async function checkCloudBackendHealthAt(port: number): Promise<boolean> {
 async function checkCloudBackendHealth(targetUrl: string): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get(`${targetUrl.replace(/\/+$/, '')}/health`, (res) => {
-      res.resume();
-      resolve((res.statusCode ?? 500) < 500);
+      if ((res.statusCode ?? 500) >= 500) {
+        res.resume();
+        resolve(false);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      res.on('end', () => {
+        try {
+          const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as { dataDir?: string };
+          const expectedDataDir = process.env.YIYU_CLOUD_DATA_DIR?.trim()
+            ? path.resolve(process.env.YIYU_CLOUD_DATA_DIR)
+            : LAB_MODE
+              ? path.join(fixedUserDataPath, 'cloud-data')
+              : path.join(app.getPath('appData'), 'YiyuThinkTankCloud');
+          resolve(
+            typeof payload.dataDir === 'string'
+            && path.resolve(payload.dataDir) === path.resolve(expectedDataDir),
+          );
+        } catch {
+          resolve(false);
+        }
+      });
     });
     req.on('error', () => resolve(false));
     req.setTimeout(800, () => {
@@ -2191,7 +2617,7 @@ async function terminateManagedRuntimeProcess(venvPath: string) {
   const runtimePython = runtimePythonPath(venvPath);
   if (!fs.existsSync(runtimePython)) return;
   await new Promise<void>((resolve) => {
-    const child = spawn('pkill', ['-f', `${runtimePython} -m uvicorn app.main:app`], {
+    const child = spawn('pkill', ['-f', `${runtimePython} (-B )?-m uvicorn app.main:app`], {
       env: backendEnv({ VIRTUAL_ENV: venvPath }),
     });
     child.on('error', () => resolve());
@@ -2234,14 +2660,14 @@ function startBackend() {
   if (!isExecutable(entrypoint)) {
     throw new Error('missing_backend_runtime');
   }
-  const args = ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(backendPort)];
+  const args = ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(backendPort)];
   // Dev-only: hot-reload Python on source changes so we don't need to restart
   // Electron after every backend edit. Packaged builds keep the old behaviour
   // (no reload) since the bundled source is immutable.
   // YIYU_BACKEND_NO_RELOAD=1 forces the no-reload path even in dev, so the
   // backend survives external tools (e.g. parallel AI assistants) touching
   // backend/app/*.py while a verification session is running.
-  if (!app.isPackaged && process.env.YIYU_BACKEND_NO_RELOAD !== '1') {
+  if (!LAB_MODE && !app.isPackaged && process.env.YIYU_BACKEND_NO_RELOAD !== '1') {
     // --reload-delay 2: 2 秒防抖窗口,多次 touch 合并成一次 reload
     //   (并行 AI assistants 改 backend/app/*.py 时不再触发 reload 风暴)
     // --reload-exclude: 跳过 __pycache__/*.pyc/test 缓存目录,只监听真业务文件
@@ -2254,26 +2680,44 @@ function startBackend() {
       '--reload-exclude', '**/.pytest_cache/**',
     );
   }
-  backendProcess = spawn(
+  if (labBackendProofSecret) labBackendProofSecret.fill(0);
+  labBackendProofSecret = LAB_MODE ? crypto.randomBytes(32) : null;
+  labBackendSpawnGenerationId = LAB_MODE ? crypto.randomUUID() : null;
+  const processEnvironment = backendEnv({
+    VIRTUAL_ENV: backendRuntimeVenv,
+    ...(LAB_MODE ? {
+      YIYU_LAB_BACKEND_PROOF_STDIN: '1',
+      YIYU_LAB_BACKEND_SPAWN_GENERATION_ID: labBackendSpawnGenerationId ?? '',
+    } : {}),
+  });
+  const spawnedBackend = spawn(
     entrypoint,
     args,
     {
       cwd: path.join(projectRoot, 'backend'),
-      env: backendEnv({ VIRTUAL_ENV: backendRuntimeVenv }),
+      env: processEnvironment,
     },
   );
+  backendProcess = spawnedBackend;
+  if (LAB_MODE) {
+    // The one-time secret never enters argv, environment, disk, or logs.  The
+    // anonymous stdin pipe binds future health challenges to this exact child.
+    spawnedBackend.stdin.end(`${labBackendProofSecret?.toString('hex') ?? ''}\n`);
+  }
   ownsBackendProcess = true;
   backendExitDetail = null;
   backendRecentLogLines.length = 0;
 
-  logBackend(backendProcess.stdout, 'stdout', rememberBackendLogLine);
-  logBackend(backendProcess.stderr, 'stderr', rememberBackendLogLine);
-  backendProcess.on('error', (error) => {
+  logBackend(spawnedBackend.stdout, 'stdout', rememberBackendLogLine);
+  logBackend(spawnedBackend.stderr, 'stderr', rememberBackendLogLine);
+  spawnedBackend.on('error', (error) => {
+    if (backendProcess !== spawnedBackend) return;
     backendExitDetail = `后端子进程启动失败：${error.message}`;
     logElectronError(`后端服务启动失败: ${error.message}`);
   });
 
-  backendProcess.on('exit', (code) => {
+  spawnedBackend.on('exit', (code) => {
+    if (backendProcess !== spawnedBackend) return;
     backendExitDetail = `后端服务已退出，退出码=${code ?? 'unknown'}`;
     backendProcess = null;
     // 不重置 ownsBackendProcess：保持 true 让 watchdog（每 15s）识别为"我们的 backend 死了"
@@ -2289,7 +2733,7 @@ function startCloudBackend() {
   if (!isExecutable(entrypoint)) {
     throw new Error('missing_cloud_backend_runtime');
   }
-  const args = ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(cloudBackendPort)];
+  const args = ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(cloudBackendPort)];
   cloudBackendProcess = spawn(
     entrypoint,
     args,
@@ -2317,8 +2761,17 @@ function startCloudBackend() {
 }
 
 function stopBackend() {
-  if (!backendProcess || !ownsBackendProcess) return;
-  backendProcess.kill('SIGTERM');
+  const shouldReleaseManagedState = ownsBackendProcess;
+  if (backendProcess && ownsBackendProcess) {
+    backendProcess.kill('SIGTERM');
+  }
+  // The child may already have exited and cleared backendProcess.  Stop still
+  // has to destroy the generation secret; otherwise an abandoned LAB
+  // listener credential survives until a later restart.
+  if (labBackendProofSecret) labBackendProofSecret.fill(0);
+  labBackendProofSecret = null;
+  labBackendSpawnGenerationId = null;
+  if (!shouldReleaseManagedState) return;
   backendProcess = null;
   ownsBackendProcess = false;
 }
@@ -2359,7 +2812,14 @@ async function startRendererStaticServer() {
   if (rendererStaticServer) return;
   const rendererRoot = path.join(projectRoot, 'dist/renderer');
   logElectronInfo(`[renderer:http] preparing static server root=${rendererRoot}`);
-  rendererPort = await reservePort(4173, new Set([backendPort, cloudBackendPort]));
+  if (EXPLICIT_RENDERER_PORT !== undefined) {
+    if (!await isPortAvailable(EXPLICIT_RENDERER_PORT)) {
+      throw new Error(`显式前端端口 ${EXPLICIT_RENDERER_PORT} 已被其他环境占用`);
+    }
+    rendererPort = EXPLICIT_RENDERER_PORT;
+  } else {
+    rendererPort = await reservePort(4173, new Set([backendPort, cloudBackendPort]));
+  }
   logElectronInfo(`[renderer:http] reserved port=${rendererPort}`);
   rendererStaticServer = http.createServer((req, res) => {
     const requestUrl = req.url || '/';
@@ -2900,10 +3360,28 @@ async function waitForBackend(timeoutMs = 180_000): Promise<BackendHealthPayload
       throw new Error(buildBackendStartupError(backendExitDetail));
     }
     try {
+      const proofChallenge = LAB_MODE ? crypto.randomBytes(32).toString('hex') : null;
+      const managedBackend = backendProcess;
+      const managedProofSecret = labBackendProofSecret;
+      const managedGenerationId = labBackendSpawnGenerationId;
+      if (LAB_MODE && (
+        !managedBackend
+        || managedBackend.exitCode !== null
+        || !Number.isInteger(managedBackend.pid)
+        || !managedProofSecret
+        || !managedGenerationId
+      )) {
+        throw new Error('lab_backend_managed_process_missing');
+      }
       const payload = await new Promise<BackendHealthPayload>((resolve, reject) => {
-        const req = http.get(`${backendUrl()}/api/v1/system/health`, (res) => {
-          if ((res.statusCode ?? 500) >= 500) {
-            reject(new Error(`status=${res.statusCode}`));
+        const req = http.get(`${backendUrl()}/api/v1/system/health`, {
+          headers: proofChallenge ? { 'X-Yiyu-Lab-Challenge': proofChallenge } : {},
+        }, (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            reject(new Error(LAB_MODE
+              ? `lab_backend_http_status:${res.statusCode ?? 'unknown'}`
+              : `status=${res.statusCode}`));
             return;
           }
           const chunks: Buffer[] = [];
@@ -2917,6 +3395,36 @@ async function waitForBackend(timeoutMs = 180_000): Promise<BackendHealthPayload
                 reject(new Error(`backend_missing_features:${missing.join(',')}`));
                 return;
               }
+              if (LAB_MODE) {
+                const currentManagedBackend = backendProcess;
+                const schemaVersion = Number(payload.backendSchemaVersion || 0);
+                const runtimeOwnsDataDir = typeof payload.dataDir === 'string'
+                  && path.resolve(payload.dataDir) === path.resolve(fixedUserDataPath);
+                const runtimeHasCompatibleSchema = schemaVersion >= REQUIRED_BACKEND_SCHEMA_VERSION;
+                const processStillOwned = currentManagedBackend === managedBackend
+                  && managedBackend?.exitCode === null;
+                const processProofValid = runtimeOwnsDataDir
+                  && runtimeHasCompatibleSchema
+                  && processStillOwned
+                  && backendHealthProvesManagedLabProcess(
+                    payload,
+                    expectedLabBackendAuthority,
+                    {
+                      challenge: proofChallenge ?? '',
+                      spawnGenerationId: managedGenerationId ?? '',
+                      serverPid: managedBackend?.pid ?? 0,
+                      backendPort,
+                      dataDir: String(payload.dataDir ?? ''),
+                      schemaVersion,
+                      requiredFeatures: REQUIRED_BACKEND_FEATURES,
+                      secretHex: managedProofSecret?.toString('hex') ?? '',
+                    },
+                  );
+                if (!processProofValid) {
+                  reject(new Error('lab_backend_listener_proof_mismatch'));
+                  return;
+                }
+              }
               const runtimeWarning = evaluateBackendRuntimeWarning(payload);
               if (runtimeWarning) {
                 logElectronError(`[backend:runtime-warning] ${runtimeWarning}`);
@@ -2928,9 +3436,13 @@ async function waitForBackend(timeoutMs = 180_000): Promise<BackendHealthPayload
           });
         });
         req.on('error', reject);
+        req.setTimeout(1_500, () => req.destroy(new Error('backend_health_timeout')));
       });
       return payload;
-    } catch {
+    } catch (error) {
+      if (LAB_MODE && error instanceof Error && error.message.startsWith('lab_backend_')) {
+        throw error;
+      }
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
@@ -2944,7 +3456,9 @@ async function waitForCloudBackend(timeoutMs = 60000): Promise<void> {
   while (Date.now() - startedAt < timeoutMs) {
     try {
       await new Promise<void>((resolve, reject) => {
-        const req = http.get(`${cloudBackendUrl()}/health`, (res) => {
+        const healthUrl = buildCloudBackendHealthUrl(cloudBackendUrl());
+        const requestGetter = cloudBackendHealthRequestGetter(healthUrl);
+        const req = requestGetter(healthUrl, (res) => {
           if ((res.statusCode ?? 500) < 500) {
             res.resume();
             resolve();
@@ -3039,7 +3553,7 @@ async function createMainWindow(options: { startupGateInfo?: DesktopAppInfo | nu
   }
 
   if (options.startupGateInfo?.startupGateStatus === 'blocked') {
-    const rebuildRepoPath = app.isPackaged
+    const rebuildRepoPath = app.isPackaged || LAB_MODE
       ? null
       : await loadInternalCollabGit()
         .then((collabGit) => collabGit.findSuggestedCollabRepoPath(getCollabSuggestedCandidates()))
@@ -3074,7 +3588,17 @@ async function createMainWindow(options: { startupGateInfo?: DesktopAppInfo | nu
 }
 
 const uiRuntimeAuditMode = Boolean((process.env.YIYU_UI_RUNTIME_AUDIT_OUTPUT || '').trim());
-const gotSingleInstanceLock = uiRuntimeAuditMode ? true : app.requestSingleInstanceLock();
+const allowSecondIsolatedInstanceForTests = (
+  process.env.YIYU_ALLOW_SECOND_ISOLATED_INSTANCE_FOR_TESTS === '1'
+  && Boolean((process.env.YIYU_WORKBENCH_DATA_DIR || '').trim())
+  && Boolean((process.env.YIYU_BACKEND_PORT || '').trim())
+  && Boolean((process.env.YIYU_SECRET_STORE_NAMESPACE || '').trim())
+);
+const gotSingleInstanceLock = (
+  uiRuntimeAuditMode || allowSecondIsolatedInstanceForTests
+)
+  ? true
+  : app.requestSingleInstanceLock();
 appendElectronLaunchLog('INFO', `[app] singleInstanceLock=${gotSingleInstanceLock}`);
 
 if (!gotSingleInstanceLock) {
@@ -3103,19 +3627,62 @@ app.on('second-instance', () => {
 
 app.whenReady().then(async () => {
   appendElectronLaunchLog('INFO', '[app] whenReady entered');
+  // 上次启动遗留的权威原文快照只提供短暂的外部程序读取窗口，不能无限期成为
+  // 撤权后的本地旁路副本。清扫失败不放宽 DQA；后续每次打开前还会再次懒清扫。
+  await cleanupExpiredAuthorityOpenSnapshots(
+    path.join(fixedUserDataPath, 'runtime', 'authority-open-cache'),
+  ).catch((error) => {
+    appendElectronLaunchLog(
+      'ERROR',
+      `[authority-open-cache] startup cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  });
   const reservedPorts = new Set<number>();
-  const reuseExistingBackend = await checkBackendHealthAt(DEFAULT_BACKEND_PORT, REQUIRED_BACKEND_FEATURES);
-  backendPort = reuseExistingBackend ? DEFAULT_BACKEND_PORT : await reservePort(DEFAULT_BACKEND_PORT, reservedPorts);
+  const preferredBackendPort = EXPLICIT_BACKEND_PORT ?? DEFAULT_BACKEND_PORT;
+  // A lab run owns a newly spawned backend process.  A pre-existing listener,
+  // even one serving a healthy Yiyu API, is a hard failure rather than a reuse
+  // candidate because it cannot belong to this one-time execution permit.
+  const reuseExistingBackend = LAB_MODE
+    ? false
+    : await checkBackendHealthAt(preferredBackendPort, REQUIRED_BACKEND_FEATURES);
+  if (EXPLICIT_BACKEND_PORT !== undefined && !reuseExistingBackend && !await isPortAvailable(preferredBackendPort)) {
+    dialog.showErrorBox(
+      '隔离后端端口已被占用',
+      `端口 ${preferredBackendPort} 正被其他数据环境使用。为防止测试误连共享资料，本次启动已停止。`,
+    );
+    requestAppQuit('explicit_backend_port_occupied', 'startup', { port: preferredBackendPort });
+    return;
+  }
+  backendPort = reuseExistingBackend
+    ? preferredBackendPort
+    : EXPLICIT_BACKEND_PORT ?? await reservePort(preferredBackendPort, reservedPorts);
   reservedPorts.add(backendPort);
   const usingRemoteCloudBackend = shouldUseRemoteCloudBackend();
   const usingLocalCloudBackend = shouldUseBundledLocalCloudBackend();
   const configuredRemoteCloudBackendUrl = remoteCloudBackendUrl();
   let reuseExistingCloudBackend = false;
-  if (usingRemoteCloudBackend) {
+  if (LAB_MODE) {
+    logElectronInfo(`[cloud] ${LAB_CLOUD_BACKEND_CONTRACT.mode}; collaboration backend will not be prepared, reused, started, or exposed to renderer`);
+  } else if (usingRemoteCloudBackend) {
     logElectronInfo(`[cloud] using remote collaboration backend ${configuredRemoteCloudBackendUrl}`);
   } else if (usingLocalCloudBackend) {
-    reuseExistingCloudBackend = await checkCloudBackendHealthAt(DEFAULT_CLOUD_BACKEND_PORT);
-    cloudBackendPort = reuseExistingCloudBackend ? DEFAULT_CLOUD_BACKEND_PORT : await reservePort(DEFAULT_CLOUD_BACKEND_PORT, reservedPorts);
+    const preferredCloudBackendPort = EXPLICIT_CLOUD_BACKEND_PORT ?? DEFAULT_CLOUD_BACKEND_PORT;
+    if (EXPLICIT_CLOUD_BACKEND_PORT !== undefined) {
+      if (!await isPortAvailable(preferredCloudBackendPort)) {
+        dialog.showErrorBox(
+          '隔离协作端口已被占用',
+          `端口 ${preferredCloudBackendPort} 正被其他环境使用。为防止测试串库，本次启动已停止。`,
+        );
+        requestAppQuit('explicit_cloud_backend_port_occupied', 'startup', { port: preferredCloudBackendPort });
+        return;
+      }
+      cloudBackendPort = preferredCloudBackendPort;
+    } else {
+      reuseExistingCloudBackend = await checkCloudBackendHealthAt(preferredCloudBackendPort);
+      cloudBackendPort = reuseExistingCloudBackend
+        ? preferredCloudBackendPort
+        : await reservePort(preferredCloudBackendPort, reservedPorts);
+    }
     reservedPorts.add(cloudBackendPort);
   } else {
     logElectronInfo('[cloud] no collaboration backend configured; cloud login/sync will stay disabled until settings are configured');
@@ -3402,6 +3969,7 @@ app.on('before-quit', (event) => {
   stopCloudBackend();
 });
 app.on('will-quit', () => {
+  if (labSupervisorMonitor) clearInterval(labSupervisorMonitor);
   appendElectronLaunchLog('INFO', `[app] will-quit fired quitRequest=${JSON.stringify(lastQuitRequest || { reason: 'unknown_external_or_system' })}`);
 });
 app.on('window-all-closed', () => {
@@ -3411,7 +3979,20 @@ app.on('window-all-closed', () => {
   }
 });
 
-ipcMain.handle('yiyu-workbench:selectFiles', async () => {
+ipcMain.handle('yiyu-workbench:selectFiles', async (event, labUiAction?: {
+  stageId?: unknown;
+  uiActionId?: unknown;
+  expiresAtMs?: unknown;
+}) => {
+  if (LAB_MODE) {
+    if (!loadedLabExecutionPermit) throw new Error('LAB 导入缺少已验证执行许可');
+    if (!labUiAction || typeof labUiAction !== 'object' || Array.isArray(labUiAction)) {
+      throw new Error('LAB 导入必须来自被观察器标记的真实前台点击');
+    }
+    const armed = docqaLabImportSelectionAuthority.consume(event.sender.id, labUiAction);
+    const fixturePath = resolveAuthorizedDocqaLabImportFixture(loadedLabExecutionPermit, armed.stageId);
+    return [fixturePath];
+  }
   const result = await dialog.showOpenDialog({
     title: '选择客户资料文件',
     properties: ['openFile', 'multiSelections'],
@@ -3441,6 +4022,7 @@ function applyMiniBounds(win: BrowserWindow) {
 ipcMain.handle('yiyu-workbench:setUpdateOrgIdentity', async (_event, identity: UpdateOrgIdentity | null) => {
   // renderer 登录拿到 organizationId/organizationSlug 后调用;统一登记到官网中央发布服务。
   try {
+    requireNoLabExternalSideEffect('登记官网更新组织身份');
     await setUpdateOrgIdentity({
       ...(identity || {}),
       cloudBackendUrl: identity?.cloudBackendUrl || cloudBackendUrl(),
@@ -3454,6 +4036,7 @@ ipcMain.handle('yiyu-workbench:setUpdateOrgIdentity', async (_event, identity: U
 ipcMain.handle('yiyu-workbench:setUpdateOrgCode', async (_event, orgCode: string | null) => {
   // 兼容旧 renderer:旧入口仍可传 slug,但内部改走官网中央发布服务。
   try {
+    requireNoLabExternalSideEffect('登记官网更新组织代码');
     await setUpdateOrgCode(orgCode ?? null, cloudBackendUrl());
     return { ok: true };
   } catch (err) {
@@ -3495,6 +4078,7 @@ ipcMain.handle('yiyu-workbench:selectFolder', async () => {
 });
 
 ipcMain.handle('yiyu-workbench:selectCollabRepo', async () => {
+  requireNoLabExternalSideEffect('访问源码协作仓库');
   const collabGit = await loadInternalCollabGit();
   const result = await dialog.showOpenDialog({
     title: '选择源码仓库目录',
@@ -3509,6 +4093,7 @@ ipcMain.handle('yiyu-workbench:selectCollabRepo', async () => {
 });
 
 ipcMain.handle('yiyu-workbench:getCollabRepoStatus', async (_event, repoPath?: string | null) => {
+  requireNoLabExternalSideEffect('读取源码协作仓库状态');
   const collabGit = await loadInternalCollabGit();
   return collabGit.getCollabRepoStatus({
     repoPath,
@@ -3518,6 +4103,7 @@ ipcMain.handle('yiyu-workbench:getCollabRepoStatus', async (_event, repoPath?: s
 });
 
 ipcMain.handle('yiyu-workbench:previewPushToMain', async (_event, repoPath: string) => {
+  requireNoLabExternalSideEffect('预览源码推送');
   await requireActiveMaintenanceMode('预览推送修改');
   const collabGit = await loadInternalCollabGit();
   return collabGit.previewPushToMain({
@@ -3528,18 +4114,21 @@ ipcMain.handle('yiyu-workbench:previewPushToMain', async (_event, repoPath: stri
 });
 
 ipcMain.handle('yiyu-workbench:pushSafelyToMain', async (_event, payload) => {
+  requireNoLabExternalSideEffect('推送源码到 main');
   await requireActiveMaintenanceMode('安全推送 main');
   const collabGit = await loadInternalCollabGit();
   return collabGit.pushSafelyToMain(payload, getCollabSuggestedCandidates(), path.join(app.getPath('userData'), 'app.db'));
 });
 
 ipcMain.handle('yiyu-workbench:publishCollabBranch', async (_event, payload) => {
+  requireNoLabExternalSideEffect('发布协作分支');
   await requireActiveMaintenanceMode('发布协作分支');
   const collabGit = await loadInternalCollabGit();
   return collabGit.publishCollabBranch(payload, getCollabSuggestedCandidates(), path.join(app.getPath('userData'), 'app.db'));
 });
 
 ipcMain.handle('yiyu-workbench:previewPullFromMain', async (_event, repoPath: string, targetCommit?: string | null) => {
+  requireNoLabExternalSideEffect('预览拉取 main');
   await requireActiveMaintenanceMode('预览 main 修改');
   const collabGit = await loadInternalCollabGit();
   return collabGit.previewPullFromMain({
@@ -3551,12 +4140,14 @@ ipcMain.handle('yiyu-workbench:previewPullFromMain', async (_event, repoPath: st
 });
 
 ipcMain.handle('yiyu-workbench:fastForwardMain', async (_event, payload) => {
+  requireNoLabExternalSideEffect('快进接收 main');
   await requireActiveMaintenanceMode('快进接收 main');
   const collabGit = await loadInternalCollabGit();
   return collabGit.fastForwardMain(payload, getCollabSuggestedCandidates(), path.join(app.getPath('userData'), 'app.db'));
 });
 
 ipcMain.handle('yiyu-workbench:startCollabPreview', async (_event, payload) => {
+  requireNoLabExternalSideEffect('启动源码协作预览');
   await requireActiveMaintenanceMode('开启协作预览');
   const collabGit = await loadInternalCollabGit();
   return collabGit.startCollabPreview(
@@ -3568,6 +4159,7 @@ ipcMain.handle('yiyu-workbench:startCollabPreview', async (_event, payload) => {
 });
 
 ipcMain.handle('yiyu-workbench:stopCollabPreview', async (_event, payload) => {
+  requireNoLabExternalSideEffect('停止源码协作预览');
   await requireActiveMaintenanceMode('停止协作预览');
   const collabGit = await loadInternalCollabGit();
   return collabGit.stopCollabPreview(payload, getCollabSuggestedCandidates());
@@ -3589,6 +4181,7 @@ ipcMain.handle('yiyu-workbench:setWorkspaceInteractionState', async (_event, pay
 });
 
 ipcMain.handle('yiyu-workbench:rebuildAndInstallFromRepo', async (_event, repoPath: string) => {
+  requireNoLabExternalSideEffect('从前台触发构建、安装或替换正式应用');
   if (typeof repoPath !== 'string' || repoPath.length === 0) {
     throw new Error('rebuildAndInstallFromRepo: 缺少 repoPath');
   }
@@ -3662,7 +4255,10 @@ ipcMain.handle('yiyu-workbench:quitApp', async () => {
 });
 
 ipcMain.handle('yiyu-workbench:readTextFile', async (_event, targetPath: string) => {
-  const resolvedPath = path.resolve(targetPath);
+  const resolvedPath = await resolveGenericUserFilePath(targetPath, MANAGED_AUTHORITY_FILE_ROOTS);
+  if (!resolvedPath) {
+    throw new Error('该资料属于数据中心受管内容，已禁止按路径读取');
+  }
   const stat = await fs.promises.stat(resolvedPath).catch(() => null);
   if (!stat || !stat.isFile()) {
     throw new Error('文件不存在，无法读取。');
@@ -3680,73 +4276,165 @@ ipcMain.handle('yiyu-workbench:readTextFile', async (_event, targetPath: string)
   return fs.promises.readFile(resolvedPath, 'utf-8');
 });
 
-function inferClientWorkspaceRootFromPath(targetPath: string) {
-  const normalized = path.resolve(targetPath);
-  const parts = normalized.split(path.sep);
-  const index = parts.indexOf('client_workspace');
-  if (index < 0 || parts.length <= index + 1) return null;
-  const root = path.join(path.sep, ...parts.slice(1, index + 2));
-  return fs.existsSync(root) ? root : null;
+if (LAB_MODE) {
+  ipcMain.handle(
+    'yiyu-workbench:armDocqaLabObservation',
+    async (event, request: DocqaLabObservationArmRequest) => {
+      docqaLabImportSelectionAuthority.assertNoLiveArm();
+      if (armedDocqaLabObservation) {
+        if (armedDocqaLabObservation.expiresAtMs > Date.now()) {
+          throw new Error('已有尚未消费的 LAB 原文观察许可，禁止覆盖');
+        }
+        consumedDocqaLabObservationPermits.add(armedDocqaLabObservation.observationPermit);
+        consumedDocqaLabObservationRequestIds.add(armedDocqaLabObservation.observationRequestId);
+        consumedDocqaLabUiActionIds.add(armedDocqaLabObservation.uiActionId);
+        armedDocqaLabObservation = null;
+      }
+      const armed = requireStrictDocqaLabObservationArm(request, event.sender.id);
+      armedDocqaLabObservation = armed;
+      return {
+        contract: DOCQA_LAB_OBSERVATION_CONTRACT,
+        armed: true as const,
+        stageId: armed.stageId,
+        observationRequestId: armed.observationRequestId,
+        expiresAt: armed.expiresAt,
+      };
+    },
+  );
+  ipcMain.handle(
+    'yiyu-workbench:armDocqaLabImportSelection',
+    async (event, request: DocqaLabImportSelectionArmRequest) => {
+      const nowMs = Date.now();
+      if (armedDocqaLabObservation && armedDocqaLabObservation.expiresAtMs <= nowMs) {
+        consumedDocqaLabObservationPermits.add(armedDocqaLabObservation.observationPermit);
+        consumedDocqaLabObservationRequestIds.add(armedDocqaLabObservation.observationRequestId);
+        consumedDocqaLabUiActionIds.add(armedDocqaLabObservation.uiActionId);
+        armedDocqaLabObservation = null;
+      }
+      const armed = docqaLabImportSelectionAuthority.arm(
+        request,
+        event.sender.id,
+        nowMs,
+        Boolean(armedDocqaLabObservation),
+      );
+      return {
+        contract: DOCQA_LAB_IMPORT_SELECTION_CONTRACT,
+        armed: true as const,
+        stageId: armed.stageId,
+        observationRequestId: armed.observationRequestId,
+        expiresAt: armed.expiresAt,
+      };
+    },
+  );
 }
 
-function findSameNamedWorkspaceFile(targetPath: string) {
-  const root = inferClientWorkspaceRootFromPath(targetPath);
-  if (!root) return null;
-  const targetName = path.basename(targetPath);
-  if (!targetName) return null;
-  const stack = [root];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    if (!current) continue;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(current, entry.name);
-      if (entry.isFile() && entry.name === targetName) {
-        return fullPath;
-      }
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      }
-    }
+type ExactFileOpenRequest = import('../shared/types.js').ExactFileOpenRequest;
+ipcMain.handle('yiyu-workbench:openPathWithReceipt', async (event, request: ExactFileOpenRequest) => {
+  const clientId = String(request?.clientId || '').trim();
+  const documentId = String(request?.documentId || '').trim();
+  const purpose = request?.purpose;
+  const answerMessageId = String(request?.answerMessageId || '').trim() || null;
+  const citationId = String(request?.citationId || '').trim() || null;
+  const evidenceId = String(request?.evidenceId || '').trim() || null;
+  const knowledgeDocumentId = String(request?.knowledgeDocumentId || '').trim() || null;
+  const v2DocumentId = String(request?.v2DocumentId || '').trim() || null;
+  if (!clientId || !documentId || !purpose) {
+    throw new Error('资料原文缺少客户、文档或用途编号，已阻止按路径打开');
   }
-  return null;
-}
-
-ipcMain.handle('yiyu-workbench:openPath', async (_event, targetPath: string) => {
-  const message = await shell.openPath(targetPath);
-  if (message === '') {
-    return true;
+  if (purpose === 'citation'
+    && (!answerMessageId || !citationId || !evidenceId || !knowledgeDocumentId || !v2DocumentId)) {
+    throw new Error('引用打开缺少回答、引用、证据切块、知识版本或二代文档稳定编号');
   }
-  const recoveredPath = findSameNamedWorkspaceFile(targetPath);
-  if (recoveredPath && recoveredPath !== targetPath) {
-    const recoveredMessage = await shell.openPath(recoveredPath);
-    if (recoveredMessage === '') {
-      console.warn(`[openPath] recovered stale path=${targetPath} -> ${recoveredPath}`);
-      return true;
-    }
-    console.warn(`[openPath] recovered path failed path=${recoveredPath} message=${recoveredMessage}`);
+  if (purpose === 'citation' && new Set([answerMessageId, citationId, evidenceId]).size !== 3) {
+    throw new Error('回答、引用和证据切块编号不得错槽复用');
   }
-  console.warn(`[openPath] failed path=${targetPath} message=${message}`);
-  return false;
+  if (purpose !== 'citation' && (answerMessageId || citationId)) {
+    throw new Error('非引用用途不得携带回答或引用绑定');
+  }
+  if (purpose !== 'original_open' && purpose !== 'citation') {
+    throw new Error('只读查看入口只接受原件打开或引用证据用途');
+  }
+  const labObservation = LAB_MODE
+    ? consumeArmedDocqaLabObservation(event.sender.id, purpose, request?.labUiActionId)
+    : null;
+  // 引用查看与原件打开是两次不同授权：引用只交付证据片段，明确打开原件才交付原始字节。
+  const representation = purpose === 'citation' ? 'evidence_chunk' as const : 'original_bytes' as const;
+  const params = new URLSearchParams({ purpose, representation });
+  if (answerMessageId) params.set('answerMessageId', answerMessageId);
+  if (citationId) params.set('citationId', citationId);
+  if (evidenceId) params.set('evidenceId', evidenceId);
+  if (Number.isSafeInteger(request.versionNumber) && Number(request.versionNumber) > 0) {
+    params.set('expectedVersionNumber', String(request.versionNumber));
+  }
+  // 主进程只消费服务器在同一读取快照中裁决并捕获的授权内容信封。
+  // 路径、指纹和 renderer 自报回执都不参与授权，也不再使用两张回执夹一次路径读取的伪原子流程。
+  const authorizedContentEndpoint = `/api/v1/clients/${encodeURIComponent(clientId)}/documents/${encodeURIComponent(documentId)}/authorized-content?${params.toString()}`;
+  // 不接收 renderer 自报的 organization/sandbox/actor。该路由必须由本地服务端当前
+  // 活跃工作区和操作者会话裁决；若服务端无法证明范围，回执解析/路由必须失败关闭。
+  const labActionResponse = labObservation
+    ? await requestBackendJsonWithLabObservation<unknown>(
+      authorizedContentEndpoint,
+      labObservation,
+    )
+    : null;
+  const rawEnvelope = labActionResponse
+    ? labActionResponse.payload
+    : await requestBackendJson<unknown>(authorizedContentEndpoint);
+  const envelope = parseAuthorizedContentEnvelope(rawEnvelope, {
+    clientId,
+    documentId,
+    purpose,
+    answerMessageId,
+    citationId,
+    evidenceId,
+    knowledgeDocumentId,
+    v2DocumentId,
+    representation,
+  });
+  const receipt = await openAuthorizedContentSnapshot(
+    envelope,
+    (targetPath) => shell.openPath(targetPath),
+    {
+      immutableCacheRoot: path.join(fixedUserDataPath, 'runtime', 'authority-open-cache'),
+    },
+  );
+  // 快照路径和受管源路径都只属于主进程。即使随后撤权，renderer 也拿不到可供
+  // generic openPath 重放的本地路径；稳定编号和裁决关联字段仍保留给 UI 验证。
+  return {
+    ...receipt,
+    requestedPath: '',
+    openedPath: '',
+    ...(labActionResponse ? {
+      labObservationRequestId: labActionResponse.observationRequestId,
+      labActionResponseSha256: labActionResponse.responseSha256,
+      labActionMethod: labActionResponse.method,
+      labActionCanonicalPath: labActionResponse.canonicalPath,
+      labActionStatus: labActionResponse.status,
+    } : {}),
+  };
 });
+
+ipcMain.handle('yiyu-workbench:openPath', async (_event, targetPath: string) => (
+  openGenericUserFile(
+    targetPath,
+    (resolvedPath) => shell.openPath(resolvedPath),
+    MANAGED_AUTHORITY_FILE_ROOTS,
+  )
+));
 
 // --- File watcher for document edit detection ---
 const activeFileWatchers = new Map<string, { watcher: fs.FSWatcher; debounceTimer: ReturnType<typeof setTimeout> | null }>();
 
 ipcMain.handle('yiyu-workbench:watchFile', async (_event, targetPath: string) => {
-  if (activeFileWatchers.has(targetPath)) return true;
   try {
-    const resolvedPath = path.resolve(targetPath);
+    const resolvedPath = await resolveGenericUserFilePath(targetPath, MANAGED_AUTHORITY_FILE_ROOTS);
+    if (!resolvedPath) return false;
+    if (activeFileWatchers.has(resolvedPath)) return true;
     const stat = await fs.promises.stat(resolvedPath).catch(() => null);
     if (!stat?.isFile()) return false;
     const initialMtime = stat.mtimeMs;
     const watcher = fs.watch(resolvedPath, () => {
-      const entry = activeFileWatchers.get(targetPath);
+      const entry = activeFileWatchers.get(resolvedPath);
       if (!entry) return;
       if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
       entry.debounceTimer = setTimeout(async () => {
@@ -3754,12 +4442,12 @@ ipcMain.handle('yiyu-workbench:watchFile', async (_event, targetPath: string) =>
         if (currentStat && currentStat.mtimeMs !== initialMtime) {
           const win = BrowserWindow.getAllWindows()[0];
           if (win) {
-            win.webContents.send('yiyu-workbench:fileChanged', targetPath);
+            win.webContents.send('yiyu-workbench:fileChanged', resolvedPath);
           }
         }
       }, 1500);
     });
-    activeFileWatchers.set(targetPath, { watcher, debounceTimer: null });
+    activeFileWatchers.set(resolvedPath, { watcher, debounceTimer: null });
     return true;
   } catch {
     return false;
@@ -3767,11 +4455,13 @@ ipcMain.handle('yiyu-workbench:watchFile', async (_event, targetPath: string) =>
 });
 
 ipcMain.handle('yiyu-workbench:unwatchFile', async (_event, targetPath: string) => {
-  const entry = activeFileWatchers.get(targetPath);
+  const resolvedPath = await resolveGenericUserFilePath(targetPath, MANAGED_AUTHORITY_FILE_ROOTS);
+  if (!resolvedPath) return false;
+  const entry = activeFileWatchers.get(resolvedPath);
   if (entry) {
     if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
     entry.watcher.close();
-    activeFileWatchers.delete(targetPath);
+    activeFileWatchers.delete(resolvedPath);
   }
   return true;
 });
@@ -3802,24 +4492,32 @@ ipcMain.handle('yiyu-workbench:openExternalUrl', async (_event, targetUrl: strin
 });
 
 ipcMain.handle('yiyu-workbench:revealInFinder', async (_event, targetPath: string) => {
-  shell.showItemInFolder(targetPath);
+  const resolvedPath = await resolveGenericUserFilePath(targetPath, MANAGED_AUTHORITY_FILE_ROOTS);
+  if (!resolvedPath) return false;
+  shell.showItemInFolder(resolvedPath);
   return true;
 });
 
 ipcMain.handle('yiyu-workbench:saveFileAs', async (_event, sourcePath: string, suggestedName?: string) => {
-  const resolvedSourcePath = path.resolve(sourcePath);
+  await cleanupExpiredExportStaging().catch(() => undefined);
+  const resolvedSourcePath = await resolveGenericUserFilePath(sourcePath, MANAGED_AUTHORITY_FILE_ROOTS);
+  if (!resolvedSourcePath) return null;
   const sourceStat = await fs.promises.stat(resolvedSourcePath).catch(() => null);
   if (!sourceStat?.isFile()) return null;
 
-  const { canceled, filePath } = await dialog.showSaveDialog({
-    title: '另存为',
-    defaultPath: path.join(app.getPath('documents'), suggestedName || path.basename(resolvedSourcePath)),
-    buttonLabel: '保存',
-  });
-  if (canceled || !filePath) return null;
+  try {
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      title: '另存为',
+      defaultPath: path.join(app.getPath('documents'), suggestedName || path.basename(resolvedSourcePath)),
+      buttonLabel: '保存',
+    });
+    if (canceled || !filePath) return null;
 
-  await fs.promises.copyFile(resolvedSourcePath, filePath);
-  return filePath;
+    await fs.promises.copyFile(resolvedSourcePath, filePath);
+    return filePath;
+  } finally {
+    await cleanupOwnedExportStagingSource(resolvedSourcePath).catch(() => undefined);
+  }
 });
 
 const SAFE_RECORDING_EXTENSIONS = new Set(['webm', 'wav', 'mp3', 'm4a', 'mp4', 'ogg', 'opus', 'flac']);

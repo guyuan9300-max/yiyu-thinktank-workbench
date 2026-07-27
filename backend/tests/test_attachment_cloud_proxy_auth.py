@@ -2,25 +2,77 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 import app.main as app_main  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.services.growth_engine import (  # noqa: E402
+    _count_source_events,
+    _fetch_document_evidence,
+)
+from app.services.local_memory import save_pending_quotes  # noqa: E402
 from app.services.sandbox_registry import (  # noqa: E402
     DEFAULT_LOCAL_SANDBOX_ID,
     activate_sandbox,
     ensure_organization_sandbox_for_session,
     set_active_sandbox_setting,
 )
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 CLOUD_API_URL = "https://cloud.example.test"
 CLOUD_TOKEN = "cloud-token-not-for-urls"
+CLOUD_API_BASE_PATH_URL = "https://yiyu.love/desktop-cloud-api"
+
+
+def test_report_attachment_download_url_keeps_cloud_base_path() -> None:
+    assert app_main._resolve_cloud_attachment_download_url(
+        CLOUD_API_BASE_PATH_URL,
+        "/api/public/task-attachments/attachment-safe?download=1",
+    ) == (
+        "https://yiyu.love/desktop-cloud-api/api/public/"
+        "task-attachments/attachment-safe?download=1"
+    )
+    assert app_main._resolve_cloud_attachment_download_url(
+        CLOUD_API_BASE_PATH_URL,
+        "https://yiyu.love/desktop-cloud-api/api/public/task-attachments/attachment-safe",
+    ) == (
+        "https://yiyu.love/desktop-cloud-api/api/public/"
+        "task-attachments/attachment-safe"
+    )
+
+
+@pytest.mark.parametrize(
+    "download_url",
+    [
+        "https://yiyu.love/api/public/task-attachments/outside-prefix",
+        "/../outside-prefix",
+        "/./outside-prefix",
+        "/%2e%2e/outside-prefix",
+        "/%252e%252e/outside-prefix",
+        "/%2Foutside-prefix",
+        "/%252Foutside-prefix",
+        "/%5Coutside-prefix",
+        "/%255Coutside-prefix",
+        "/api//outside-prefix",
+        "https://yiyu.love/desktop-cloud-api/%2e%2e/outside-prefix",
+        "https://yiyu.love/desktop-cloud-api/%252Foutside-prefix",
+    ],
+)
+def test_report_attachment_download_url_rejects_prefix_escape(
+    download_url: str,
+) -> None:
+    assert app_main._resolve_cloud_attachment_download_url(
+        CLOUD_API_BASE_PATH_URL,
+        download_url,
+    ) is None
 
 
 class FakeResponse:
@@ -94,32 +146,12 @@ def _create_workspace(client: TestClient, name: str) -> str:
     )
     assert response.status_code == 200, response.text
     sandbox_id = str(response.json()["activeSandboxId"])
-    # Organization workspaces used by cloud-proxy tests must carry the same
-    # identity contract as a real post-login workspace.  A bare token on an
-    # organization-less sandbox is intentionally rejected by the production
-    # fail-closed session guard.
-    state = client.app.state.app_state
     organization_id = f"org_{name.replace('-', '_')}"
-    state.db.execute(
-        "UPDATE sandboxes SET organization_id = ? WHERE id = ?",
-        (organization_id, sandbox_id),
-    )
-    set_active_sandbox_setting(
-        state.db,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": f"user_{organization_id}",
-                "organizationId": organization_id,
-                "organizationName": f"测试组织 {organization_id}",
-                "email": f"{organization_id}@example.test",
-                "fullName": f"用户 {organization_id}",
-                "primaryRole": "employee",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id=organization_id,
+        online=False,
     )
     return sandbox_id
 
@@ -166,22 +198,14 @@ def _activate_organization_workspace(
         organization_id=organization_id,
         organization_name=f"测试组织 {organization_id}",
         cloud_api_url=cloud_api_url,
+        cloud_instance_id=f"cli_{organization_id}",
     )
-    session_user = {
-        "id": f"user_{organization_id}",
-        "organizationId": organization_id,
-        "organizationName": f"测试组织 {organization_id}",
-        "email": f"{organization_id}@example.test",
-        "fullName": f"用户 {organization_id}",
-        "primaryRole": "employee",
-        "accountStatus": "approved",
-        "membershipStatus": "approved",
-    }
-    set_active_sandbox_setting(state.db, "cloud_access_token", f"token_{organization_id}")
-    set_active_sandbox_setting(
-        state.db,
-        "cloud_session_user",
-        json.dumps(session_user, ensure_ascii=False),
+    bind_verified_organization_identity(
+        client,
+        workspace.id,
+        organization_id=organization_id,
+        organization_name=f"测试组织 {organization_id}",
+        cloud_instance_id=f"cli_{organization_id}",
     )
     return workspace.id
 
@@ -303,6 +327,28 @@ def test_attachment_cloud_proxies_without_token_make_no_request(tmp_path: Path, 
     assert text.status_code == 404
     assert ocr.status_code == 200
     assert ocr.json()["unsupported"] is True
+    assert calls == []
+
+
+def test_legacy_public_http_workspace_never_sends_scoped_credentials(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(tmp_path / "data")
+    calls: list[str] = []
+
+    def forbidden_request(method: str, url: str, **kwargs):
+        calls.append(url)
+        return FakeResponse(payload={"eventLine": {}, "attachments": [], "tasks": [], "activities": []})
+
+    monkeypatch.setattr(app_main.httpx, "request", forbidden_request)
+    with TestClient(app) as client:
+        sandbox_id = _activate_organization_workspace(
+            client,
+            organization_id="org_legacy_public_http",
+            cloud_api_url="http://203.0.113.42",
+        )
+        _seed_event_line(client, "event_line_legacy_public_http", sandbox_id)
+        response = client.get("/api/v1/event-lines/event_line_legacy_public_http/report-snapshot")
+
+    assert response.status_code in {401, 503}
     assert calls == []
 
 
@@ -633,7 +679,19 @@ def test_report_snapshot_attachment_id_collision_cannot_leak_or_overwrite_foreig
         assert str(preserved["document_id"]) == "report_collision_document_a"
 
 
-def test_report_snapshot_rejects_cross_origin_attachment_download(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "download_url",
+    [
+        "http://127.0.0.1:8000/private-data",
+        "https://report-origin-guard.example.test/private-data",
+        "/../private-data",
+    ],
+)
+def test_report_snapshot_rejects_untrusted_attachment_download(
+    tmp_path: Path,
+    monkeypatch,
+    download_url: str,
+) -> None:
     app = create_app(tmp_path / "data")
     snapshot_payload: dict = {}
     download_calls: list[str] = []
@@ -660,6 +718,13 @@ def test_report_snapshot_rejects_cross_origin_attachment_download(tmp_path: Path
         )
         assert event_response.status_code == 200, event_response.text
         event_line_id = str(event_response.json()["id"])
+        scoped_cloud_url = "https://report-origin-guard.example.test/desktop-cloud-api"
+        client.app.state.app_state.cloud_api_url = scoped_cloud_url
+        set_active_sandbox_setting(
+            client.app.state.app_state.db,
+            "cloud_api_url",
+            scoped_cloud_url,
+        )
         _configure_cloud(client, CLOUD_TOKEN)
         snapshot_payload.update(
             {
@@ -674,7 +739,7 @@ def test_report_snapshot_rejects_cross_origin_attachment_download(tmp_path: Path
                         "id": "cross_origin_report_attachment",
                         "sourceKind": "event_line_attachment",
                         "title": "private.txt",
-                        "downloadUrl": "http://127.0.0.1:8000/private-data",
+                        "downloadUrl": download_url,
                     }
                 ],
                 "tasks": [],
@@ -731,6 +796,15 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
         assert event_response.status_code == 200, event_response.text
         event_line_id = str(event_response.json()["id"])
         _configure_cloud(client, CLOUD_TOKEN)
+        scoped_cloud_url = (
+            "https://report-origin-success.example.test/desktop-cloud-api"
+        )
+        client.app.state.app_state.cloud_api_url = scoped_cloud_url
+        set_active_sandbox_setting(
+            client.app.state.app_state.db,
+            "cloud_api_url",
+            scoped_cloud_url,
+        )
         snapshot_payload.update(
             {
                 "eventLine": {
@@ -746,8 +820,8 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
                         "title": "evidence.txt",
                         "kind": "txt",
                         "downloadUrl": (
-                            "https://report-origin-success.example.test/api/public/"
-                            "task-attachments/same_origin_report_attachment"
+                            "/api/public/task-attachments/"
+                            "same_origin_report_attachment"
                         ),
                     }
                 ],
@@ -762,7 +836,10 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
         assert response.status_code == 200, response.text
         assert len(download_calls) == 1
         download_url, download_kwargs = download_calls[0]
-        assert download_url.startswith("https://report-origin-success.example.test/")
+        assert download_url == (
+            "https://report-origin-success.example.test/desktop-cloud-api/api/public/"
+            "task-attachments/same_origin_report_attachment"
+        )
         assert download_kwargs["headers"] == {"Authorization": f"Bearer {CLOUD_TOKEN}"}
         assert download_kwargs["follow_redirects"] is False
         attachment = response.json()["attachments"][0]
@@ -1059,6 +1136,7 @@ def test_cloud_event_detail_does_not_merge_foreign_same_id_attachment(
                     "name": "B 组织事件线",
                     "kind": "project_line",
                     "status": "active",
+                    "visibilityScope": "project_public",
                     "organizationId": "org_attachment_b",
                     "createdAt": "2026-07-11T10:00:00",
                     "updatedAt": "2026-07-11T10:00:00",
@@ -1539,6 +1617,374 @@ def test_attachment_delete_does_not_blind_delete_other_table_collision(
     assert str(foreign_attachment["title"]) == "A 组织不可删除附件.txt"
 
 
+def test_attachment_delete_sync_knowledge_uses_recoverable_source_lifecycle(
+    tmp_path: Path,
+) -> None:
+    app = create_app(tmp_path / "data")
+
+    with TestClient(app) as client:
+        client_id, task_id = _create_client_and_task(client, "lifecycle-delete")
+        upload = client.post(
+            f"/api/v1/tasks/{task_id}/attachments",
+            data={"clientId": client_id, "taskTitle": "附件生命周期测试"},
+            files={
+                "file": (
+                    "attachment-lifecycle.txt",
+                    b"RUN004 attachment lifecycle evidence",
+                    "text/plain",
+                )
+            },
+        )
+        assert upload.status_code == 200, upload.text
+        attachment = next(
+            item
+            for item in upload.json()["attachments"]
+            if item["title"] == "attachment-lifecycle.txt"
+        )
+        attachment_id = str(attachment["id"])
+        document_id = str(attachment["documentId"])
+        state = client.app.state.app_state
+        state.db.execute(
+            """
+            UPDATE v2_documents
+            SET owner_user_id = 'attachment_lifecycle_user',
+                visible_category = '用户资料'
+            WHERE document_id = ?
+            """,
+            (document_id,),
+        )
+        active_contributions = _count_source_events(
+            state.db,
+            "attachment_lifecycle_user",
+            sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+        )
+        assert active_contributions["document_owned"].count == 1
+        assert len(
+            _fetch_document_evidence(
+                state.db,
+                "attachment_lifecycle_user",
+                sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+            )
+        ) == 1
+        before_document = state.db.fetchone(
+            "SELECT path, lifecycle_status, is_searchable FROM documents WHERE id = ?",
+            (document_id,),
+        )
+        assert before_document is not None
+        original_path = Path(str(before_document["path"]))
+        assert original_path.exists()
+        linked_quote_text = "附件生命周期必须使用稳定文档编号关闭全部派生投影。"
+        assert save_pending_quotes(
+            state.db,
+            [{"text": linked_quote_text, "source": "attachment-lifecycle.txt"}],
+            user_id="attachment_lifecycle_user",
+            user_name="附件生命周期测试人",
+            author_display_name="附件生命周期测试人",
+            exp_wall_source_type="document",
+            exp_wall_source_object_id=document_id,
+            sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+        ) == 1
+        linked_signal = state.db.fetchone(
+            """
+            SELECT id, source_id, context_json
+            FROM growth_signal_events
+            WHERE raw_text = ?
+            """,
+            (linked_quote_text,),
+        )
+        assert linked_signal is not None
+        assert str(linked_signal["source_id"]) == document_id
+        assert json.loads(str(linked_signal["context_json"]))["sourceObjectId"] == document_id
+
+        # Pre-fix rows used a filename as signal identity and left the wall
+        # source object blank.  Revoke must repair this legacy projection too.
+        legacy_signal_id = "legacy_attachment_quote_signal"
+        legacy_quote_id = "legacy_attachment_wall_quote"
+        legacy_quote_text = "旧附件金句也必须由统一来源生命周期回收。"
+        timestamp = "2026-07-11T10:00:00"
+        state.db.execute(
+            """
+            INSERT INTO growth_signal_events(
+                id, sandbox_id, user_id, user_name, source_type, source_id,
+                raw_text, context_json, dedupe_key, created_at
+            ) VALUES(
+                ?, ?, 'attachment_legacy_user', '旧附件测试人',
+                'review_insight_pending', 'attachment-lifecycle.txt',
+                ?, '{}', 'legacy_attachment_quote_dedupe', ?
+            )
+            """,
+            (
+                legacy_signal_id,
+                DEFAULT_LOCAL_SANDBOX_ID,
+                legacy_quote_text,
+                timestamp,
+            ),
+        )
+        state.db.execute(
+            """
+            INSERT INTO growth_capture_states(
+                id, user_id, signal_id, status, reason, created_at, updated_at
+            ) VALUES(
+                'legacy_attachment_quote_capture', 'attachment_legacy_user',
+                ?, 'open', 'legacy attachment extraction', ?, ?
+            )
+            """,
+            (legacy_signal_id, timestamp, timestamp),
+        )
+        state.db.execute(
+            """
+            INSERT INTO exp_wall_quotes(
+                id, sandbox_id, author_user_id, author_display_name,
+                quote_text, source_excerpt, source_type, source_object_id,
+                category, status, extracted_at, created_at, updated_at
+            ) VALUES(
+                ?, ?, 'attachment_legacy_user', '旧附件测试人',
+                ?, 'attachment-lifecycle.txt', 'client_analysis', '',
+                '方法论', 'active', ?, ?, ?
+            )
+            """,
+            (
+                legacy_quote_id,
+                DEFAULT_LOCAL_SANDBOX_ID,
+                legacy_quote_text,
+                timestamp,
+                timestamp,
+                timestamp,
+            ),
+        )
+
+        response = client.delete(
+            f"/api/v1/tasks/{task_id}/attachments/{attachment_id}",
+            params={"syncKnowledge": "true"},
+        )
+        assert response.status_code == 200, response.text
+        receipt = response.json()
+        assert receipt["deleted"] is True
+        assert receipt["knowledgeDeleted"] is True
+        assert receipt["lifecycleState"] == "completed"
+        assert receipt["retentionUntil"]
+        assert receipt["knowledgeRetainedReason"] is None
+
+        assert state.db.fetchone(
+            "SELECT id FROM task_attachments WHERE id = ?",
+            (attachment_id,),
+        ) is None
+        document = state.db.fetchone(
+            "SELECT lifecycle_status, is_searchable FROM documents WHERE id = ?",
+            (document_id,),
+        )
+        v2_document = state.db.fetchone(
+            "SELECT lifecycle_status, is_searchable FROM v2_documents WHERE document_id = ?",
+            (document_id,),
+        )
+        assert document is not None
+        assert dict(document) == {"lifecycle_status": "revoked", "is_searchable": 0}
+        assert v2_document is not None
+        assert dict(v2_document) == {"lifecycle_status": "revoked", "is_searchable": 0}
+        assert not original_path.exists()
+        assert "document_owned" not in _count_source_events(
+            state.db,
+            "attachment_lifecycle_user",
+            sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+        )
+        assert _fetch_document_evidence(
+            state.db,
+            "attachment_lifecycle_user",
+            sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+        ) == []
+        assert response.json()["growthProjection"] == {
+            "signals": 2,
+            "captures": 2,
+            "quotes": 2,
+        }
+        projected_quotes = state.db.fetchall(
+            """
+            SELECT quote_text, source_type, source_object_id, status,
+                   deleted_by_user_id
+            FROM exp_wall_quotes
+            WHERE quote_text IN (?, ?)
+            ORDER BY quote_text
+            """,
+            (linked_quote_text, legacy_quote_text),
+        )
+        assert len(projected_quotes) == 2
+        assert all(str(row["source_type"]) == "document" for row in projected_quotes)
+        assert all(str(row["source_object_id"]) == document_id for row in projected_quotes)
+        assert all(str(row["status"]) == "deleted" for row in projected_quotes)
+        assert all(
+            str(row["deleted_by_user_id"]) == "system:source_lifecycle"
+            for row in projected_quotes
+        )
+        projected_captures = state.db.fetchall(
+            """
+            SELECT status, reason
+            FROM growth_capture_states
+            WHERE signal_id IN (?, ?)
+            """,
+            (str(linked_signal["id"]), legacy_signal_id),
+        )
+        assert len(projected_captures) == 2
+        assert all(str(row["status"]) == "dismissed" for row in projected_captures)
+        assert all(
+            str(row["reason"]) == f"source_lifecycle_revoked:{document_id}"
+            for row in projected_captures
+        )
+
+        recoverable = client.get(
+            f"/api/v1/clients/{client_id}/documents/recoverable"
+        )
+        assert recoverable.status_code == 200, recoverable.text
+        recovery_item = next(
+            item
+            for item in recoverable.json()["items"]
+            if item["documentId"] == document_id
+        )
+        restore = client.post(
+            f"/api/v1/clients/{client_id}/documents/{document_id}/restore",
+            json={"revokeCommandId": recovery_item["revokeCommandId"]},
+        )
+        assert restore.status_code == 200, restore.text
+        assert restore.json()["growthProjection"] == {
+            "signals": 2,
+            "captures": 2,
+            "quotes": 2,
+        }
+        assert original_path.exists()
+        restored_contributions = _count_source_events(
+            state.db,
+            "attachment_lifecycle_user",
+            sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+        )
+        assert restored_contributions["document_owned"].count == 1
+        assert len(
+            _fetch_document_evidence(
+                state.db,
+                "attachment_lifecycle_user",
+                sandbox_id=DEFAULT_LOCAL_SANDBOX_ID,
+            )
+        ) == 1
+        restored_quotes = state.db.fetchall(
+            """
+            SELECT status, deleted_by_user_id, deleted_at
+            FROM exp_wall_quotes
+            WHERE quote_text IN (?, ?)
+            """,
+            (linked_quote_text, legacy_quote_text),
+        )
+        assert len(restored_quotes) == 2
+        assert all(str(row["status"]) == "active" for row in restored_quotes)
+        assert all(row["deleted_by_user_id"] is None for row in restored_quotes)
+        restored_captures = state.db.fetchall(
+            """
+            SELECT status, reason
+            FROM growth_capture_states
+            WHERE signal_id IN (?, ?)
+            """,
+            (str(linked_signal["id"]), legacy_signal_id),
+        )
+        assert len(restored_captures) == 2
+        assert all(str(row["status"]) == "open" for row in restored_captures)
+        assert all(str(row["reason"]) == "" for row in restored_captures)
+
+
+def test_attachment_delete_retains_shared_document_until_last_reference(
+    tmp_path: Path,
+) -> None:
+    app = create_app(tmp_path / "data")
+
+    with TestClient(app) as client:
+        client_id, first_task_id = _create_client_and_task(client, "shared-first")
+        second_task_response = client.post(
+            "/api/v1/tasks",
+            json={
+                "title": "附件沙箱任务 shared-second",
+                "desc": "attachment scope test",
+                "priority": "normal",
+                "listId": "",
+                "clientId": client_id,
+                "sourceType": "manual",
+            },
+        )
+        assert second_task_response.status_code == 200, second_task_response.text
+        second_task_id = str(second_task_response.json()["id"])
+        upload = client.post(
+            f"/api/v1/tasks/{first_task_id}/attachments",
+            data={"clientId": client_id, "taskTitle": "共享附件测试"},
+            files={
+                "file": (
+                    "shared-attachment.txt",
+                    b"RUN004 shared attachment evidence",
+                    "text/plain",
+                )
+            },
+        )
+        assert upload.status_code == 200, upload.text
+        first_attachment = next(
+            item
+            for item in upload.json()["attachments"]
+            if item["title"] == "shared-attachment.txt"
+        )
+        first_attachment_id = str(first_attachment["id"])
+        document_id = str(first_attachment["documentId"])
+        state = client.app.state.app_state
+        first_row = state.db.fetchone(
+            "SELECT * FROM task_attachments WHERE id = ?",
+            (first_attachment_id,),
+        )
+        assert first_row is not None
+        second_attachment_id = "shared_attachment_second_reference"
+        state.db.execute(
+            """
+            INSERT INTO task_attachments(
+                id, task_id, client_id, event_line_id, document_id,
+                title, path, kind, source, size_bytes, created_at
+            ) VALUES(?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                second_attachment_id,
+                second_task_id,
+                client_id,
+                document_id,
+                str(first_row["title"]),
+                str(first_row["path"]),
+                str(first_row["kind"]),
+                str(first_row["source"]),
+                int(first_row["size_bytes"] or 0),
+                str(first_row["created_at"]),
+            ),
+        )
+
+        first_delete = client.delete(
+            f"/api/v1/tasks/{first_task_id}/attachments/{first_attachment_id}",
+            params={"syncKnowledge": "true"},
+        )
+        assert first_delete.status_code == 200, first_delete.text
+        assert first_delete.json()["knowledgeDeleted"] is False
+        assert (
+            first_delete.json()["knowledgeRetainedReason"]
+            == "document_has_other_attachment_references"
+        )
+        active_document = state.db.fetchone(
+            "SELECT lifecycle_status, is_searchable FROM documents WHERE id = ?",
+            (document_id,),
+        )
+        assert active_document is not None
+        assert dict(active_document) == {"lifecycle_status": "active", "is_searchable": 1}
+
+        last_delete = client.delete(
+            f"/api/v1/tasks/{second_task_id}/attachments/{second_attachment_id}",
+            params={"syncKnowledge": "true"},
+        )
+        assert last_delete.status_code == 200, last_delete.text
+        assert last_delete.json()["knowledgeDeleted"] is True
+        revoked_document = state.db.fetchone(
+            "SELECT lifecycle_status, is_searchable FROM documents WHERE id = ?",
+            (document_id,),
+        )
+        assert revoked_document is not None
+        assert dict(revoked_document) == {"lifecycle_status": "revoked", "is_searchable": 0}
+
+
 def test_word_export_attachment_fetches_forward_bearer_header(tmp_path: Path, monkeypatch) -> None:
     app = create_app(tmp_path / "data")
     calls: list[tuple[str, dict]] = []
@@ -1605,3 +2051,134 @@ def test_word_export_without_token_makes_no_attachment_request(tmp_path: Path, m
 
     assert response.status_code == 200, response.text
     assert calls == []
+
+
+def test_word_export_writes_unique_scoped_receipts_and_authoritative_title(
+    tmp_path: Path,
+) -> None:
+    app = create_app(tmp_path / "data")
+    staging_paths: list[Path] = []
+    try:
+        with TestClient(app) as client:
+            _configure_cloud(client, "")
+            _seed_event_line(client, "event_line_word_receipt")
+            _seed_event_attachment(
+                client,
+                "attachment_image_auth",
+                "event_line_word_receipt",
+            )
+            _seed_event_attachment(
+                client,
+                "attachment_doc_auth",
+                "event_line_word_receipt",
+            )
+            draft = _word_export_draft()
+            draft["eventLineName"] = "伪造的事件线标题"
+
+            first = client.post(
+                "/api/v1/event-lines/event_line_word_receipt/export-word",
+                json=draft,
+            )
+            second = client.post(
+                "/api/v1/event-lines/event_line_word_receipt/export-word",
+                json=draft,
+            )
+
+            assert first.status_code == 200, first.text
+            assert second.status_code == 200, second.text
+            first_receipt = first.json()
+            second_receipt = second.json()
+            assert first_receipt["exportReceiptId"].startswith("elx_")
+            assert second_receipt["exportReceiptId"].startswith("elx_")
+            assert first_receipt["exportReceiptId"] != second_receipt["exportReceiptId"]
+            assert first_receipt["filePath"] != second_receipt["filePath"]
+            assert first_receipt["fileName"].startswith("附件鉴权导出测试_汇报")
+            assert "伪造" not in first_receipt["fileName"]
+            staging_paths.extend(
+                [Path(first_receipt["filePath"]), Path(second_receipt["filePath"])]
+            )
+            for receipt in (first_receipt, second_receipt):
+                staged_bytes = Path(receipt["filePath"]).read_bytes()
+                assert hashlib.sha256(staged_bytes).hexdigest() == receipt["outputSha256"]
+                assert receipt["eventLineId"] == "event_line_word_receipt"
+                assert receipt["eventLineVersion"] == "2026-07-11T10:00:00"
+                assert receipt["sandboxId"] == DEFAULT_LOCAL_SANDBOX_ID
+
+            rows = client.app.state.app_state.db.fetchall(
+                """
+                SELECT id, event_line_id, source_type, source_id, metadata_json
+                FROM event_line_activities
+                WHERE event_line_id = ? AND source_type = 'export'
+                ORDER BY created_at, id
+                """,
+                ("event_line_word_receipt",),
+            )
+            assert len(rows) == 2
+            assert {str(row["id"]) for row in rows} == {
+                first_receipt["exportReceiptId"],
+                second_receipt["exportReceiptId"],
+            }
+            for row in rows:
+                metadata = json.loads(str(row["metadata_json"]))
+                receipt = (
+                    first_receipt
+                    if metadata["exportReceiptId"] == first_receipt["exportReceiptId"]
+                    else second_receipt
+                )
+                assert metadata["contract"] == "yiyu.event-line-export-receipt.v1"
+                assert metadata["eventLineId"] == "event_line_word_receipt"
+                assert metadata["inputSha256"] == receipt["inputSha256"]
+                assert metadata["outputSha256"] == receipt["outputSha256"]
+                durable_path = client.app.state.app_state.data_dir / metadata["artifactPath"]
+                assert durable_path.is_file()
+                assert hashlib.sha256(durable_path.read_bytes()).hexdigest() == metadata["outputSha256"]
+    finally:
+        for staging_path in staging_paths:
+            shutil.rmtree(staging_path.parent, ignore_errors=True)
+
+
+def test_word_export_rejects_attachment_from_another_event_line_without_artifact(
+    tmp_path: Path,
+) -> None:
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        _configure_cloud(client, "")
+        _seed_event_line(client, "event_line_word_target")
+        _seed_event_line(client, "event_line_word_foreign")
+        _seed_event_attachment(
+            client,
+            "attachment_foreign_event_line",
+            "event_line_word_foreign",
+        )
+        draft = _word_export_draft()
+        draft["attachments"] = [
+            {
+                "id": "attachment_foreign_event_line",
+                "taskId": "task_auth",
+                "title": "foreign.docx",
+                "mimeType": (
+                    "application/vnd.openxmlformats-officedocument."
+                    "wordprocessingml.document"
+                ),
+                "sizeBytes": 32,
+                "downloadUrl": (
+                    "/api/public/task-attachments/attachment_foreign_event_line"
+                ),
+            }
+        ]
+
+        response = client.post(
+            "/api/v1/event-lines/event_line_word_target/export-word",
+            json=draft,
+        )
+        export_count = client.app.state.app_state.db.scalar(
+            """
+            SELECT COUNT(*)
+            FROM event_line_activities
+            WHERE event_line_id = ? AND source_type = 'export'
+            """,
+            ("event_line_word_target",),
+        )
+
+    assert response.status_code == 404, response.text
+    assert int(export_count or 0) == 0

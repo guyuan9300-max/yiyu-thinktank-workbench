@@ -19,6 +19,7 @@ from typing import Any
 
 __all__ = [
     "ensure_schema",
+    "require_schema",
     "list_modules",
     "get_module",
     "create_module",
@@ -67,6 +68,17 @@ def ensure_schema(db: sqlite3.Connection) -> None:
         """
     )
     db.commit()
+
+
+def require_schema(db: sqlite3.Connection) -> None:
+    """只读校验软件模块 DNA 结构；业务入口不得现场建表."""
+
+    from app.services.runtime_schema_contracts import (
+        MODULE_DNA_SCHEMA,
+        require_runtime_schema_contract,
+    )
+
+    require_runtime_schema_contract(db, MODULE_DNA_SCHEMA)
 
 
 # --- 模块定义 (壳) CRUD ---

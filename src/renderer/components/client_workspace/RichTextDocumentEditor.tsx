@@ -141,7 +141,7 @@ export type RichTextDocumentEditorProps = {
 export type RichTextDocumentEditorWorkingDoc = {
   documentId: string;
   title: string;
-  status: 'queued' | 'processing' | 'ready' | 'partial_ready' | 'failed';
+  status: 'queued' | 'processing' | 'pending_authorization' | 'ready' | 'partial_ready' | 'failed';
 };
 
 // P12：字号 + 主题 内置 state（不污染 App.tsx）
@@ -279,6 +279,7 @@ const AI_ACTION_LABELS: Record<DocumentAiAction, string> = {
   extract: '提取要点',
   translate: '翻译',
   style_distilled: '切换语言风格',
+  task_format: '智能生成任务',
   // P13b/c：资料增强类 op 人话名（UI 暴露见 P13c 改版）
   insert_from_materials: '从资料生成此处',
   rewrite_by_strategy: '按战略方向重写',
@@ -922,6 +923,8 @@ function AiPromptPanel({
             {workingDocuments.map((doc) => {
               const tone = doc.status === 'failed'
                 ? 'border-rose-200 bg-rose-50 text-rose-700'
+                : doc.status === 'pending_authorization'
+                  ? 'border-amber-200 bg-amber-50 text-amber-700'
                 : doc.status === 'ready' || doc.status === 'partial_ready'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
                   : 'border-blue-200 bg-blue-50 text-blue-700';

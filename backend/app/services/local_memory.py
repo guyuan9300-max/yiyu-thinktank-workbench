@@ -1,19 +1,29 @@
-"""
-Local project memory system — file-based memory for AI context.
+"""本地项目记忆：故事/延伸层的文件投影，不是客观事实权威。
 
-Structure:
+这一层把已经允许使用的项目背景、事件线、周复盘整理成 Markdown，供大模型快速读取，
+相当于“高速公路服务区里的背景手册”。文件可以被 AI 合并、概括和交叉联想，因此适合
+帮助生成内容，却不能单独证明一个事实，也不能覆盖数据库中的来源撤销或权限变化。
+
+目录结构：
     {data_dir}/memory/
-    ├── org_memory.md                   # Organization-level memory index
+    ├── org_memory.md                   # 组织级派生索引
     ├── projects/
     │   ├── {client_id}/
-    │   │   ├── project_memory.md       # Project-level memory (key insights, decisions, risks)
+    │   │   ├── project_memory.md       # 项目背景、判断、风险的派生投影
     │   │   └── event_lines/
-    │   │       └── {eline_id}.md       # Event line memory (timeline, blockers, decisions)
+    │   │       └── {eline_id}.md       # 事件线的时间脉络投影
     │   └── ...
     └── weekly/
-        └── 2026-W14.md                # Weekly snapshot
+        └── 2026-W14.md                # 周期性派生快照
 
-Each .md file has YAML frontmatter with metadata for future cloud sync.
+维护合同：
+1. 稳定客户/事件线编号决定文件归属，显示名称不能充当身份；
+2. 生成前仍须由调用方重新验证沙箱、组织、查看者和上游来源；
+3. ``run_dream_cycle`` 只整理派生文件，禁止把 AI 总结直接写入 ``memory_facts``；
+4. 若未来需要把某条总结晋级为事实，必须经过候选、澄清/用户确认和来源版本回执；
+5. 本地文件损坏或缺失只表示派生投影不可用，绝不能据此修改业务真值。
+
+长期维护入口：``docs/益语智库数据库高速公路-中文维护导航.md``。
 """
 
 from __future__ import annotations
@@ -362,12 +372,27 @@ def save_pending_quotes(
         except Exception:
             pass
         sig_id = f"gse_{_uuid4().hex[:10]}"
+        stable_source_id = str(exp_wall_source_object_id or "").strip()
+        signal_source_id = stable_source_id or source
+        signal_context = {
+            "insightQuote": text,
+            "insightSourceLabel": f"来源：{source}",
+            "contextSummary": f"来源：{source}",
+            "enriched": True,
+        }
+        if stable_source_id:
+            signal_context.update(
+                {
+                    "sourceObjectId": stable_source_id,
+                    "sourceObjectType": exp_wall_source_type,
+                }
+            )
         try:
             db.execute(
                 """INSERT INTO growth_signal_events(id, sandbox_id, user_id, user_name, source_type, source_id, raw_text, context_json, dedupe_key, created_at)
                 VALUES(?, ?, ?, ?, 'review_insight_pending', ?, ?, ?, ?, ?)""",
-                (sig_id, _active_sandbox_id(db), user_id, display_name, source, text,
-                 json.dumps({"insightQuote": text, "insightSourceLabel": f"来源：{source}", "contextSummary": f"来源：{source}", "enriched": True}, ensure_ascii=False),
+                (sig_id, _active_sandbox_id(db), user_id, display_name, signal_source_id, text,
+                 json.dumps(signal_context, ensure_ascii=False),
                  f"quote_{text[:30]}", now),
             )
             db.execute(
@@ -408,6 +433,276 @@ def save_pending_quotes(
         except Exception:
             pass
     return saved
+
+
+_SOURCE_LIFECYCLE_ACTOR = "system:source_lifecycle"
+_SOURCE_LIFECYCLE_CAPTURE_REASON_PREFIX = "source_lifecycle_revoked:"
+
+
+def project_document_quote_lifecycle(
+    db: Any,
+    *,
+    document_id: str,
+    sandbox_id: str,
+    active: bool,
+    legacy_source_labels: list[str] | tuple[str, ...] = (),
+) -> dict[str, int]:
+    """Project a document revoke/restore into its growth derivatives.
+
+    ``growth_signal_events`` has no lifecycle column, so an open capture is
+    closed through ``growth_capture_states`` while the immutable signal row is
+    retained for audit.  Experience-wall quotes are soft-deleted and can be
+    reactivated only when this lifecycle projector (rather than a user)
+    deleted them.
+
+    Older attachment extraction stored a display filename in ``source_id`` and
+    left ``source_object_id`` empty.  During revoke we repair only rows in the
+    same sandbox whose source label/excerpt matches the authoritative document,
+    then persist the stable document id so later restores no longer need the
+    legacy fallback.
+    """
+
+    stable_document_id = str(document_id or "").strip()
+    stable_sandbox_id = str(sandbox_id or "").strip()
+    if not stable_document_id or not stable_sandbox_id:
+        return {"signals": 0, "captures": 0, "quotes": 0}
+
+    labels = tuple(
+        dict.fromkeys(
+            str(item or "").strip()
+            for item in legacy_source_labels
+            if str(item or "").strip()
+        )
+    )
+    timestamp = _now_iso()
+    lifecycle_reason = (
+        f"{_SOURCE_LIFECYCLE_CAPTURE_REASON_PREFIX}{stable_document_id}"
+    )
+
+    signal_clauses = [
+        "source_id = ?",
+        "json_extract(context_json, '$.sourceObjectId') = ?",
+    ]
+    signal_params: list[Any] = [stable_document_id, stable_document_id]
+    if not active and labels:
+        placeholders = ", ".join("?" for _ in labels)
+        signal_clauses.append(f"source_id IN ({placeholders})")
+        signal_params.extend(labels)
+    signal_rows = db.fetchall(
+        f"""
+        SELECT id, raw_text, context_json
+        FROM growth_signal_events
+        WHERE COALESCE(sandbox_id, ?) = ?
+          AND source_type = 'review_insight_pending'
+          AND ({' OR '.join(signal_clauses)})
+        """,
+        (
+            DEFAULT_LOCAL_SANDBOX_ID,
+            stable_sandbox_id,
+            *signal_params,
+        ),
+    )
+    signal_ids = [str(row["id"]) for row in signal_rows]
+    signal_texts = tuple(
+        dict.fromkeys(
+            str(row["raw_text"] or "").strip()
+            for row in signal_rows
+            if str(row["raw_text"] or "").strip()
+        )
+    )
+
+    if not active:
+        for row in signal_rows:
+            context = {}
+            try:
+                decoded = json.loads(str(row["context_json"] or "{}"))
+                if isinstance(decoded, dict):
+                    context = decoded
+            except Exception:
+                context = {}
+            context.update(
+                {
+                    "sourceObjectId": stable_document_id,
+                    "sourceObjectType": "document",
+                    "sourceLifecycleStatus": "revoked",
+                }
+            )
+            db.execute(
+                """
+                UPDATE growth_signal_events
+                SET source_id = ?, context_json = ?, updated_at = ?,
+                    sync_status = 'pending', pending_sync_action = 'upsert'
+                WHERE id = ?
+                  AND COALESCE(sandbox_id, ?) = ?
+                """,
+                (
+                    stable_document_id,
+                    json.dumps(context, ensure_ascii=False),
+                    timestamp,
+                    str(row["id"]),
+                    DEFAULT_LOCAL_SANDBOX_ID,
+                    stable_sandbox_id,
+                ),
+            )
+    else:
+        for row in signal_rows:
+            context = {}
+            try:
+                decoded = json.loads(str(row["context_json"] or "{}"))
+                if isinstance(decoded, dict):
+                    context = decoded
+            except Exception:
+                context = {}
+            context.update(
+                {
+                    "sourceObjectId": stable_document_id,
+                    "sourceObjectType": "document",
+                    "sourceLifecycleStatus": "active",
+                }
+            )
+            db.execute(
+                """
+                UPDATE growth_signal_events
+                SET context_json = ?, updated_at = ?,
+                    sync_status = 'pending', pending_sync_action = 'upsert'
+                WHERE id = ?
+                  AND COALESCE(sandbox_id, ?) = ?
+                """,
+                (
+                    json.dumps(context, ensure_ascii=False),
+                    timestamp,
+                    str(row["id"]),
+                    DEFAULT_LOCAL_SANDBOX_ID,
+                    stable_sandbox_id,
+                ),
+            )
+
+    capture_count = 0
+    if signal_ids:
+        placeholders = ", ".join("?" for _ in signal_ids)
+        if active:
+            capture_count = int(
+                db.scalar(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM growth_capture_states
+                    WHERE signal_id IN ({placeholders})
+                      AND status = 'dismissed' AND reason = ?
+                    """,
+                    (*signal_ids, lifecycle_reason),
+                )
+                or 0
+            )
+            db.execute(
+                f"""
+                UPDATE growth_capture_states
+                SET status = 'open', reason = '', updated_at = ?
+                WHERE signal_id IN ({placeholders})
+                  AND status = 'dismissed' AND reason = ?
+                """,
+                (timestamp, *signal_ids, lifecycle_reason),
+            )
+        else:
+            capture_count = int(
+                db.scalar(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM growth_capture_states
+                    WHERE signal_id IN ({placeholders}) AND status = 'open'
+                    """,
+                    tuple(signal_ids),
+                )
+                or 0
+            )
+            db.execute(
+                f"""
+                UPDATE growth_capture_states
+                SET status = 'dismissed', reason = ?, updated_at = ?
+                WHERE signal_id IN ({placeholders}) AND status = 'open'
+                """,
+                (lifecycle_reason, timestamp, *signal_ids),
+            )
+
+    quote_clauses = ["source_object_id = ?"]
+    quote_params: list[Any] = [stable_document_id]
+    if not active and labels:
+        placeholders = ", ".join("?" for _ in labels)
+        quote_clauses.append(
+            f"(COALESCE(source_object_id, '') = '' AND source_excerpt IN ({placeholders}))"
+        )
+        quote_params.extend(labels)
+    if not active and signal_texts:
+        placeholders = ", ".join("?" for _ in signal_texts)
+        quote_clauses.append(
+            f"(COALESCE(source_object_id, '') = '' AND quote_text IN ({placeholders}))"
+        )
+        quote_params.extend(signal_texts)
+    quote_rows = db.fetchall(
+        f"""
+        SELECT id
+        FROM exp_wall_quotes
+        WHERE COALESCE(sandbox_id, ?) = ?
+          AND ({' OR '.join(quote_clauses)})
+          AND status = ?
+          {"" if not active else "AND deleted_by_user_id = ?"}
+        """,
+        (
+            DEFAULT_LOCAL_SANDBOX_ID,
+            stable_sandbox_id,
+            *quote_params,
+            "active" if not active else "deleted",
+            *(() if not active else (_SOURCE_LIFECYCLE_ACTOR,)),
+        ),
+    )
+    quote_ids = [str(row["id"]) for row in quote_rows]
+    if quote_ids:
+        placeholders = ", ".join("?" for _ in quote_ids)
+        if active:
+            db.execute(
+                f"""
+                UPDATE exp_wall_quotes
+                SET status = 'active', deleted_by_user_id = NULL,
+                    deleted_at = NULL, updated_at = ?,
+                    sync_status = 'pending', pending_sync_action = 'upsert'
+                WHERE id IN ({placeholders})
+                  AND status = 'deleted' AND deleted_by_user_id = ?
+                  AND COALESCE(sandbox_id, ?) = ?
+                """,
+                (
+                    timestamp,
+                    *quote_ids,
+                    _SOURCE_LIFECYCLE_ACTOR,
+                    DEFAULT_LOCAL_SANDBOX_ID,
+                    stable_sandbox_id,
+                ),
+            )
+        else:
+            db.execute(
+                f"""
+                UPDATE exp_wall_quotes
+                SET source_type = 'document', source_object_id = ?,
+                    status = 'deleted', deleted_by_user_id = ?,
+                    deleted_at = ?, updated_at = ?,
+                    sync_status = 'pending', pending_sync_action = 'upsert'
+                WHERE id IN ({placeholders}) AND status = 'active'
+                  AND COALESCE(sandbox_id, ?) = ?
+                """,
+                (
+                    stable_document_id,
+                    _SOURCE_LIFECYCLE_ACTOR,
+                    timestamp,
+                    timestamp,
+                    *quote_ids,
+                    DEFAULT_LOCAL_SANDBOX_ID,
+                    stable_sandbox_id,
+                ),
+            )
+
+    return {
+        "signals": len(signal_ids),
+        "captures": capture_count,
+        "quotes": len(quote_ids),
+    }
 
 
 # ── Memory Index ──
@@ -508,7 +803,7 @@ def run_dream_cycle(data_dir: str | Path, ai_service: Any = None, db: Any = None
 
     Phase 1: Orient — 扫描所有记忆文件
     Phase 2: Cross-pollinate — 从周记忆中提取关键判断，写回 project_memory
-    Phase 3: DB sync — 把本地文件中的关键判断同步到 memory_facts
+    Phase 3: Formal-fact gate — AI 整理结果只留在派生记忆，不直写正式事实层
     Phase 4: Trim — 裁剪超长文件
     Phase 5: Index — 更新索引
     """
@@ -572,67 +867,13 @@ def run_dream_cycle(data_dir: str | Path, ai_service: Any = None, db: Any = None
                         pm_path.write_text(pm_content + addition, encoding="utf-8")
                         stats["cross_pollinated"] += 1
 
-    # ── Phase 3: DB sync — 把周记忆的关键判断写入 memory_facts ──
-    if db is not None and weekly_dir.exists():
-        weekly_files = sorted(weekly_dir.glob("*.md"), reverse=True)
-        for wf in weekly_files[:1]:  # 只处理最新一周
-            weekly_content = wf.read_text(encoding="utf-8")
-            week_label = wf.stem
-
-            # 提取结构化段落
-            sections_to_sync = {
-                "weekly_attention": "",  # 需要关注
-                "weekly_blockers": "",   # 卡点汇总
-                "weekly_next": "",       # 下周提示
-            }
-            current_key = ""
-            current_lines: list[str] = []
-            for line in weekly_content.split("\n"):
-                stripped = line.strip()
-                if "需要关注" in stripped:
-                    if current_key and current_lines:
-                        sections_to_sync[current_key] = "\n".join(current_lines)
-                    current_key = "weekly_attention"
-                    current_lines = []
-                elif "卡点" in stripped:
-                    if current_key and current_lines:
-                        sections_to_sync[current_key] = "\n".join(current_lines)
-                    current_key = "weekly_blockers"
-                    current_lines = []
-                elif "下周" in stripped:
-                    if current_key and current_lines:
-                        sections_to_sync[current_key] = "\n".join(current_lines)
-                    current_key = "weekly_next"
-                    current_lines = []
-                elif stripped.startswith("##") or stripped.startswith("【正常推进"):
-                    if current_key and current_lines:
-                        sections_to_sync[current_key] = "\n".join(current_lines)
-                    current_key = ""
-                    current_lines = []
-                elif current_key and stripped:
-                    current_lines.append(stripped)
-            if current_key and current_lines:
-                sections_to_sync[current_key] = "\n".join(current_lines)
-
-            # 写入 memory_facts（用 product scope 代表组织级记忆）
-            from app.services.memory_foundation import upsert_memory_fact
-            for fact_key, fact_value in sections_to_sync.items():
-                if fact_value.strip():
-                    try:
-                        upsert_memory_fact(
-                            db,
-                            scope_type="product",
-                            scope_id="org_weekly",
-                            fact_key=f"{fact_key}:{week_label}",
-                            fact_value=fact_value[:800],
-                            source_type="dream_cycle",
-                            source_id=f"weekly/{week_label}",
-                            confidence=0.8,
-                            freshness=0.9,
-                        )
-                        stats["facts_synced"] += 1
-                    except Exception:
-                        pass
+    # ── Phase 3: Formal-fact gate ──
+    # “做梦整理”会合并、概括甚至推断周记忆，属于故事/延伸层的 AI 派生内容。
+    # 它可以继续帮助下一轮整理，但不能绕过“原始来源 → 候选 → 澄清/确认”主线，
+    # 直接写入 memory_facts。历史 dream_cycle 行由统一正式事实谓词隔离并保留审计。
+    # 等组织级候选具备精确 sandbox/organization、来源快照和确认回执后，才允许在
+    # 独立的候选晋级服务中恢复“同步”；这里故意保持 facts_synced=0 作为兼容回执。
+    del db
 
     # ── Phase 4: Trim — 裁剪超长文件 ──
     SIZE_LIMITS = {
@@ -704,25 +945,26 @@ def gather_project_context_for_ai(
     event_line_ids: list[str] | None = None,
 ) -> str:
     """
-    Gather all relevant memory into a single text block for AI consumption.
-    This replaces real-time cloud API calls — reads only local files.
+    Gather explicitly scoped client/event-line memory for AI consumption.
+
+    这里故意不再读取全局 org_memory、general 目录、未点名客户目录或旧版全局
+    附件缓存。调用方若需要组织记忆或附件全文，必须从已验证 sandbox/权限的
+    数据链显式传入，不能由这个文件读取器自行扩大范围。
     """
     parts: list[str] = []
-    # Organization memory
-    org_path = memory_root(data_dir) / "org_memory.md"
-    org_text = read_memory_file(org_path)
-    if org_text:
-        parts.append(f"【组织记忆】\n{org_text}")
+    scoped_client_ids = list(dict.fromkeys(
+        str(client_id or "").strip()
+        for client_id in client_ids
+        if str(client_id or "").strip()
+    ))
+    scoped_event_line_ids = {
+        str(event_line_id or "").strip()
+        for event_line_id in (event_line_ids or [])
+        if str(event_line_id or "").strip()
+    }
+    event_line_scope_requested = event_line_ids is not None
 
-    # Scan ALL project directories (not just specified client_ids)
-    proj_root = memory_root(data_dir) / "projects"
-    all_cids = list(client_ids) + ["general"]
-    if proj_root.exists():
-        for cid_dir in proj_root.iterdir():
-            if cid_dir.is_dir() and cid_dir.name not in all_cids:
-                all_cids.append(cid_dir.name)
-
-    for cid in all_cids:
+    for cid in scoped_client_ids:
         pm = read_project_memory(data_dir, cid)
         if pm:
             parts.append(f"【项目记忆】\n{pm}")
@@ -732,23 +974,10 @@ def gather_project_context_for_ai(
         if el_dir.exists():
             for md_file in sorted(el_dir.glob("*.md")):
                 eid = md_file.stem
-                if event_line_ids and eid not in event_line_ids:
+                if event_line_scope_requested and eid not in scoped_event_line_ids:
                     continue
                 el_text = read_memory_file(md_file)
                 if el_text:
                     parts.append(f"【事件线记忆】\n{el_text}")
-
-    # Attachment texts from cache
-    att_cache_dir = Path(data_dir) / "Cache" / "event-line-attachments"
-    if att_cache_dir.exists():
-        for text_file in sorted(att_cache_dir.glob("*.text.json"))[:10]:
-            try:
-                td = json.loads(text_file.read_bytes())
-                t = str(td.get("text", "")).strip()
-                title = str(td.get("title", "")).strip()
-                if t and len(t) > 100 and "提取失败" not in t and "No module" not in t:
-                    parts.append(f"【附件全文：{title}】\n{t}")
-            except Exception:
-                continue
 
     return "\n\n".join(parts)

@@ -53,14 +53,24 @@ const CAPABILITY_LABELS: Record<BotCapabilityKey, { label: string; desc: string 
 
 interface BotMembersPanelProps {
   defaultDepartmentId?: string;
+  departments?: DepartmentChoice[];
+  currentUserId?: string;
+  currentUserName?: string;
 }
 
-export function BotMembersPanel({ defaultDepartmentId }: BotMembersPanelProps = {}): JSX.Element {
+export function BotMembersPanel({
+  defaultDepartmentId,
+  departments = [],
+  currentUserId,
+  currentUserName,
+}: BotMembersPanelProps = {}): JSX.Element {
   const [tab, setTab] = useState<'members' | 'pending'>('members');
   const [bots, setBots] = useState<BotMemberRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const [editingBot, setEditingBot] = useState<BotMemberRecord | null>(null);
+  const [rotatingBot, setRotatingBot] = useState<BotMemberRecord | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -114,6 +124,8 @@ export function BotMembersPanel({ defaultDepartmentId }: BotMembersPanelProps = 
           bots={bots}
           loading={loading}
           onRefresh={reload}
+          onEdit={setEditingBot}
+          onRotateToken={setRotatingBot}
           onToggleStatus={async (bot) => {
             try {
               await updateBotMember(bot.id, {
@@ -127,14 +139,48 @@ export function BotMembersPanel({ defaultDepartmentId }: BotMembersPanelProps = 
         />
       )}
 
-      {tab === 'pending' && <AIPlanApprovalList bots={bots} />}
+      {tab === 'pending' && (
+        <AIPlanApprovalList
+          bots={bots}
+          currentUserId={currentUserId}
+        />
+      )}
 
       {showForm && (
         <BotMemberFormDialog
           defaultDepartmentId={defaultDepartmentId}
+          departments={departments}
+          currentUserId={currentUserId}
+          currentUserName={currentUserName}
           onClose={() => setShowForm(false)}
           onCreated={async () => {
             setShowForm(false);
+            await reload();
+          }}
+        />
+      )}
+
+      {editingBot && (
+        <BotMemberFormDialog
+          mode="edit"
+          existingBot={editingBot}
+          departments={departments}
+          currentUserId={currentUserId}
+          currentUserName={currentUserName}
+          onClose={() => setEditingBot(null)}
+          onCreated={async () => {
+            setEditingBot(null);
+            await reload();
+          }}
+        />
+      )}
+
+      {rotatingBot && (
+        <BotRotateTokenDialog
+          bot={rotatingBot}
+          onClose={() => setRotatingBot(null)}
+          onRotated={async () => {
+            setRotatingBot(null);
             await reload();
           }}
         />
@@ -149,10 +195,19 @@ interface BotMembersListProps {
   bots: BotMemberRecord[];
   loading: boolean;
   onRefresh: () => Promise<void>;
+  onEdit: (bot: BotMemberRecord) => void;
+  onRotateToken: (bot: BotMemberRecord) => void;
   onToggleStatus: (bot: BotMemberRecord) => Promise<void>;
 }
 
-function BotMembersList({ bots, loading, onRefresh, onToggleStatus }: BotMembersListProps): JSX.Element {
+function BotMembersList({
+  bots,
+  loading,
+  onRefresh,
+  onEdit,
+  onRotateToken,
+  onToggleStatus,
+}: BotMembersListProps): JSX.Element {
   if (loading) return <div className="py-4 text-center text-xs text-gray-400">加载中...</div>;
   if (bots.length === 0) {
     return (
@@ -188,6 +243,20 @@ function BotMembersList({ bots, loading, onRefresh, onToggleStatus }: BotMembers
               <span className="text-gray-400">· {bot.department_name || '(未设部门)'}</span>
               <span className="ml-auto text-gray-400">{bot.status}</span>
               <button
+                type="button"
+                onClick={() => onEdit(bot)}
+                className="rounded border border-gray-200 px-2 py-0.5 text-gray-700 hover:bg-gray-100"
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => onRotateToken(bot)}
+                className="rounded border border-[#5B7BFE]/30 px-2 py-0.5 text-[#4A63CF] hover:bg-[#5B7BFE]/5"
+              >
+                重置密钥
+              </button>
+              <button
                 onClick={() => void onToggleStatus(bot)}
                 className="rounded border border-gray-200 px-2 py-0.5 text-gray-700 hover:bg-gray-100"
               >
@@ -199,10 +268,11 @@ function BotMembersList({ bots, loading, onRefresh, onToggleStatus }: BotMembers
             </div>
             {bot.description && <div className="mt-1 text-gray-600">{bot.description}</div>}
             <div className="mt-1 text-gray-500">
-              汇报: {bot.reporting?.report_to_department_lead ? '本部门领导' : ''}
-              {bot.reporting?.report_to_department_lead && bot.reporting?.report_to_ceo ? ' · ' : ''}
-              {bot.reporting?.report_to_ceo ? 'CEO' : ''}
-              {!bot.reporting?.report_to_department_lead && !bot.reporting?.report_to_ceo && '(未配置)'}
+              汇报: {[
+                bot.reporting?.report_to_creator ? '创建人' : null,
+                bot.reporting?.report_to_department_lead ? '本部门领导' : null,
+                bot.reporting?.report_to_ceo ? 'CEO' : null,
+              ].filter(Boolean).join(' · ') || '(未配置)'}
             </div>
             <div className="mt-1 text-gray-500">
               已授权能力 ({enabledCaps.length}):
@@ -1040,7 +1110,13 @@ function Field({ label, hint, required, children }: { label: string; hint?: stri
 
 // ────────────── AIPlanApprovalList ─────────────
 
-function AIPlanApprovalList({ bots }: { bots: BotMemberRecord[] }): JSX.Element {
+function AIPlanApprovalList({
+  bots,
+  currentUserId,
+}: {
+  bots: BotMemberRecord[];
+  currentUserId?: string;
+}): JSX.Element {
   const [plans, setPlans] = useState<AITaskPlanRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -1071,9 +1147,13 @@ function AIPlanApprovalList({ bots }: { bots: BotMemberRecord[] }): JSX.Element 
   }, [bots, reload]);
 
   const decide = async (planId: string, decision: 'approve' | 'reject' | 'revise') => {
+    if (!currentUserId) {
+      setError('当前登录身份缺少稳定用户编号，不能提交审批。请重新登录后再试。');
+      return;
+    }
     setBusy(planId);
     try {
-      await decideBotTaskPlan(planId, decision, 'human:ui', {
+      await decideBotTaskPlan(planId, decision, currentUserId, {
         feedback: feedback[planId] || '',
       });
       await reload();

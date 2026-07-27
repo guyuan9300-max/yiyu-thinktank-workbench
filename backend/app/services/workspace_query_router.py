@@ -186,11 +186,39 @@ def _contains_any(text: str, tokens: tuple[str, ...]) -> bool:
 
 
 def _is_explicit_file_search_prompt(normalized: str) -> bool:
-    if _contains_any(normalized, _EXPLICIT_FILE_SEARCH_PHRASES):
+    # “资料未写就说未找到”是在要求模型拒绝编造，不是在要求定位文件。
+    # 过去单字动作词“找”会命中“未找到”，把已经生成的真实拒答错误投影成
+    # 文件搜索卡，前台因此看不到最终答案。只从路由判定文本中剔除明确的
+    # 否定/缺失表达；真正的“帮我找/找原文/找哪份资料”仍按原规则进入搜索。
+    search_intent_text = normalized
+    for negated_find_phrase in (
+        "未找到",
+        "没找到",
+        "找不到",
+        "尚未找到",
+        "无法找到",
+        "不要找",
+        "无需找",
+        "不是文件定位",
+        "不是资料定位",
+        "不是文档定位",
+        "不是原文定位",
+        "不需要文件定位",
+        "不需要资料定位",
+        "无需文件定位",
+        "无需资料定位",
+        "不要定位文件",
+        "不要定位资料",
+        "不要打开文件",
+        "不要打开原文",
+    ):
+        search_intent_text = search_intent_text.replace(negated_find_phrase, "")
+
+    if _contains_any(search_intent_text, _EXPLICIT_FILE_SEARCH_PHRASES):
         return True
-    if "哪份" in normalized and _contains_any(normalized, ("原文", "资料", "文件", "文档", "纪要")):
+    if "哪份" in search_intent_text and _contains_any(search_intent_text, ("原文", "资料", "文件", "文档", "纪要")):
         return True
-    if _contains_any(normalized, _FILE_SEARCH_ACTION_TOKENS) and _contains_any(normalized, _FILE_SEARCH_OBJECT_TOKENS):
+    if _contains_any(search_intent_text, _FILE_SEARCH_ACTION_TOKENS) and _contains_any(search_intent_text, _FILE_SEARCH_OBJECT_TOKENS):
         return True
     return False
 

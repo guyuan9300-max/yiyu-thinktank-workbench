@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 import time
@@ -13,6 +14,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app import main as cloud_main  # noqa: E402
 from app.main import DEFAULT_ORG_ID, create_app, now_iso  # noqa: E402
+from app.services.narrative_collector import collect_client_context  # noqa: E402
 
 
 def _is_scope_classifier(chat_payload: dict) -> bool:
@@ -68,25 +70,155 @@ def _insert_empty_client(
     return client_id, client_name
 
 
-def _insert_client_dna(app, client_id: str) -> None:
-    timestamp = now_iso()
-    app.state.app_state.db.execute(
+def _provision_lifecycle_document(
+    client: TestClient,
+    headers: dict[str, str],
+    client_id: str,
+    *,
+    suffix: str,
+) -> tuple[dict[str, str], dict[str, object]]:
+    cloud_id = client.get("/api/v1/cloud-instance").json()["cloudInstanceId"]
+    sandbox_id = f"sandbox-{client_id}"
+    db = client.app.state.app_state.db
+    db.execute(
         """
-        INSERT INTO cloud_client_dna_summaries(
-            id, organization_id, client_id, source_type, source_id, snapshot_version,
-            snapshot_hash, payload_json, evidence_refs_json, updated_at, published_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        CREATE TABLE IF NOT EXISTS team_sync_scope_bindings (
+            organization_id TEXT NOT NULL, sandbox_id TEXT NOT NULL,
+            cloud_instance_id TEXT NOT NULL, status TEXT NOT NULL,
+            PRIMARY KEY(organization_id, sandbox_id, cloud_instance_id)
+        )
+        """
+    )
+    db.execute(
+        """
+        INSERT INTO team_sync_scope_bindings(
+            organization_id, sandbox_id, cloud_instance_id, status
+        ) VALUES(?, ?, ?, 'active')
+        ON CONFLICT(organization_id, sandbox_id, cloud_instance_id)
+        DO UPDATE SET status='active'
         """,
-        (
-            f"dna_{client_id}",
-            DEFAULT_ORG_ID,
-            client_id,
-            "client_dna",
-            f"{client_id}:dna:v1",
-            1,
-            "dna-test-hash",
-            json.dumps(
+        (DEFAULT_ORG_ID, sandbox_id, cloud_id),
+    )
+    source_id = f"source-{client_id}-{suffix}"
+    document_key = f"document-{client_id}-{suffix}"
+    members = [source_id]
+    membership_hash = hashlib.sha256(
+        json.dumps(members, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    scope = {
+        "organizationId": DEFAULT_ORG_ID,
+        "sandboxId": sandbox_id,
+        "cloudInstanceId": cloud_id,
+    }
+    applied = client.post(
+        "/api/v1/data-center/items/batch",
+        headers=headers,
+        json={
+            "scope": scope,
+            "items": [
                 {
+                    "sourceId": source_id,
+                    "clientId": client_id,
+                    "orgId": DEFAULT_ORG_ID,
+                    "documentKey": document_key,
+                    "status": "active",
+                    "lifecycleVersion": 1,
+                    "projectionAction": "upsert",
+                    "sourceStates": [
+                        {"sourceId": source_id, "status": "active", "lifecycleVersion": 1}
+                    ],
+                    "membershipRevision": 1,
+                    "membershipCount": 1,
+                    "membershipHash": membership_hash,
+                    "v2Document": {"id": document_key, "markdownContent": "测试资料"},
+                }
+            ],
+        },
+    )
+    assert applied.status_code == 200, applied.text
+    vector_json = json.dumps({source_id: 1}, ensure_ascii=False, sort_keys=True)
+    dependency = {
+        "documentKey": document_key,
+        "membershipRevision": 1,
+        "membershipHash": membership_hash,
+        "lifecycleVectorHash": hashlib.sha256(vector_json.encode()).hexdigest(),
+    }
+    return scope, dependency
+
+
+def _close_lifecycle_document(
+    client: TestClient,
+    headers: dict[str, str],
+    client_id: str,
+    *,
+    suffix: str,
+) -> None:
+    cloud_id = client.get("/api/v1/cloud-instance").json()["cloudInstanceId"]
+    source_id = f"source-{client_id}-{suffix}"
+    document_key = f"document-{client_id}-{suffix}"
+    members = [source_id]
+    membership_hash = hashlib.sha256(
+        json.dumps(members, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    response = client.post(
+        "/api/v1/data-center/items/batch",
+        headers=headers,
+        json={
+            "scope": {
+                "organizationId": DEFAULT_ORG_ID,
+                "sandboxId": f"sandbox-{client_id}",
+                "cloudInstanceId": cloud_id,
+            },
+            "items": [
+                {
+                    "sourceId": source_id,
+                    "clientId": client_id,
+                    "orgId": DEFAULT_ORG_ID,
+                    "documentKey": document_key,
+                    "status": "revoked",
+                    "lifecycleVersion": 2,
+                    "projectionAction": "close",
+                    "closureReason": "test_revocation",
+                    "sourceStates": [
+                        {
+                            "sourceId": source_id,
+                            "status": "revoked",
+                            "lifecycleVersion": 2,
+                        }
+                    ],
+                    "membershipRevision": 1,
+                    "membershipCount": 1,
+                    "membershipHash": membership_hash,
+                    "v2Document": None,
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+def _publish_client_dna(
+    client: TestClient, headers: dict[str, str], client_id: str
+) -> None:
+    timestamp = now_iso()
+    scope, dependency = _provision_lifecycle_document(
+        client, headers, client_id, suffix="dna"
+    )
+    response = client.post(
+        "/api/v1/mobile/knowledge-mirror/publish",
+        headers=headers,
+        json={
+            "sandboxId": scope["sandboxId"],
+            "cloudInstanceId": scope["cloudInstanceId"],
+            "items": [
+                {
+                    "clientId": client_id,
+                    "sourceType": "client_dna",
+                    "sourceId": f"{client_id}:dna:v1",
+                    "snapshotVersion": 1,
+                    "snapshotHash": "dna-test-hash",
+                    "updatedAt": timestamp,
+                    "payload": {
                     "summary": "该客户正在推进年度计划并明确重点工作。",
                     "modules": [
                         {
@@ -95,14 +227,14 @@ def _insert_client_dna(app, client_id: str) -> None:
                             "summary": "该客户是一家正在推进组织升级的公益机构。",
                         }
                     ],
-                },
-                ensure_ascii=False,
-            ),
-            "[]",
-            timestamp,
-            timestamp,
-        ),
+                    },
+                    "evidenceRefs": [],
+                    "dependencies": [dependency],
+                }
+            ],
+        },
     )
+    assert response.status_code == 200, response.text
 
 
 def test_mobile_capabilities_and_openapi_contract(tmp_path: Path, monkeypatch) -> None:
@@ -159,6 +291,47 @@ def test_workspace_and_cockpit_return_structured_missing_for_valid_client(tmp_pa
     assert "strategic_cockpit" in cockpit_body["missingSources"]
 
 
+def test_legacy_mirror_without_canonical_lineage_is_quarantined(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _set_seed_env(tmp_path, monkeypatch)
+    app = create_app()
+    client_id, _ = _insert_empty_client(
+        app, client_id="client_legacy_unverified", client_name="旧镜像客户"
+    )
+    timestamp = now_iso()
+    app.state.app_state.db.execute(
+        """
+        INSERT INTO cloud_client_understanding_snapshots(
+            id, organization_id, client_id, source_type, source_id,
+            snapshot_version, snapshot_hash, payload_json,
+            evidence_refs_json, updated_at, published_at
+        ) VALUES(?, ?, ?, 'client_understanding', ?, 1, ?, ?, '[]', ?, ?)
+        """,
+        (
+            "legacy-row",
+            DEFAULT_ORG_ID,
+            client_id,
+            "legacy-source",
+            "legacy-hash",
+            json.dumps({"atomicFacts": [{"statement": "不应被读取的旧事实"}]}),
+            timestamp,
+            timestamp,
+        ),
+    )
+    client = TestClient(app)
+    headers = _auth_headers(client)
+
+    understanding = client.get(
+        f"/api/v1/clients/{client_id}/understanding", headers=headers
+    )
+    assert understanding.status_code == 200, understanding.text
+    assert understanding.json()["status"] == "missing"
+    assert understanding.json()["atomicFacts"] == []
+    capabilities = client.get("/api/v1/mobile/capabilities", headers=headers)
+    assert capabilities.json()["understandingMirror"] is False
+
+
 def test_thin_context_chat_returns_limited_context_metadata(tmp_path: Path, monkeypatch) -> None:
     _set_seed_env(tmp_path, monkeypatch)
     monkeypatch.setenv("ARK_API_KEY", "poison-global-key")
@@ -200,10 +373,15 @@ def _publish_understanding_snapshot(client: TestClient, headers: dict[str, str],
     knowledge-mirror publish RPC. Mirrors the desktop's expected payload shape
     so the cloud-side reader can be exercised end-to-end."""
     timestamp = now_iso()
+    scope, dependency = _provision_lifecycle_document(
+        client, headers, client_id, suffix="understanding"
+    )
     resp = client.post(
         "/api/v1/mobile/knowledge-mirror/publish",
         headers=headers,
         json={
+            "sandboxId": scope["sandboxId"],
+            "cloudInstanceId": scope["cloudInstanceId"],
             "items": [
                 {
                     "clientId": client_id,
@@ -244,6 +422,7 @@ def _publish_understanding_snapshot(client: TestClient, headers: dict[str, str],
                         "freshness": {"halfLifeDays": 90.0, "score": 0.74},
                     },
                     "evidenceRefs": [],
+                    "dependencies": [dependency],
                 }
             ]
         },
@@ -287,6 +466,83 @@ def test_client_understanding_endpoint_returns_published_snapshot(tmp_path: Path
     assert capabilities.json()["understandingMirror"] is True
 
 
+def test_mobile_mirror_rejects_forged_scope_and_rolls_back_stale_dependency_batch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _set_seed_env(tmp_path, monkeypatch)
+    app = create_app()
+    client_id, _ = _insert_empty_client(
+        app, client_id="client_mirror_security", client_name="镜像安全客户"
+    )
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    cloud_id = client.get("/api/v1/cloud-instance").json()["cloudInstanceId"]
+    timestamp = now_iso()
+    fake_item = {
+        "clientId": client_id,
+        "sourceType": "client_dna",
+        "sourceId": "forged-snapshot",
+        "snapshotVersion": 1,
+        "snapshotHash": "forged-hash",
+        "updatedAt": timestamp,
+        "payload": {"summary": "不应写入"},
+        "evidenceRefs": [],
+        "dependencies": [
+            {
+                "documentKey": "missing-document",
+                "membershipRevision": 1,
+                "membershipHash": "missing",
+                "lifecycleVectorHash": "missing",
+            }
+        ],
+    }
+    forged = client.post(
+        "/api/v1/mobile/knowledge-mirror/publish",
+        headers=headers,
+        json={
+            "sandboxId": "request-created-sandbox",
+            "cloudInstanceId": cloud_id,
+            "items": [fake_item],
+        },
+    )
+    assert forged.status_code == 403, forged.text
+
+    scope, dependency = _provision_lifecycle_document(
+        client, headers, client_id, suffix="batch-rollback"
+    )
+    valid_item = {
+        **fake_item,
+        "sourceId": "valid-first-in-batch",
+        "snapshotHash": "valid-hash",
+        "dependencies": [dependency],
+    }
+    stale_dependency = {**dependency, "lifecycleVectorHash": "stale-proof"}
+    invalid_item = {
+        **fake_item,
+        "sourceId": "invalid-second-in-batch",
+        "snapshotHash": "invalid-hash",
+        "dependencies": [stale_dependency],
+    }
+    rejected = client.post(
+        "/api/v1/mobile/knowledge-mirror/publish",
+        headers=headers,
+        json={
+            "sandboxId": scope["sandboxId"],
+            "cloudInstanceId": scope["cloudInstanceId"],
+            "items": [valid_item, invalid_item],
+        },
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert app.state.app_state.db.scalar(
+        "SELECT COUNT(1) FROM cloud_client_dna_summaries "
+        "WHERE source_id IN ('valid-first-in-batch', 'invalid-second-in-batch')"
+    ) == 0
+    assert app.state.app_state.db.scalar(
+        "SELECT COUNT(1) FROM team_derivative_lineage "
+        "WHERE derivative_id IN ('valid-first-in-batch', 'invalid-second-in-batch')"
+    ) == 0
+
+
 def test_chat_folds_understanding_into_context_and_evidence(tmp_path: Path, monkeypatch) -> None:
     _set_seed_env(tmp_path, monkeypatch)
     monkeypatch.setenv("ARK_API_KEY", "poison-global-key")
@@ -308,6 +564,12 @@ def test_chat_folds_understanding_into_context_and_evidence(tmp_path: Path, monk
     _configure_org_ai(test_client, headers)
 
     _publish_understanding_snapshot(test_client, headers, client_id)
+    active_narrative_context = collect_client_context(
+        app.state.app_state.db, DEFAULT_ORG_ID, client_id
+    )
+    assert active_narrative_context.understanding_payload["atomicFacts"][0][
+        "statement"
+    ].startswith("示例公司")
 
     response = test_client.post(
         "/api/v1/consultation/chat",
@@ -324,6 +586,37 @@ def test_chat_folds_understanding_into_context_and_evidence(tmp_path: Path, monk
     assert "understanding" in available
     assert "理解快照" in str(captured["systemPrompt"])
     assert "示例公司" in str(captured["systemPrompt"])
+
+    _close_lifecycle_document(
+        test_client, headers, client_id, suffix="understanding"
+    )
+    closed = test_client.get(
+        f"/api/v1/clients/{client_id}/understanding", headers=headers
+    )
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["status"] == "missing"
+    closed_narrative_context = collect_client_context(
+        app.state.app_state.db, DEFAULT_ORG_ID, client_id
+    )
+    assert closed_narrative_context.understanding_payload == {}
+    capabilities = test_client.get("/api/v1/mobile/capabilities", headers=headers)
+    assert capabilities.json()["understandingMirror"] is False
+
+    after_close = test_client.post(
+        "/api/v1/consultation/chat",
+        json={
+            "message": "Q1 营收分歧怎么处理",
+            "clientId": client_id,
+            "clientName": client_name,
+        },
+        headers=headers,
+    )
+    assert after_close.status_code == 200, after_close.text
+    closed_body = after_close.json()
+    assert "understanding" not in {
+        item["type"] for item in closed_body.get("evidence", [])
+    }
+    assert "示例公司" not in str(captured["systemPrompt"])
 
 
 def test_chat_out_of_scope_question_is_refused(tmp_path: Path, monkeypatch) -> None:
@@ -447,9 +740,9 @@ def test_intro_chat_with_client_dna_uses_mobile_safe_primary_budget(tmp_path: Pa
     monkeypatch.setattr(cloud_main, "_async_qwen_chat", fake_qwen_chat)
     app = create_app()
     client_id, client_name = _insert_empty_client(app, client_id="client_intro_budget", client_name="介绍预算客户")
-    _insert_client_dna(app, client_id)
     client = TestClient(app)
     headers = _auth_headers(client)
+    _publish_client_dna(client, headers, client_id)
     _configure_org_ai(client, headers)
 
     response = client.post(

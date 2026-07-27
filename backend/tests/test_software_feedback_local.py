@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from io import BytesIO
-import json
 import os
 from pathlib import Path
 
@@ -9,7 +8,8 @@ from fastapi.testclient import TestClient
 import app.main as app_main
 
 from app.main import create_app
-from app.services.sandbox_registry import ensure_organization_sandbox_for_session, set_active_sandbox_setting
+from app.services.sandbox_registry import ensure_organization_sandbox_for_session
+from tests.verified_workspace import bind_verified_organization_identity
 
 
 def make_client(tmp_path: Path) -> TestClient:
@@ -122,27 +122,23 @@ def test_local_feedback_reaches_central_without_org_cloud(tmp_path: Path, monkey
     monkeypatch.setattr(app_main.httpx, "post", fake_post)
     client = TestClient(create_app(tmp_path / "data-central"))
     db = client.app.state.app_state.db
-    ensure_organization_sandbox_for_session(
+    organization = ensure_organization_sandbox_for_session(
         db,
         organization_id="org_demo",
         organization_name="演示组织",
+        cloud_api_url="https://org-demo.example.test",
+        cloud_instance_id="cli-org-demo",
     )
-    set_active_sandbox_setting(
-        db,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": "user_demo",
-                "organizationId": "org_demo",
-                "organizationName": "演示组织",
-                "email": "demo@example.com",
-                "fullName": "演示成员",
-                "primaryRole": "employee",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+    bind_verified_organization_identity(
+        client,
+        organization.id,
+        organization_id="org_demo",
+        organization_name="演示组织",
+        cloud_instance_id="cli-org-demo",
+        user_id="user_demo",
+        full_name="演示成员",
+        primary_role="employee",
+        online=False,
     )
 
     res = client.post(
@@ -157,3 +153,52 @@ def test_local_feedback_reaches_central_without_org_cloud(tmp_path: Path, monkey
     body = res.json()
     assert body["queued"] is False
     assert body["record"]["id"] == "central_fb_1"
+
+
+def test_manual_feedback_retry_bypasses_attempt_cap_and_reaches_same_central_record(
+    tmp_path: Path,
+    monkeypatch,
+):
+    os.environ["YIYU_FEEDBACK_CENTRAL_BASE_URL"] = "https://central.example.test"
+    attempts = 0
+
+    def flaky_post(url, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("synthetic central outage")
+        payload = kwargs["json"]
+        return FakeResponse({"id": "central_fb_retry_1", **payload})
+
+    monkeypatch.setattr(app_main.httpx, "post", flaky_post)
+    client = TestClient(create_app(tmp_path / "data-retry"))
+
+    created = client.post(
+        "/api/v1/software-feedback",
+        data={
+            "category": "bug",
+            "severity": "critical",
+            "title": "失败后手动重试",
+        },
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["queued"] is True
+    outbox_id = created.json()["record"]["localOutboxId"]
+    client.app.state.app_state.db.execute(
+        "UPDATE software_feedback_outbox SET attempts = 10, central_attempts = 10 WHERE id = ?",
+        (outbox_id,),
+    )
+
+    retried = client.post(f"/api/v1/software-feedback/{outbox_id}/retry")
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["queued"] is False
+    assert retried.json()["record"]["centralFeedbackId"] == "central_fb_retry_1"
+    assert retried.json()["record"]["status"] == "submitted"
+    row = client.app.state.app_state.db.fetchone(
+        "SELECT status, central_status, attempts, central_attempts FROM software_feedback_outbox WHERE id = ?",
+        (outbox_id,),
+    )
+    assert row["status"] == "sent"
+    assert row["central_status"] == "sent"
+    assert row["attempts"] == 11
+    assert row["central_attempts"] == 11

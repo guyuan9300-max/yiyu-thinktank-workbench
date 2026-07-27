@@ -12,6 +12,18 @@ from app.services.review_narrative import build_weekly_mainline_cards_draft
 from app.services.weekly_review_material_pack import build_weekly_review_material_pack
 
 
+TEST_SANDBOX_ID = "sandbox-weekly-material"
+
+
+def access_context(*, organization_id: str, role: str) -> DataCenterAccessContext:
+    return DataCenterAccessContext(
+        sandbox_id=TEST_SANDBOX_ID,
+        organization_id=organization_id,
+        viewer_user_id="user_1",
+        role=role,
+    )
+
+
 def make_db(tmp_path: Path) -> Database:
     return Database(tmp_path / "app.db")
 
@@ -19,10 +31,10 @@ def make_db(tmp_path: Path) -> Database:
 def insert_client(db: Database, client_id: str = "client_1", name: str = "测试客户") -> None:
     db.execute(
         """
-        INSERT INTO clients(id, name, alias, domain, type, intro, stage, created_at, updated_at)
-        VALUES(?, ?, ?, '公益', '陪伴', '客户背景', '推进中', '2026-05-01T00:00:00', '2026-05-01T00:00:00')
+        INSERT INTO clients(id, sandbox_id, name, alias, domain, type, intro, stage, created_at, updated_at)
+        VALUES(?, ?, ?, ?, '公益', '陪伴', '客户背景', '推进中', '2026-05-01T00:00:00', '2026-05-01T00:00:00')
         """,
-        (client_id, name, name),
+        (client_id, TEST_SANDBOX_ID, name, name),
     )
 
 
@@ -30,7 +42,7 @@ def insert_event_line(db: Database, event_line_id: str = "eline_1", *, client_id
     db.execute(
         """
         INSERT INTO event_lines(
-            id, organization_id, name, kind, status, business_category, stage,
+            id, sandbox_id, organization_id, name, kind, status, business_category, stage,
             summary, intent, current_blocker, recent_decision, next_step, evidence_count,
             owner_id, owner_name, primary_client_id, primary_client_name,
             primary_department_id, primary_department_name, participant_ids_json,
@@ -38,14 +50,14 @@ def insert_event_line(db: Database, event_line_id: str = "eline_1", *, client_id
             last_synced_at, last_cloud_version, pending_sync_action, last_sync_error,
             visibility_scope
         )
-        VALUES(?, '', '测试事件线', 'project_line', 'active', NULL, '交付中',
+        VALUES(?, ?, '', '测试事件线', 'project_line', 'active', NULL, '交付中',
             '事件线摘要', '事件线意图', '', '最近决策', '下一步动作', 0,
             'user_1', '顾源源', ?, '测试客户',
             '', '', '[]',
             '2026-05-01T00:00:00', '2026-05-01T00:00:00', 'local', NULL, '',
             '', '', '', '', 'project_public')
         """,
-        (event_line_id, client_id),
+        (event_line_id, TEST_SANDBOX_ID, client_id),
     )
 
 
@@ -69,7 +81,7 @@ def insert_task(
     db.execute(
         """
         INSERT INTO tasks(
-            id, organization_id, title, description, status, priority, list_id,
+            id, sandbox_id, organization_id, title, description, status, priority, list_id,
             creator_id, owner_id, owner_name, progress_status, ddl, due_date,
             duration_minutes, scope_mode, event_line_id, business_category,
             current_blocker, next_action, recent_decision, evidence_count,
@@ -77,14 +89,14 @@ def insert_task(
             last_synced_at, last_cloud_version, pending_sync_action, last_sync_error,
             client_id
         )
-        VALUES(?, ?, ?, '任务描述', 'done', 'normal', 'list-0',
+        VALUES(?, ?, ?, ?, '任务描述', 'done', 'normal', 'list-0',
             'user_1', 'user_1', '顾源源', 'done', '', ?,
             60, ?, ?, NULL,
             '', '下一步', '最近决策', 0,
             'manual', NULL, '[]', '[]', '2026-04-01T00:00:00', '2026-05-01T00:00:00',
             '', '', '', '', ?)
         """,
-        (task_id, organization_id, title, due_date, scope_mode, event_line_id, client_id),
+        (task_id, TEST_SANDBOX_ID, organization_id, title, due_date, scope_mode, event_line_id, client_id),
     )
 
 
@@ -115,8 +127,15 @@ def insert_review_entry(db: Database, entry_id: str, task_id: str, *, week_label
 def insert_attachment(db: Database, attachment_id: str, task_id: str, document_id: str, title: str) -> None:
     db.execute(
         """
-        INSERT INTO documents(id, client_id, title, path, kind, source, excerpt, tags_json, created_at)
-        VALUES(?, 'client_1', ?, '/tmp/material.txt', 'txt', 'task_attachment', '附件摘要内容', '[]', '2026-05-01T00:00:00')
+        INSERT INTO documents(
+            id, client_id, title, path, kind, source, excerpt, tags_json, created_at,
+            owner_user_id, visibility_scope, content_domain
+        )
+        VALUES(
+            ?, 'client_1', ?, '/tmp/material.txt', 'txt', 'task_attachment',
+            '附件摘要内容', '[]', '2026-05-01T00:00:00',
+            'user_1', 'project_public', 'work'
+        )
         """,
         (document_id, title),
     )
@@ -174,7 +193,7 @@ def test_material_pack_uses_explicit_work_item_task_boundary(tmp_path: Path, mon
     pack = build_weekly_review_material_pack(
         db=db,
         data_dir=tmp_path / "data",
-        access_context=DataCenterAccessContext(organization_id="local-device", viewer_user_id="user_1", role="employee"),
+        access_context=access_context(organization_id="local-device", role="employee"),
         week_label="2026-W18",
         work_items=[{"taskId": "task_in_pack"}],
     )
@@ -185,6 +204,81 @@ def test_material_pack_uses_explicit_work_item_task_boundary(tmp_path: Path, mon
     assert pack["sourceCounts"]["documents"] == 1
     assert pack["accessMeta"]["localAccessRelaxed"] is True
     assert pack["materialBoundary"]["usedExplicitTaskBoundary"] is True
+
+
+def test_explicit_future_task_does_not_enter_historical_week_without_review_entry(tmp_path: Path, monkeypatch):
+    db = make_db(tmp_path)
+    insert_client(db)
+    insert_event_line(db)
+    insert_task(db, "task_future", "未来任务诱饵", due_date="2027-12-31")
+    stub_retrieval(monkeypatch)
+
+    pack = build_weekly_review_material_pack(
+        db=db,
+        data_dir=tmp_path / "data",
+        access_context=access_context(organization_id="local-device", role="employee"),
+        week_label="2026-W18",
+        task_ids=["task_future"],
+    )
+
+    assert pack["tasks"] == []
+    assert pack["sourceCounts"]["tasks"] == 0
+    assert pack["missingMeta"]["emptyMaterialPackReason"] == "all_explicit_tasks_filtered"
+
+
+def test_weekly_retrieval_uses_event_line_allowlist_and_historical_cutoff(tmp_path: Path, monkeypatch):
+    db = make_db(tmp_path)
+    insert_client(db)
+    insert_event_line(db)
+    insert_task(db, "task_in_pack", "本周项目任务", due_date="2026-04-28")
+    db.execute(
+        """
+        INSERT INTO event_lines(id, name, kind, status, primary_client_id, primary_client_name,
+                                created_at, updated_at)
+        VALUES('eline_other', '兄弟项目', 'project_line', 'active', 'client_1', '测试客户',
+               '2026-04-01T00:00:00', '2026-04-01T00:00:00')
+        """
+    )
+    for document_id, event_line_id, created_at in (
+        ("doc_in_scope", "eline_1", "2026-05-01T00:00:00"),
+        ("doc_sibling_lure", "eline_other", "2026-05-01T00:00:00"),
+        ("doc_future_lure", "eline_1", "2026-05-10T00:00:00"),
+    ):
+        db.execute(
+            """
+            INSERT INTO documents(
+                id, client_id, title, path, kind, source, excerpt, tags_json, created_at,
+                source_entity_type, source_entity_id
+            ) VALUES(?, 'client_1', ?, ?, 'txt', 'file', '诱饵测试', '[]', ?,
+                     'event_line', ?)
+            """,
+            (document_id, document_id, f"/tmp/{document_id}.txt", created_at, event_line_id),
+        )
+
+    captured: list[str] = []
+
+    def fake_bundle(*args, **kwargs):
+        del args
+        captured.extend(kwargs.get("allowed_document_ids") or [])
+        return SimpleNamespace(citations=[])
+
+    monkeypatch.setattr(
+        "app.services.weekly_review_material_pack.retrieve_knowledge_bundle",
+        fake_bundle,
+    )
+    pack = build_weekly_review_material_pack(
+        db=db,
+        data_dir=tmp_path / "data",
+        access_context=access_context(organization_id="local-device", role="employee"),
+        week_label="2026-W18",
+        task_ids=["task_in_pack"],
+    )
+
+    assert captured == ["doc_in_scope"]
+    receipt = pack["materialBoundary"]["documentScopeReceipts"][0]
+    assert receipt["eventLineIds"] == ["eline_1"]
+    assert receipt["asOf"] == "2026-05-03"
+    assert receipt["allowedDocumentIds"] == ["doc_in_scope"]
 
 
 def test_material_pack_reads_attachments_only_for_visible_week_tasks(tmp_path: Path, monkeypatch):
@@ -200,7 +294,7 @@ def test_material_pack_reads_attachments_only_for_visible_week_tasks(tmp_path: P
     pack = build_weekly_review_material_pack(
         db=db,
         data_dir=tmp_path / "data",
-        access_context=DataCenterAccessContext(organization_id="local-device", viewer_user_id="user_1", role="employee"),
+        access_context=access_context(organization_id="local-device", role="employee"),
         week_label="2026-W18",
         task_ids=["task_in_pack"],
     )
@@ -222,7 +316,7 @@ def test_material_pack_keeps_explicit_local_tasks_with_empty_org_in_org_view(tmp
     pack = build_weekly_review_material_pack(
         db=db,
         data_dir=tmp_path / "data",
-        access_context=DataCenterAccessContext(organization_id="org_yiyu_default", viewer_user_id="user_1", role="ceo"),
+        access_context=access_context(organization_id="org_yiyu_default", role="ceo"),
         week_label="2026-W19",
         task_ids=["task_local_org_empty"],
     )
@@ -250,7 +344,7 @@ def test_material_pack_does_not_relax_private_tasks_into_org_view(tmp_path: Path
     pack = build_weekly_review_material_pack(
         db=db,
         data_dir=tmp_path / "data",
-        access_context=DataCenterAccessContext(organization_id="org_yiyu_default", viewer_user_id="user_1", role="ceo"),
+        access_context=access_context(organization_id="org_yiyu_default", role="ceo"),
         week_label="2026-W19",
         task_ids=["task_private"],
     )
@@ -272,7 +366,7 @@ def test_material_pack_adds_previous_background_without_changing_current_task_co
     pack = build_weekly_review_material_pack(
         db=db,
         data_dir=tmp_path / "data",
-        access_context=DataCenterAccessContext(organization_id="org_yiyu_default", viewer_user_id="user_1", role="ceo"),
+        access_context=access_context(organization_id="org_yiyu_default", role="ceo"),
         week_label="2026-W19",
         task_ids=["task_current"],
     )

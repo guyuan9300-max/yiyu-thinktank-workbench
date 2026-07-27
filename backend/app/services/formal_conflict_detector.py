@@ -27,7 +27,6 @@
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import sqlite3
@@ -36,6 +35,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
+
+from app.services.memory_foundation import create_system_clarification_record
 
 logger = logging.getLogger(__name__)
 
@@ -117,24 +118,26 @@ def _insert_clarification(
     """插 clarification_records, 重复返回 None."""
     try:
         existing = db.fetchone(
-            "SELECT id FROM clarification_records WHERE slot_key = ?", (slot_key,),
+            """
+            SELECT id FROM clarification_records
+            WHERE scope_type = 'client' AND scope_id = ? AND slot_key = ?
+            """,
+            (client_id, slot_key),
         )
         if existing:
             return None
-        cid = f"clar_{uuid.uuid4().hex[:24]}"
-        now = _now_iso()
-        db.execute(
-            """INSERT INTO clarification_records (
-                id, scope_type, scope_id, slot_key, question, status,
-                write_scope_json, resolved_fact_ids_json, reusable,
-                created_at, updated_at
-            ) VALUES (?, 'client', ?, ?, ?, 'pending', ?, ?, 0, ?, ?)""",
-            (cid, client_id, slot_key, question,
-             json.dumps(write_scope, ensure_ascii=False),
-             json.dumps(resolved_fact_ids, ensure_ascii=False),
-             now, now),
+        record = create_system_clarification_record(
+            db,
+            scope_type="client",
+            scope_id=client_id,
+            slot_key=slot_key,
+            question=question,
+            producer="formal_conflict_detector",
+            producer_context=write_scope,
+            resolved_fact_ids=resolved_fact_ids,
+            reusable=False,
         )
-        return cid
+        return record.id
     except Exception as exc:
         logger.warning("写 clarification_records 失败: %s", exc)
         return None

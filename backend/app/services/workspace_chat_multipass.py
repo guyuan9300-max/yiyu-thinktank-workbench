@@ -21,11 +21,148 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 
 logger = logging.getLogger(__name__)
+
+_INCOMPLETE_COVERAGE_MARKER = "incompleteCoverage=true"
+_FALSE_COMPLETE_CLAIM_PATTERNS = (
+    re.compile(
+        r"(?:我|本回答|本轮)?(?:已经|已)?(?:完整地?|全面地?)?"
+        r"(?:比较|核对|检查|分析|梳理|覆盖|审阅|阅读|读完|看过)(?:了)?(?:全部|所有)(?:的)?"
+        r"(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)"
+    ),
+    re.compile(
+        r"(?:未发现|没有发现|未见|没有任何|无任何)"
+        r"(?:(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)(?:被)?)?"
+        r"(?:遗漏|漏掉|漏看|漏读)"
+    ),
+    re.compile(
+        r"(?:没有|未曾|并未)(?:漏掉|漏看|漏读)(?:任何)?"
+        r"(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)"
+    ),
+    re.compile(
+        r"(?:全部|所有)(?:的)?(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)"
+        r"(?:均|都)?(?:已经|已)?(?:被)?(?:覆盖|纳入|比较|核对|审阅|阅读|读完|看完)"
+    ),
+    re.compile(
+        r"\b(?:i\s+(?:have\s+)?|we\s+(?:have\s+)?)?reviewed\s+all\s+"
+        r"(?:documents?|files?|sources?|materials?|evidence)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\ball\s+(?:source\s+)?(?:documents?|files?|sources?|materials?|evidence)\s+"
+        r"(?:have\s+been\s+|were\s+|are\s+)?(?:fully\s+)?(?:covered|reviewed|read|included)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bcomplete\s+coverage\s+of\s+(?:all|every)\s+"
+        r"(?:documents?|files?|sources?|materials?|evidence)(?:\s+has\s+been\s+achieved)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:no\s+(?:documents?|files?|sources?|materials?)\s+(?:were\s+|have\s+been\s+)?"
+        r"(?:missed|omitted)|(?:found\s+)?no\s+omissions?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:审阅|阅读|读完|看过|看完|比较|核对|检查|分析|梳理|覆盖|纳入)"
+        r"(?:了)?\s*(?:全部|所有)(?:\s*[（(][^）)]{0,16}[）)])?\s*(?:的)?\s*"
+        r"(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)"
+    ),
+    re.compile(
+        r"(?:全部|所有)\s*(?:的)?\s*(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)"
+        r"\s*(?:均|都)?\s*(?:已经|已)?\s*(?:完整|全面|100\s*%)?\s*"
+        r"(?:被)?\s*(?:覆盖|纳入|比较|核对|审阅|阅读|读完|看完)"
+    ),
+    re.compile(
+        r"(?:未|没有)(?:发现)?\s*(?:遗漏|漏掉|漏看|漏读|忽略)\s*(?:任何)?\s*"
+        r"(?:资料|文件|文档|版本|证据|矛盾|内容|记录|信息|材料)?"
+    ),
+    re.compile(
+        r"\b(?:i\s+(?:have\s+)?|we\s+(?:have\s+)?)?reviewed\s+(?:all|every)\s+"
+        r"(?:documents?|files?|sources?|materials?|evidence)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bno\s+(?:documents?|files?|sources?|materials?)\s+"
+        r"(?:has\s+|have\s+|was\s+|were\s+)?(?:been\s+)?(?:overlooked|missed|omitted)\b",
+        re.IGNORECASE,
+    ),
+)
+_COVERAGE_LIMITATION_NOTICE = (
+    "> 覆盖说明：本轮材料覆盖不完整，以下结论只针对实际送达的资料，不能代表全部资料。"
+)
+
+
+def _repair_false_complete_coverage_claims(text: str) -> tuple[str, bool]:
+    """Remove model claims that contradict an incomplete-coverage receipt."""
+
+    source = str(text or "")
+    violated = False
+    negative_prefix = re.compile(
+        r"(?:没有|并未|尚未|未曾|未能|不能|无法|不可|不应|不敢|不能说|无法保证|"
+        r"did\s+not|didn't|have\s+not|haven't|cannot|can't|unable\s+to|not)"
+        r"(?:\s|我|我们|已|已经|能够|声称|宣称|保证|说|claim|say|guarantee|that|i|we){0,20}$",
+        re.IGNORECASE,
+    )
+
+    def _normalize_for_contract(value: str) -> str:
+        normalized = unicodedata.normalize("NFKC", value)
+        # Zero-width and bidi-formatting code points may visually hide a claim
+        # from a literal regex. They have no business meaning here.
+        normalized = "".join(
+            character
+            for character in normalized
+            if unicodedata.category(character) != "Cf"
+        )
+        return re.sub(r"[\t\r ]+", " ", normalized)
+
+    def _has_unqualified_complete_claim(clause: str) -> bool:
+        normalized_clause = _normalize_for_contract(clause)
+        for pattern in _FALSE_COMPLETE_CLAIM_PATTERNS:
+            for match in pattern.finditer(normalized_clause):
+                prefix = normalized_clause[max(0, match.start() - 28):match.start()]
+                if negative_prefix.search(prefix):
+                    continue
+                return True
+        return False
+
+    # Judge one semantic clause at a time. A limitation in an earlier clause
+    # (for example "不能忽视风险，但……") must not authorize a later exhaustive
+    # claim. Replacing the whole offending clause also avoids unsafe leftovers
+    # when Unicode normalization changes source-string indices.
+    parts = re.split(r"([。！？.!?；;，,\n]+)", source)
+    repaired_parts: list[str] = []
+    for index, part in enumerate(parts):
+        if index % 2 == 0 and part.strip() and _has_unqualified_complete_claim(part):
+            repaired_parts.append("仅基于本轮实际送达材料进行了分析")
+            violated = True
+        else:
+            repaired_parts.append(part)
+    return "".join(repaired_parts), violated
+
+
+def enforce_incomplete_coverage_answer(text: str, *, incomplete_coverage: bool) -> tuple[str, bool]:
+    """Return a useful answer that cannot contradict the final coverage receipt."""
+
+    if not incomplete_coverage:
+        return str(text or ""), False
+    repaired, violated = _repair_false_complete_coverage_claims(text)
+    if _COVERAGE_LIMITATION_NOTICE not in repaired:
+        repaired = _COVERAGE_LIMITATION_NOTICE + ("\n\n" + repaired if repaired.strip() else "")
+    return repaired, violated
+
+
+def repair_incomplete_coverage_claims(text: str, *, incomplete_coverage: bool) -> tuple[str, bool]:
+    """Gate a non-body output field without adding a body-level notice."""
+
+    if not incomplete_coverage:
+        return str(text or ""), False
+    return _repair_false_complete_coverage_claims(text)
 
 
 @dataclass(frozen=True)
@@ -114,6 +251,7 @@ def plan_workspace_answer_outline(
     evidence_summary: str,
     ai_service: Any,
     strategic_pack: str = "",
+    final_context_preassembled: bool = False,
     max_sections: int = 4,
     timeout_seconds: float = 45.0,
 ) -> AnswerOutline:
@@ -142,27 +280,38 @@ def plan_workspace_answer_outline(
         "而不是同一现象的另一种说法。"
     )
     strategic_block = ""
-    if (strategic_pack or "").strip():
+    if not final_context_preassembled and (strategic_pack or "").strip():
         strategic_block = (
             "战略素材（组织级的定位/判断/演进/历史观点，是出角度的主要依据）：\n"
             "<<<STRATEGIC>>>\n"
             f"{(strategic_pack or '').strip()[:13000]}\n"
             "<<<END STRATEGIC>>>\n\n"
         )
-    user_prompt = (
-        "用户问题：\n"
-        f"{question.strip()}\n\n"
-        + strategic_block +
-        "客户背景包（已知事实，不需要再确认）：\n"
-        "<<<BACKGROUND>>>\n"
-        f"{(background_pack or '').strip()[:8000]}\n"
-        "<<<END BACKGROUND>>>\n\n"
-        "已命中证据摘要（仅用于判断需要哪些角度，正文生成时会有完整证据）：\n"
-        "<<<EVIDENCE>>>\n"
-        f"{(evidence_summary or '').strip()[:6000]}\n"
-        "<<<END EVIDENCE>>>\n\n"
-        "请输出 JSON：{headline, judgmentLine, sections:[{title, hints:[]}]}"
-    )
+    if final_context_preassembled:
+        user_prompt = (
+            "用户问题：\n"
+            f"{question.strip()}\n\n"
+            "统一最终材料（已在调用边界完成总预算与覆盖回执；禁止再拼接其他资料包）：\n"
+            "<<<FINAL_CONTEXT>>>\n"
+            f"{(background_pack or '').strip()}\n"
+            "<<<END FINAL_CONTEXT>>>\n\n"
+            "请输出 JSON：{headline, judgmentLine, sections:[{title, hints:[]}]}"
+        )
+    else:
+        user_prompt = (
+            "用户问题：\n"
+            f"{question.strip()}\n\n"
+            + strategic_block +
+            "客户背景包（已知事实，不需要再确认）：\n"
+            "<<<BACKGROUND>>>\n"
+            f"{(background_pack or '').strip()[:8000]}\n"
+            "<<<END BACKGROUND>>>\n\n"
+            "已命中证据摘要（仅用于判断需要哪些角度，正文生成时会有完整证据）：\n"
+            "<<<EVIDENCE>>>\n"
+            f"{(evidence_summary or '').strip()[:6000]}\n"
+            "<<<END EVIDENCE>>>\n\n"
+            "请输出 JSON：{headline, judgmentLine, sections:[{title, hints:[]}]}"
+        )
 
     started = time.perf_counter()
     raw_response = None
@@ -534,6 +683,8 @@ def generate_multipass_answer(
     full_context: str,
     ai_service: Any,
     strategic_pack: str = "",
+    final_context_preassembled: bool = False,
+    final_context_incomplete: bool | None = None,
     writing_skill_md: str = "",
     creativity_mode: str = "strict",
     on_section_started: Callable[[int, SectionPlan], None] | None = None,
@@ -555,6 +706,15 @@ def generate_multipass_answer(
     started = time.perf_counter()
     llm_attempt_count = 0
 
+    # Coverage is an explicit call contract.  Keep the marker fallback for
+    # older callers, but determine it before creative mode removes customer
+    # material.  Creative mode may hide customer data; it may never erase a
+    # known omission or re-enable unchecked callbacks.
+    coverage_incomplete = bool(
+        final_context_incomplete is True
+        or _INCOMPLETE_COVERAGE_MARKER in str(full_context or "")
+    )
+
     # R7.10: creative 档完全清空所有客户资料喂入 —— Pass 1 也不能看到 strategic_pack /
     # background_pack / evidence_summary，否则大纲会包含客户专有名词（如"繁星计划"），
     # 然后 Pass 2 即使不再喂客户资料也会基于 hints 编造客户专属内容。
@@ -562,18 +722,55 @@ def generate_multipass_answer(
         background_pack = ""
         evidence_summary = ""
         strategic_pack = ""
-        full_context = ""
+        full_context = (
+            _INCOMPLETE_COVERAGE_MARKER + "\n实际资料覆盖不完整。"
+            if coverage_incomplete
+            else ""
+        )
 
     # Pass 1
     llm_attempt_count += 1
     outline = plan_workspace_answer_outline(
         question=question,
-        background_pack=background_pack,
-        evidence_summary=evidence_summary,
+        background_pack=(full_context if final_context_preassembled else background_pack),
+        evidence_summary=("" if final_context_preassembled else evidence_summary),
         ai_service=ai_service,
-        strategic_pack=strategic_pack,
+        strategic_pack=("" if final_context_preassembled else strategic_pack),
+        final_context_preassembled=final_context_preassembled,
         max_sections=max_sections,
     )
+    coverage_truth_violation = False
+    if coverage_incomplete:
+        repaired_headline, headline_violation = _repair_false_complete_coverage_claims(outline.headline)
+        repaired_judgment, judgment_violation = _repair_false_complete_coverage_claims(outline.judgment_line)
+        repaired_raw, raw_violation = _repair_false_complete_coverage_claims(outline.raw_response)
+        repaired_sections: list[SectionPlan] = []
+        section_plan_violation = False
+        for section_plan in outline.sections:
+            repaired_title, title_violation = _repair_false_complete_coverage_claims(section_plan.title)
+            repaired_hints: list[str] = []
+            hint_violation = False
+            for hint in section_plan.hints:
+                repaired_hint, current_hint_violation = _repair_false_complete_coverage_claims(hint)
+                repaired_hints.append(repaired_hint)
+                hint_violation = hint_violation or current_hint_violation
+            repaired_sections.append(
+                SectionPlan(title=repaired_title, hints=tuple(repaired_hints))
+            )
+            section_plan_violation = section_plan_violation or title_violation or hint_violation
+        coverage_truth_violation = (
+            headline_violation
+            or judgment_violation
+            or raw_violation
+            or section_plan_violation
+        )
+        if coverage_truth_violation:
+            outline = AnswerOutline(
+                headline=repaired_headline,
+                judgment_line=repaired_judgment,
+                sections=tuple(repaired_sections),
+                raw_response=repaired_raw,
+            )
     if on_outline_ready is not None:
         on_outline_ready(outline)
 
@@ -590,6 +787,11 @@ def generate_multipass_answer(
     # R7：creative 档完全不喂客户资料
     if creativity_mode == "creative":
         effective_full_context = ""
+    elif final_context_preassembled:
+        # The caller has already combined strategic material, thread memory,
+        # verified attributes, and retrieved evidence under one final budget.
+        # Re-prepending strategic_pack here would invalidate that receipt.
+        effective_full_context = full_context or ""
     else:
         effective_full_context = full_context or ""
         if (strategic_pack or "").strip():
@@ -618,8 +820,11 @@ def generate_multipass_answer(
                     full_context=effective_full_context,
                     previous_section_recaps=section_texts,
                     ai_service=ai_service,
+                    # 覆盖不完整时，正文必须先经过“禁止虚假完整性声明”的
+                    # 终态校验，不能把未经校验的 token 暂时推到前台或持久化层。
+                    # 这种场景只在 on_section_completed 中交付修正后的整段正文。
                     on_partial=(lambda partial, _idx=index: on_section_partial(_idx, partial))
-                    if on_section_partial is not None else None,
+                    if on_section_partial is not None and not coverage_incomplete else None,
                     max_tokens=section_max_tokens,
                     writing_skill_md=writing_skill_md,
                     creativity_mode=creativity_mode,
@@ -641,11 +846,21 @@ def generate_multipass_answer(
             )
             failure_stage = f"section_{index + 1}"
             break
+        if coverage_incomplete:
+            section_text, section_violation = _repair_false_complete_coverage_claims(section_text)
+            coverage_truth_violation = coverage_truth_violation or section_violation
         section_texts.append(section_text)
         if on_section_completed is not None:
             on_section_completed(index, plan.title, section_text)
 
     markdown = _compose_markdown(outline.headline, sections_to_generate[: len(section_texts)], section_texts)
+    markdown, final_markdown_violation = enforce_incomplete_coverage_answer(
+        markdown,
+        incomplete_coverage=coverage_incomplete,
+    )
+    coverage_truth_violation = coverage_truth_violation or final_markdown_violation
+    if coverage_truth_violation and failure_stage is None:
+        failure_stage = "coverage_truth_violation_rewritten"
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return MultipassAnswer(
         markdown=markdown,

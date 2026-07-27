@@ -23,6 +23,7 @@ function hit(overrides: Partial<DataCenterSearchHit>): DataCenterSearchHit {
 
 function originalHit(overrides: Partial<DataCenterSearchHit>): DataCenterSearchHit {
   return hit({
+    documentId: 'doc-default',
     openableKind: 'original_file',
     sourceAvailability: 'original_available',
     originalAvailable: true,
@@ -33,14 +34,38 @@ function originalHit(overrides: Partial<DataCenterSearchHit>): DataCenterSearchH
 test('file search groups duplicate hits by document and section', () => {
   const groups = buildFileSearchDisplayGroups({
     hits: [
-      originalHit({ documentId: 'doc-1', sectionLabel: '正文', excerpt: '第一段', score: 6, originalPath: '/tmp/a.docx' }),
-      originalHit({ documentId: 'doc-1', sectionLabel: '正文', excerpt: '第二段', score: 4, originalPath: '/tmp/a.docx' }),
+      originalHit({ documentId: 'doc-1', sectionLabel: '正文', excerpt: '第一段', score: 6, originalPath: null }),
+      originalHit({ documentId: 'doc-1', sectionLabel: '正文', excerpt: '第二段', score: 4, originalPath: null }),
     ],
     selectedHits: [],
   });
 
   assert.equal(groups.originalGroups.length, 1);
   assert.equal(groups.originalGroups[0]?.hits.length, 2);
+});
+
+test('file search keeps a path-free authoritative result openable by stable id', () => {
+  const authoritative = originalHit({
+    documentId: 'doc-path-free',
+    originalPath: null,
+    managedPath: null,
+    path: null,
+    markdownPath: null,
+  });
+
+  assert.equal(isOriginalFileSearchHit(authoritative), true);
+  assert.equal(buildFileSearchDisplayGroups({ hits: [authoritative] }).originalGroups.length, 1);
+});
+
+test('file search rejects path or title identity when stable document id is absent', () => {
+  const pathOnly = originalHit({
+    documentId: null,
+    title: '同名资料.docx',
+    originalPath: '/private/server/同名资料.docx',
+  });
+
+  assert.equal(isOriginalFileSearchHit(pathOnly), false);
+  assert.equal(buildFileSearchDisplayGroups({ hits: [pathOnly] }).originalGroups.length, 0);
 });
 
 test('file search keeps original files and drops system cards', () => {
@@ -91,8 +116,8 @@ test('file search brief answer ranks original files before cards', () => {
   const groups = buildFileSearchDisplayGroups({
     hits: [
       hit({ title: '系统卡片.md', openableKind: 'system_card', markdownPath: '/tmp/card.md', score: 9 }),
-      originalHit({ title: '第一篇文章.docx', originalPath: '/tmp/first.docx', score: 5 }),
-      originalHit({ title: '第二篇文章.docx', originalPath: '/tmp/second.docx', score: 3 }),
+      originalHit({ title: '第一篇文章.docx', documentId: 'doc-first', originalPath: null, score: 5 }),
+      originalHit({ title: '第二篇文章.docx', documentId: 'doc-second', originalPath: null, score: 3 }),
     ],
     selectedHits: [],
   });

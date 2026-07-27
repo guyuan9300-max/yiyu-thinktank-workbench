@@ -30,6 +30,8 @@ const SOURCE_LABEL: Record<UnifiedTodo['source'], { label: string; cls: string }
   task:           { label: '任务',     cls: 'bg-blue-50 text-blue-700' },
   meeting_action: { label: '会议待办', cls: 'bg-purple-50 text-purple-700' },
   commitment:     { label: '承诺',     cls: 'bg-emerald-50 text-emerald-700' },
+  event_line:     { label: '主线下一步', cls: 'bg-amber-50 text-amber-700' },
+  narrative_candidate: { label: 'AI 候选', cls: 'bg-cyan-50 text-cyan-700' },
 };
 
 const SEVERITY_LABEL: Record<UnifiedTodo['severity'], { label: string; cls: string }> = {
@@ -118,7 +120,7 @@ export function UnifiedTodoSection({ clientId, flash, onPromote }: UnifiedTodoSe
           <div>
             <h3 className="text-[15px] font-bold text-gray-900">下一步要做什么</h3>
             <p className="mt-0.5 text-[11px] text-gray-500">
-              跨任务、会议、承诺 union, 按紧急度排
+              汇总任务、会议、承诺、主线和待确认的 AI 建议，按紧急度排列
             </p>
           </div>
           {data && (
@@ -175,24 +177,32 @@ export function UnifiedTodoSection({ clientId, flash, onPromote }: UnifiedTodoSe
                     </span>
                   </div>
                   <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleDismiss(t, 'complete')}
-                      disabled={inAction}
-                      className="w-7 h-7 rounded-full text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 inline-flex items-center justify-center transition disabled:opacity-50"
-                      title="标记已完成 (从列表移除, 下次不再生成)"
-                    >
-                      {inAction ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDismiss(t, 'cancel')}
-                      disabled={inAction}
-                      className="w-7 h-7 rounded-full text-gray-400 hover:text-rose-600 hover:bg-rose-50 inline-flex items-center justify-center transition disabled:opacity-50"
-                      title="删除 (不再追踪, 下次也不会再生成)"
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    {t.source !== 'event_line' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleDismiss(t, 'complete')}
+                          disabled={inAction}
+                          className="w-7 h-7 rounded-full text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 inline-flex items-center justify-center transition disabled:opacity-50"
+                          title={t.source === 'narrative_candidate'
+                            ? '确认建议所述事项已完成（只记录人工判断，不写入正式承诺）'
+                            : '标记已完成 (从列表移除, 下次不再生成)'}
+                        >
+                          {inAction ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDismiss(t, 'cancel')}
+                          disabled={inAction}
+                          className="w-7 h-7 rounded-full text-gray-400 hover:text-rose-600 hover:bg-rose-50 inline-flex items-center justify-center transition disabled:opacity-50"
+                          title={t.source === 'narrative_candidate'
+                            ? '忽略这条 AI 建议（不写入正式承诺）'
+                            : '删除 (不再追踪, 下次也不会再生成)'}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => handlePromote(t)}

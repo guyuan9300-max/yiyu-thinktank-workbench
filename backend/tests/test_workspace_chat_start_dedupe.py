@@ -108,6 +108,66 @@ def test_chat_start_creates_new_run_for_different_prompt_while_running(tmp_path:
     assert count_rows(client, "chat_messages", client_id) == 4
 
 
+def test_late_first_answer_keeps_request_order_after_second_answer_finishes_first(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    client = make_client(tmp_path)
+    client_id = create_test_client_record(client, "迟到回答顺序客户")
+    executor = RecordingExecutor()
+    client.app.state.app_state.chat_answer_executor = executor
+
+    monkeypatch.setattr(
+        client.app.state.app_state.ai,
+        "generate_lightweight_text_response",
+        lambda *args, **kwargs: "真实模型替身回答",
+    )
+    model_snapshot = {
+        "profileKey": "online_primary",
+        "provider": "openai_compatible",
+        "model": "late-order-test-model",
+        "modelLabel": "迟到顺序测试模型",
+        "mode": "cloud",
+    }
+    monkeypatch.setattr(
+        client.app.state.app_state.ai,
+        "resolved_model_snapshot",
+        lambda *, task_kind="default": model_snapshot,
+    )
+    monkeypatch.setattr(client.app.state.app_state.ai, "last_model_snapshot", lambda: model_snapshot)
+
+    first = client.post(
+        f"/api/v1/clients/{client_id}/workspace/chat/start",
+        json={"prompt": "请只回复：迟到问题 A"},
+    ).json()
+    second = client.post(
+        f"/api/v1/clients/{client_id}/workspace/chat/start",
+        json={"prompt": "请只回复：较新问题 B", "threadId": first["threadId"]},
+    ).json()
+    assert len(executor.submissions) == 2
+
+    first_created_at = first["assistantMessage"]["createdAt"]
+    second_created_at = second["assistantMessage"]["createdAt"]
+    second_fn, second_args = executor.submissions[1]
+    second_fn(*second_args)
+    first_fn, first_args = executor.submissions[0]
+    first_fn(*first_args)
+
+    thread = client.get(
+        f"/api/v1/clients/{client_id}/workspace/chat/threads/{first['threadId']}"
+    ).json()
+    ids = [item["id"] for item in thread["messages"]]
+    assert ids == [
+        first["userMessage"]["id"],
+        first["assistantMessage"]["id"],
+        second["userMessage"]["id"],
+        second["assistantMessage"]["id"],
+    ]
+    messages = {item["id"]: item for item in thread["messages"]}
+    assert messages[first["assistantMessage"]["id"]]["createdAt"] == first_created_at
+    assert messages[second["assistantMessage"]["id"]]["createdAt"] == second_created_at
+
+
 def test_chat_start_creates_new_run_after_active_run_is_recovered_failed(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     client_id = create_test_client_record(client, "异步 stale 后新建客户")
@@ -300,6 +360,40 @@ def test_short_connectivity_prompt_uses_lightweight_direct_path(tmp_path: Path, 
     assert summary["creativityMode"] == "creative"
     assert summary["materialAccessMode"] == "lightweight_direct"
     assert summary["retrievalStage"] == "skipped_lightweight_direct"
+    assert summary["answerTruthContract"] == {
+        "version": "v1",
+        "verdict": "accepted",
+        "failureReason": None,
+    }
+    assert summary["strictSourceScope"]["status"] == "not_applicable"
+    assert summary["answerUsability"]["usableForDisplay"] is True
+    completed_response = client.get(
+        f"/api/v1/clients/{client_id}/workspace/chat/messages/{assistant_id}"
+    )
+    assert completed_response.status_code == 200
+    completed_message = completed_response.json()
+    assert completed_message["content"] == "星丛普通成员 AI 可用。"
+    assert completed_message["status"] == "success"
+    assert completed_message["failureReason"] is None
+
+    thread_response = client.get(
+        f"/api/v1/clients/{client_id}/workspace/chat/threads/{payload['threadId']}"
+    )
+    assert thread_response.status_code == 200
+    thread_message = next(
+        item for item in thread_response.json()["messages"] if item["id"] == assistant_id
+    )
+    assert thread_message["content"] == "星丛普通成员 AI 可用。"
+    assert thread_message["status"] == "success"
+
+    compact_response = client.get(f"/api/v1/clients/{client_id}/workspace?compactPayload=true")
+    assert compact_response.status_code == 200
+    compact_message = next(
+        item for item in compact_response.json()["recentMessages"] if item["id"] == assistant_id
+    )
+    assert compact_message["content"] == "星丛普通成员 AI 可用。"
+    assert compact_message["status"] == "success"
+    assert compact_message["failureReason"] is None
 
     run_row = client.app.state.app_state.db.fetchone(
         "SELECT status, long_answer_status, summary_status FROM client_analysis_runs WHERE id = ?",

@@ -20,6 +20,7 @@ type ImportFeedback = {
 // props 签名保持不变以避免破坏 App.tsx 的调用方；body 内未使用的 props 是历史遗留，
 // 待 App.tsx 调用方一并瘦身时再删。
 type ClientProjectSetupPageProps = {
+  clientId: string;
   clientName: string;
   modules: ClientDnaModule[];
   projectModules: ProjectModule[];
@@ -44,6 +45,7 @@ type ClientProjectSetupPageProps = {
 };
 
 export function ClientProjectSetupPage({
+  clientId,
   latestImportFeedback,
   onImportFiles,
   onImportFolder,
@@ -60,6 +62,7 @@ export function ClientProjectSetupPage({
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <button
           type="button"
+          data-testid={clientId ? `workspace-setup-document-import-trigger-${clientId}` : undefined}
           onClick={onImportFiles}
           className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#5B7BFE] px-5 py-4 text-[14px] font-bold text-white shadow-[0_12px_24px_rgba(91,123,254,0.28)] transition-colors hover:bg-[#4A6BE6]"
         >
@@ -79,6 +82,7 @@ export function ClientProjectSetupPage({
       <div className="flex justify-end">
         <button
           type="button"
+          data-testid={clientId ? `workspace-setup-continue-${clientId}` : undefined}
           onClick={onContinueWorkspace}
           className="inline-flex items-center gap-2 rounded-xl px-3 py-2 text-[13px] font-semibold text-[#4A63CF] transition-colors hover:bg-[#EEF3FF] hover:text-[#3652c9]"
         >

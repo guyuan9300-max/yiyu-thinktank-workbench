@@ -129,6 +129,12 @@ def draft_section(
     成功返回 SectionContent（含已渲染为 base64 的 charts）；
     失败 N 次后抛 SectionDraftError。
     """
+    if _ai_is_mock_mode(ai):
+        return _build_section_content(
+            plan,
+            _mock_section_payload(plan, context, section_idx=section_idx),
+        )
+
     user_prompt = _build_user_prompt(
         plan,
         context,
@@ -189,6 +195,87 @@ def draft_section(
         f"章节 #{section_idx}「{plan.title}」连续 {max_retries} 次失败："
         + "; ".join(errors[-3:])
     )
+
+
+def _ai_is_mock_mode(ai: AiService) -> bool:
+    try:
+        return str(ai.get_health().provider or "").strip() == "mock"
+    except Exception:
+        return False
+
+
+def _mock_section_payload(
+    plan: SectionPlan,
+    context: ReportPromptContext,
+    *,
+    section_idx: int,
+) -> dict[str, Any]:
+    """Return explicit test-only content without inventing customer facts."""
+
+    subject = context.event_line_name or context.client_name or "当前事件线"
+    chart_blocks = [
+        f"\n\n[CHART:{idx}]\n\n" for idx, _hint in enumerate(plan.chart_hints)
+    ]
+    markdown = (
+        f"本节围绕“{subject}”的“{plan.title}”进行本地流程联调。"
+        "当前内容只确认数据读取、章节持久化、图表生成和文件导出能力，"
+        "不代表模型对真实业务事实作出的判断。"
+        + "".join(chart_blocks)
+        + "\n\n已验证的事实边界仅来自当前事件线、任务与快照。"
+        "若来源没有提供某项结论，联调文本不会补造客户名称、经营数字或外部事实。"
+        "\n\n正式交付前应在组织统一模型可用后重新生成，并由主理人复核证据、风险与后续动作。"
+    )
+    return {
+        "markdown": markdown,
+        "citations": [],
+        "charts": [
+            {
+                "chart_hint_idx": idx,
+                "data": _mock_chart_data(hint.kind, context),
+            }
+            for idx, hint in enumerate(plan.chart_hints)
+        ],
+        "data_source_annotation": (
+            "本节数据源：当前事件线、关联任务与状态快照；"
+            "当前文本为本地 Mock 联调产物。"
+        ),
+        "confidence": 0.6,
+        "warnings": [
+            f"章节 #{section_idx + 1} 使用本地 Mock 生成，仅用于流程验证。"
+        ],
+    }
+
+
+def _mock_chart_data(kind: str, context: ReportPromptContext) -> dict[str, Any]:
+    subject = context.event_line_name or "当前事件线"
+    if kind == "timeline":
+        return {
+            "events": [
+                [context.period_start or "开始", f"{subject}报告期开始", "done"],
+                [context.period_end or "结束", "报告期结束与复核", "planned"],
+            ]
+        }
+    if kind == "progress_bar_h":
+        return {
+            "items": ["数据读取", "章节持久化", "文件导出"],
+            "before": [0, 0, 0],
+            "after": [100, 100, 100],
+            "target": 100,
+        }
+    if kind == "grouped_bar":
+        return {
+            "categories": ["读取", "持久化", "导出"],
+            "series_a_name": "联调结果",
+            "series_a_values": [1, 1, 1],
+            "series_b_name": "目标",
+            "series_b_values": [1, 1, 1],
+            "y_label": "链路状态",
+        }
+    if kind == "risk_bubble":
+        return {"risks": [["模型未接入", 2, 5, 2.0]]}
+    if kind == "pie":
+        return {"labels": ["已验证链路"], "counts": [1]}
+    return {}
 
 
 def _build_user_prompt(

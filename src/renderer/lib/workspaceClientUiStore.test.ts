@@ -98,6 +98,114 @@ test('workspace UI store merges thread messages without dropping existing messag
   assert.deepEqual(state.threadMessagesById['thread-a'].map((item) => item.id), ['m1', 'm2']);
 });
 
+test('workspace UI store settles a polled assistant message from loading to success', () => {
+  const loadingMessage = {
+    id: 'assistant-a',
+    threadId: 'thread-a',
+    role: 'assistant' as const,
+    content: '模型正在直接阅读原始文档资料包并生成回答。',
+    createdAt: '2026-07-19T00:00:00.000Z',
+    status: 'loading' as const,
+    payloadProjection: 'summary' as const,
+    evidence: [],
+    retrievalSummary: { phase: 'generating', stageLabel: '还在继续生成' },
+  };
+  const completedMessage = {
+    ...loadingMessage,
+    content: '这是已经完成的正式回答。',
+    status: 'success' as const,
+    payloadProjection: 'full' as const,
+    answerMode: 'grounded_answer' as const,
+    evidenceStatus: 'sufficient' as const,
+    evidence: [{ id: 'e-1', sourceType: 'document' as const, title: '原始资料', excerpt: '事实证据', matchedTerms: ['事实'] }],
+  };
+
+  const runningState = workspaceClientUiReducer(initialWorkspaceClientUiState, {
+    type: 'upsertThreadMessages',
+    threadId: 'thread-a',
+    messages: [loadingMessage],
+  });
+  const completedState = workspaceClientUiReducer(runningState, {
+    type: 'upsertThreadMessages',
+    threadId: 'thread-a',
+    messages: [completedMessage],
+  });
+
+  assert.equal(completedState.threadMessagesById['thread-a'][0].status, 'success');
+  assert.equal(completedState.threadMessagesById['thread-a'][0].content, '这是已经完成的正式回答。');
+  assert.equal(completedState.threadMessagesById['thread-a'][0].payloadProjection, 'full');
+});
+
+test('terminal analysis run atomically releases composer state and keeps the completed answer', () => {
+  const loadingMessage = {
+    id: 'assistant-a',
+    threadId: 'thread-a',
+    role: 'assistant' as const,
+    content: '还在继续生成',
+    createdAt: '2026-07-19T00:00:00.000Z',
+    status: 'loading' as const,
+    evidence: [],
+  };
+  const completedMessage = {
+    ...loadingMessage,
+    content: '完成答案',
+    status: 'success' as const,
+    answerMode: 'grounded_answer' as const,
+    evidenceStatus: 'sufficient' as const,
+  };
+  const running = run({ assistantMessage: loadingMessage });
+  const busyState = [
+    { type: 'setActiveRun' as const, clientId: 'client-a', run: running },
+    { type: 'setPendingQuestion' as const, clientId: 'client-a', pending: { question: '介绍客户', startedAt: 't1' } },
+    { type: 'setOptimisticMessages' as const, threadId: 'thread-a', messages: [loadingMessage] },
+    { type: 'upsertThreadMessages' as const, threadId: 'thread-a', messages: [loadingMessage] },
+  ].reduce(workspaceClientUiReducer, initialWorkspaceClientUiState);
+
+  const settled = workspaceClientUiReducer(busyState, {
+    type: 'settleAnalysisRun',
+    run: run({
+      status: 'completed',
+      progress: 100,
+      assistantMessage: completedMessage,
+    }),
+  });
+
+  assert.equal(settled.activeRunByClient['client-a'], undefined);
+  assert.equal(settled.pendingQuestionByClient['client-a'], undefined);
+  assert.equal(settled.optimisticMessagesByThread['thread-a'], undefined);
+  assert.equal(settled.threadMessagesById['thread-a'][0].status, 'success');
+  assert.equal(settled.threadMessagesById['thread-a'][0].content, '完成答案');
+});
+
+test('late terminal response cannot clear a newer active analysis run', () => {
+  const newerRun = run({ id: 'run-2', question: '第二个问题' });
+  const stateWithNewerRun = [
+    { type: 'setActiveRun' as const, clientId: 'client-a', run: newerRun },
+    { type: 'setPendingQuestion' as const, clientId: 'client-a', pending: { question: '第二个问题', startedAt: 't2' } },
+  ].reduce(workspaceClientUiReducer, initialWorkspaceClientUiState);
+
+  const afterLateResponse = workspaceClientUiReducer(stateWithNewerRun, {
+    type: 'settleAnalysisRun',
+    run: run({
+      id: 'run-1',
+      status: 'completed',
+      assistantMessage: {
+        id: 'assistant-a',
+        threadId: 'thread-a',
+        role: 'assistant',
+        content: '第一个问题的完成答案',
+        createdAt: '2026-07-19T00:00:00.000Z',
+        status: 'success',
+        evidence: [],
+      },
+    }),
+  });
+
+  assert.equal(afterLateResponse.activeRunByClient['client-a'].id, 'run-2');
+  assert.equal(afterLateResponse.pendingQuestionByClient['client-a'].question, '第二个问题');
+  assert.equal(afterLateResponse.threadMessagesById['thread-a'][0].content, '第一个问题的完成答案');
+});
+
 test('workspace UI store ignores unchanged thread message payloads', () => {
   const message = {
     id: 'm1',
@@ -121,6 +229,72 @@ test('workspace UI store ignores unchanged thread message payloads', () => {
 
   assert.equal(nextState, state);
   assert.equal(nextState.threadMessagesById['thread-a'], state.threadMessagesById['thread-a']);
+});
+
+test('workspace summary refresh cannot erase evidence already loaded from thread detail', () => {
+  const completeMessage = {
+    id: 'm-full',
+    threadId: 'thread-a',
+    role: 'assistant' as const,
+    content: '完整回答',
+    createdAt: '2026-07-19T00:00:00.000Z',
+    status: 'success' as const,
+    payloadProjection: 'full' as const,
+    evidence: [{ id: 'e-1', sourceType: 'document', title: '证据', excerpt: '完整证据', matchedTerms: ['证据'] }],
+    retrievalSummary: { selectedHits: [{ id: 'hit-1' }] },
+  };
+  const withDetail = workspaceClientUiReducer(initialWorkspaceClientUiState, {
+    type: 'upsertThreadMessages',
+    threadId: 'thread-a',
+    messages: [completeMessage],
+  });
+  const afterSummaryRefresh = workspaceClientUiReducer(withDetail, {
+    type: 'upsertThreadMessages',
+    threadId: 'thread-a',
+    messages: [{
+      ...completeMessage,
+      payloadProjection: 'summary',
+      evidence: [],
+      retrievalSummary: {},
+    }],
+  });
+
+  const preserved = afterSummaryRefresh.threadMessagesById['thread-a'][0];
+  assert.deepEqual(preserved.evidence, completeMessage.evidence);
+  assert.deepEqual(preserved.retrievalSummary, completeMessage.retrievalSummary);
+  assert.equal(preserved.payloadProjection, 'full');
+});
+
+test('thread detail upgrades a workspace summary to the full payload', () => {
+  const summary = {
+    id: 'm-upgrade',
+    threadId: 'thread-a',
+    role: 'assistant' as const,
+    content: '回答',
+    createdAt: '2026-07-19T00:00:00.000Z',
+    status: 'success' as const,
+    payloadProjection: 'summary' as const,
+    evidence: [],
+    retrievalSummary: {},
+  };
+  const withSummary = workspaceClientUiReducer(initialWorkspaceClientUiState, {
+    type: 'upsertThreadMessages',
+    threadId: 'thread-a',
+    messages: [summary],
+  });
+  const withDetail = workspaceClientUiReducer(withSummary, {
+    type: 'upsertThreadMessages',
+    threadId: 'thread-a',
+    messages: [{
+      ...summary,
+      payloadProjection: 'full',
+      evidence: [{ id: 'e-2', sourceType: 'document', title: '证据', excerpt: '详情证据', matchedTerms: ['证据'] }],
+      retrievalSummary: { selectedHits: [{ id: 'hit-2' }] },
+    }],
+  });
+
+  assert.equal(withDetail.threadMessagesById['thread-a'][0].payloadProjection, 'full');
+  assert.equal(withDetail.threadMessagesById['thread-a'][0].evidence.length, 1);
 });
 
 test('workspace UI store persists file search and link import state per client', () => {

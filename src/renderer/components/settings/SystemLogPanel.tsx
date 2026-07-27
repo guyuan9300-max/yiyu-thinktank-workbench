@@ -40,6 +40,7 @@ function formatTs(ts: string) {
 export function SystemLogPanel() {
   const [logs, setLogs] = useState<SystemLogEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
 
   const today = formatDateInputValue(new Date());
@@ -50,11 +51,13 @@ export function SystemLogPanel() {
   const [keyword, setKeyword] = useState('');
 
   const [isExporting, setIsExporting] = useState(false);
+  const [exportMessage, setExportMessage] = useState('');
   const [copied, setCopied] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
 
   const loadLogs = useCallback(async () => {
     setIsLoading(true);
+    setLoadError('');
     try {
       const res = await getSystemLogs({
         startDate: startDate || undefined,
@@ -65,8 +68,9 @@ export function SystemLogPanel() {
         limit: 500,
       });
       setLogs(res.entries);
-    } catch {
+    } catch (error) {
       setLogs([]);
+      setLoadError(error instanceof Error ? error.message : '日志加载失败，请稍后重试。');
     } finally {
       setIsLoading(false);
     }
@@ -78,6 +82,7 @@ export function SystemLogPanel() {
 
   const handleExport = async (mode: 'today' | 'range') => {
     setIsExporting(true);
+    setExportMessage('');
     try {
       const params = mode === 'today'
         ? { startDate: today, endDate: today, source: source || undefined }
@@ -90,8 +95,9 @@ export function SystemLogPanel() {
       a.download = `yiyu-logs-${mode === 'today' ? today : `${startDate}-${endDate}`}.md`;
       a.click();
       URL.revokeObjectURL(url);
+      setExportMessage('日志已导出。');
     } catch (err) {
-      console.error('导出日志失败', err);
+      setExportMessage(err instanceof Error ? err.message : '日志导出失败，请稍后重试。');
     } finally {
       setIsExporting(false);
     }
@@ -246,6 +252,17 @@ export function SystemLogPanel() {
         </button>
       </div>
 
+      {exportMessage && (
+        <div className={`flex items-center gap-2 rounded-2xl border px-4 py-3 text-[13px] font-medium ${
+          exportMessage === '日志已导出。'
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+            : 'border-amber-200 bg-amber-50 text-amber-700'
+        }`}>
+          {exportMessage === '日志已导出。' ? <Download size={14} /> : <AlertTriangle size={14} />}
+          {exportMessage}
+        </div>
+      )}
+
       {copyMessage && (
         <div className={`flex items-center gap-2 px-4 py-3 rounded-2xl text-[13px] font-medium ${
           copied
@@ -262,6 +279,18 @@ export function SystemLogPanel() {
         {isLoading && logs.length === 0 ? (
           <div className="flex items-center justify-center py-16">
             <Loader2 size={20} className="text-slate-300 animate-spin" />
+          </div>
+        ) : loadError ? (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-8 text-center">
+            <p className="text-[13px] font-medium text-rose-700">日志加载失败</p>
+            <p className="mt-1 text-[11px] text-rose-600">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => void loadLogs()}
+              className="mt-4 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-[12px] font-medium text-rose-700 hover:bg-rose-100"
+            >
+              重新加载
+            </button>
           </div>
         ) : logs.length === 0 ? (
           <div className="text-center py-16">

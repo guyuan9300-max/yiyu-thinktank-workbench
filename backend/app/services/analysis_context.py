@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -28,12 +29,17 @@ from app.services.analysis_center import (
     resolve_judgment_bundle,
 )
 from app.services.knowledge_v2 import fetch_document_cards, retrieve_knowledge_bundle
+from app.services.data_center_access import (
+    DataCenterAccessContext,
+    active_queryable_document_allowlist,
+)
 from app.services.memory_foundation import (
     get_client_memory_status,
     get_client_notebook_response,
     get_event_line_memory_response,
     get_task_memory_enrichment,
 )
+from app.services.typed_document_scope import resolve_typed_document_allowlist
 
 _CHAT_PROCESS_LEAK_MARKERS = (
     "analysis-first",
@@ -128,6 +134,238 @@ def _dump_items(items: Any) -> list[dict[str, Any]]:
         if dumped:
             result.append(dumped)
     return result
+
+
+_DOCUMENT_BACKED_EVIDENCE_TYPES = {
+    "document",
+    "v2_document",
+    "document_card",
+    "document_finding",
+    "source_registry",
+}
+
+
+def _filter_derived_items_by_active_documents(
+    db: Database,
+    *,
+    client_id: str | None,
+    items: list[dict[str, Any]],
+    active_document_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Remove cached claims whose document evidence is no longer authorized.
+
+    Human/business records without document evidence remain valid.  Once a
+    projection names an evidence card, however, a missing or revoked
+    document-backed card invalidates that projection at this LLM boundary.
+    """
+
+    if not client_id or not items:
+        return [] if not client_id else items
+    evidence_ids_by_item: list[set[str]] = []
+    direct_document_refs_by_item: list[set[str]] = []
+    requested_ids: set[str] = set()
+    requested_document_refs: set[str] = set()
+    for item in items:
+        evidence_ids: set[str] = set()
+        for key in ("evidenceIds", "evidence_ids", "supportIds", "support_ids", "opposeIds", "oppose_ids"):
+            values = item.get(key)
+            if isinstance(values, (list, tuple, set)):
+                evidence_ids.update(
+                    str(value or "").strip()
+                    for value in values
+                    if str(value or "").strip()
+                )
+        direct_document_refs = {
+            str(item.get(key) or "").strip()
+            for key in (
+                "documentId",
+                "document_id",
+                "sourceDocumentId",
+                "source_document_id",
+                "v2DocumentId",
+                "v2_document_id",
+                "knowledgeDocumentId",
+                "knowledge_document_id",
+            )
+            if str(item.get(key) or "").strip()
+        }
+        source_type = str(item.get("sourceType") or item.get("source_type") or "").strip()
+        if source_type in {"document", "v2_document"}:
+            source_id = str(item.get("sourceId") or item.get("source_id") or "").strip()
+            source_ref = str(item.get("sourceRef") or item.get("source_ref") or "").strip()
+            direct_document_refs.update(value for value in (source_id, source_ref) if value)
+        evidence_ids_by_item.append(evidence_ids)
+        direct_document_refs_by_item.append(direct_document_refs)
+        requested_ids.update(evidence_ids)
+        requested_document_refs.update(direct_document_refs)
+    if not requested_ids and not requested_document_refs:
+        return items
+
+    rows: list[Any] = []
+    if requested_ids:
+        placeholders = ",".join("?" for _ in requested_ids)
+        try:
+            rows = db.fetchall(
+                f"""
+                SELECT id, source_type, document_id
+                  FROM evidence_cards
+                 WHERE client_id=? AND id IN ({placeholders})
+                """,
+                (client_id, *sorted(requested_ids)),
+            )
+        except Exception:
+            return [
+                item
+                for item, evidence_ids, document_refs in zip(
+                    items, evidence_ids_by_item, direct_document_refs_by_item
+                )
+                if not evidence_ids and not document_refs
+            ]
+
+    cards = {str(row["id"]): dict(row) for row in rows}
+    invalid_ids: set[str] = set()
+    for evidence_id in requested_ids:
+        row = cards.get(evidence_id)
+        if row is None:
+            invalid_ids.add(evidence_id)
+            continue
+        document_id = str(row.get("document_id") or "").strip()
+        source_type = str(row.get("source_type") or "").strip()
+        if document_id:
+            if document_id not in active_document_ids:
+                invalid_ids.add(evidence_id)
+        elif source_type in _DOCUMENT_BACKED_EVIDENCE_TYPES:
+            invalid_ids.add(evidence_id)
+    invalid_document_refs: set[str] = set()
+    if requested_document_refs:
+        placeholders = ",".join("?" for _ in requested_document_refs)
+        references = tuple(sorted(requested_document_refs))
+        try:
+            document_rows = db.fetchall(
+                f"""
+                SELECT d.id AS document_id, d.id AS reference_id
+                  FROM documents d
+                 WHERE d.client_id=? AND d.id IN ({placeholders})
+                UNION ALL
+                SELECT d.id AS document_id, vd.id AS reference_id
+                  FROM v2_documents vd
+                  JOIN documents d ON d.id=vd.document_id AND d.client_id=vd.client_id
+                 WHERE vd.client_id=? AND vd.id IN ({placeholders})
+                UNION ALL
+                SELECT d.id AS document_id, kd.id AS reference_id
+                  FROM knowledge_documents kd
+                  JOIN documents d ON d.id=kd.document_id AND d.client_id=kd.client_id
+                 WHERE kd.client_id=? AND kd.id IN ({placeholders})
+                """,
+                (
+                    client_id,
+                    *references,
+                    client_id,
+                    *references,
+                    client_id,
+                    *references,
+                ),
+            )
+        except Exception:
+            invalid_document_refs = set(requested_document_refs)
+        else:
+            physical_ids_by_ref: dict[str, set[str]] = {}
+            for row in document_rows:
+                reference_id = str(row["reference_id"] or "").strip()
+                physical_id = str(row["document_id"] or "").strip()
+                if reference_id and physical_id:
+                    physical_ids_by_ref.setdefault(reference_id, set()).add(physical_id)
+            invalid_document_refs = {
+                reference
+                for reference in requested_document_refs
+                if len(physical_ids_by_ref.get(reference, set())) != 1
+                or not (physical_ids_by_ref.get(reference, set()) & active_document_ids)
+            }
+    return [
+        item
+        for item, evidence_ids, document_refs in zip(
+            items, evidence_ids_by_item, direct_document_refs_by_item
+        )
+        if not (evidence_ids & invalid_ids)
+        and not (document_refs & invalid_document_refs)
+    ]
+
+
+def _sanitize_judgment_bundle_by_active_documents(
+    db: Database,
+    *,
+    client_id: str | None,
+    bundle: dict[str, Any] | None,
+    active_document_ids: set[str],
+) -> dict[str, Any] | None:
+    """Apply the same document authority decision to nested judgment payloads.
+
+    Page callers consume both the flattened judgment lists and the original
+    bundle.  Filtering only the lists would leave a second path by which a
+    revoked document-backed claim could still reach routing or an LLM prompt.
+    """
+
+    if not bundle or not client_id:
+        return None
+    sanitized = dict(bundle)
+    baseline = sanitized.get("baselineJudgment")
+    if isinstance(baseline, dict):
+        allowed_baseline = _filter_derived_items_by_active_documents(
+            db,
+            client_id=client_id,
+            items=[dict(baseline)],
+            active_document_ids=active_document_ids,
+        )
+        sanitized["baselineJudgment"] = allowed_baseline[0] if allowed_baseline else None
+    overlays = sanitized.get("overlayDeltas")
+    if isinstance(overlays, list):
+        sanitized["overlayDeltas"] = _filter_derived_items_by_active_documents(
+            db,
+            client_id=client_id,
+            items=[dict(item) for item in overlays if isinstance(item, dict)],
+            active_document_ids=active_document_ids,
+        )
+    return sanitized
+
+
+def _sanitize_context_pack_by_active_documents(
+    db: Database,
+    *,
+    client_id: str | None,
+    context_pack: dict[str, Any] | None,
+    active_document_ids: set[str],
+) -> dict[str, Any] | None:
+    """Remove document-derived payloads that lack a current authority chain.
+
+    Older context packs did not store row-level document dependencies.  Their
+    DNA module summaries therefore cannot be re-authorized after a source
+    revoke and must fail closed at the LLM boundary.  Business-owned client,
+    task, meeting, module and flow fields remain usable.  Embedded analysis
+    objects are retained only when all named evidence cards are still backed
+    by active/queryable documents.
+    """
+
+    if not context_pack or not client_id:
+        return None
+    sanitized = dict(context_pack)
+    payload = sanitized.get("payload")
+    if not isinstance(payload, dict):
+        return sanitized
+    safe_payload = dict(payload)
+    # These summaries were assembled from document cards without persisting
+    # their exact source dependencies.  Do not guess which source they used.
+    safe_payload.pop("dnaModules", None)
+    for key in ("themes", "conflicts", "openQuestions"):
+        values = safe_payload.get(key)
+        if isinstance(values, list):
+            safe_payload[key] = _filter_derived_items_by_active_documents(
+                db,
+                client_id=client_id,
+                items=[dict(item) for item in values if isinstance(item, dict)],
+                active_document_ids=active_document_ids,
+            )
+    sanitized["payload"] = safe_payload
+    return sanitized
 
 
 def _clean_text(value: str | None) -> str:
@@ -301,10 +539,17 @@ def build_client_page_context_pack(
     intent: PageIntentRecord | None = None,
     include_raw_evidence: bool = False,
     workspace: ClientWorkspaceLike | None = None,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> PageContextPackRecord:
     resolved_intent = intent or infer_page_intent(prompt, page)
     retrieval_settings = get_retrieval_model_settings(db)
     embedding_signature = retrieval_embedding_signature(retrieval_settings)
+    active_document_ids, _active_document_receipts = active_queryable_document_allowlist(
+        db,
+        client_id=client_id,
+        context=access_context,
+    )
+    active_document_id_set = set(active_document_ids)
 
     analysis_center: dict[str, Any] | None = None
     context_pack: dict[str, Any] | None = None
@@ -334,7 +579,11 @@ def build_client_page_context_pack(
         latest_run_logs = _dump_items(getattr(workspace, "latestRunLogs", []))
         related_tasks = _dump_items(getattr(workspace, "relatedTasks", []))
         related_meetings = _dump_items(getattr(workspace, "meetings", []))
-        related_documents = _dump_items(getattr(workspace, "documentCards", []))
+        related_documents = [
+            item
+            for item in _dump_items(getattr(workspace, "documentCards", []))
+            if str(item.get("documentId") or "").strip() in active_document_id_set
+        ]
         notebook_summary = _as_dict(getattr(workspace, "notebookSummary", None)) or None
         memory_status = _as_dict(getattr(workspace, "memoryStatus", None)) or {}
         if memory_status:
@@ -355,7 +604,17 @@ def build_client_page_context_pack(
         latest_conflicts = _dump_items(list_conflict_groups(db, client_id, limit=8))
         latest_open_questions = _dump_items(list_open_questions(db, client_id, limit=8))
         latest_run_logs = _dump_items(list_runtime_run_logs(db, client_id, limit=8))
-        related_documents = [dict(item) for item in fetch_document_cards(db, client_id, data_dir=data_dir, limit=80)]
+        related_documents = [
+            dict(item)
+            for item in fetch_document_cards(
+                db,
+                client_id,
+                data_dir=data_dir,
+                limit=80,
+                access_context=access_context,
+            )
+            if str(item.get("documentId") or "").strip() in active_document_id_set
+        ]
 
         task_rows = db.fetchall(
             """
@@ -436,6 +695,18 @@ def build_client_page_context_pack(
             ),
         }
 
+    context_pack = _sanitize_context_pack_by_active_documents(
+        db,
+        client_id=client_id,
+        context_pack=context_pack,
+        active_document_ids=active_document_id_set,
+    )
+    judgment_bundle = _sanitize_judgment_bundle_by_active_documents(
+        db,
+        client_id=client_id,
+        bundle=judgment_bundle,
+        active_document_ids=active_document_id_set,
+    )
     official_judgments, candidate_judgments = _split_judgments(latest_judgments)
     overlay_judgments = []
     if judgment_bundle and isinstance(judgment_bundle.get("baselineJudgment"), dict):
@@ -456,10 +727,12 @@ def build_client_page_context_pack(
             if item not in candidate_judgments:
                 candidate_judgments.append(item)
 
-    evidence_cards = _dump_items(
+    evidence_cards: list[dict[str, Any]] = []
+    for evidence_card in _dump_items(
         db.fetchall(
             """
-            SELECT id, source_type, source_id, source_ref, normalized_claim, confidence, time_anchor, review_state, updated_at
+            SELECT id, source_type, source_id, source_ref, normalized_claim, confidence,
+                   time_anchor, review_state, document_id, updated_at
             FROM evidence_cards
             WHERE client_id = ?
             ORDER BY updated_at DESC
@@ -467,6 +740,39 @@ def build_client_page_context_pack(
             """,
             (client_id,),
         )
+    ):
+        evidence_document_id = str(evidence_card.pop("document_id", "") or "").strip()
+        evidence_source_type = str(evidence_card.get("source_type") or "").strip()
+        if evidence_document_id:
+            if evidence_document_id not in active_document_id_set:
+                continue
+        elif evidence_source_type in _DOCUMENT_BACKED_EVIDENCE_TYPES:
+            continue
+        evidence_cards.append(evidence_card)
+
+    official_judgments = _filter_derived_items_by_active_documents(
+        db,
+        client_id=client_id,
+        items=official_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    candidate_judgments = _filter_derived_items_by_active_documents(
+        db,
+        client_id=client_id,
+        items=candidate_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    latest_topics = _filter_derived_items_by_active_documents(
+        db,
+        client_id=client_id,
+        items=latest_topics,
+        active_document_ids=active_document_id_set,
+    )
+    latest_conflicts = _filter_derived_items_by_active_documents(
+        db,
+        client_id=client_id,
+        items=latest_conflicts,
+        active_document_ids=active_document_id_set,
     )
 
     should_pull_raw = bool(include_raw_evidence or resolved_intent.requiresRawEvidence)
@@ -477,7 +783,14 @@ def build_client_page_context_pack(
     }
 
     if should_pull_raw and _clean_text(prompt):
-        bundle = retrieve_knowledge_bundle(db, data_dir, client_id, prompt)
+        bundle = retrieve_knowledge_bundle(
+            db,
+            data_dir,
+            client_id,
+            prompt,
+            access_context=access_context,
+            allowed_document_ids=active_document_ids,
+        )
         raw_evidence = [
             {
                 "title": item.title,
@@ -566,7 +879,14 @@ def build_client_page_context_pack(
     pack.routeDecision = route_decision
 
     if route_decision.shouldUseRawEvidence and not pack.rawEvidence and _clean_text(prompt):
-        bundle = retrieve_knowledge_bundle(db, data_dir, client_id, prompt)
+        bundle = retrieve_knowledge_bundle(
+            db,
+            data_dir,
+            client_id,
+            prompt,
+            access_context=access_context,
+            allowed_document_ids=active_document_ids,
+        )
         pack.rawEvidence = [
             {
                 "title": item.title,
@@ -690,6 +1010,7 @@ def build_task_page_context_pack(
     page: str = "task_detail",
     intent: PageIntentRecord | None = None,
     include_raw_evidence: bool = False,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> PageContextPackRecord:
     resolved_intent = intent or infer_page_intent(prompt, page)
     retrieval_settings = get_retrieval_model_settings(db)
@@ -794,9 +1115,51 @@ def build_task_page_context_pack(
     theme_clusters: list[dict[str, Any]] = []
     related_tasks: list[dict[str, Any]] = []
     related_meetings: list[dict[str, Any]] = []
-    related_documents: list[dict[str, Any]] = attachments.copy()
+    related_documents: list[dict[str, Any]] = []
     notebook_summary: dict[str, Any] | None = None
     memory_facts: list[str] = []
+    task_document_allowlist = (
+        resolve_typed_document_allowlist(
+            db,
+            client_id=client_id,
+            event_line_ids={event_line_id} if event_line_id else set(),
+            task_ids={task_id},
+            as_of=date.max,
+        )
+        if client_id
+        else []
+    )
+    active_client_document_ids, _active_client_document_receipts = (
+        active_queryable_document_allowlist(
+            db,
+            client_id=client_id,
+            context=access_context,
+        )
+        if client_id
+        else ([], {})
+    )
+    active_client_document_id_set = set(active_client_document_ids)
+    task_document_allowlist = [
+        document_id
+        for document_id in task_document_allowlist
+        if document_id in active_client_document_id_set
+    ]
+    active_task_document_id_set = set(task_document_allowlist)
+    attachments = [
+        item
+        for item in attachments
+        if str(item.get("documentId") or "").strip() in active_task_document_id_set
+    ]
+    related_documents = attachments.copy()
+    context_preview["attachmentCount"] = len(attachments)
+    document_scope_receipt = {
+        "contractVersion": "typed-document-scope-v1+active-queryable-receipt-v2",
+        "clientId": client_id,
+        "eventLineIds": [event_line_id] if event_line_id else [],
+        "taskIds": [task_id],
+        "allowedDocumentIds": task_document_allowlist,
+        "authorityValidated": True,
+    }
 
     if not is_personal_task:
         memory_hints, _background_readiness, linked_facts = get_task_memory_enrichment(
@@ -815,8 +1178,13 @@ def build_task_page_context_pack(
             related_documents.append({"sourceType": "event_line_memory", "snapshot": event_line_memory})
 
     if client_id:
-        notebook_response = get_client_notebook_response(db, client_id)
-        notebook_summary = _as_dict(notebook_response.organizationNotebookSnapshot) or None
+        # 组织笔记是 client 级聚合且没有逐条来源范围。任务绑定 event_line 时，
+        # 直接返回整份笔记会把兄弟事件线任务暴露给任务 AI；此处必须失败关闭。
+        if event_line_id:
+            notebook_summary = None
+        else:
+            notebook_response = get_client_notebook_response(db, client_id)
+            notebook_summary = _as_dict(notebook_response.organizationNotebookSnapshot) or None
 
         resolved_context_pack, _ = resolve_context_pack(
             db,
@@ -846,47 +1214,91 @@ def build_task_page_context_pack(
         judgment_bundle = _as_dict(resolved_judgment_bundle) or None
         resolution_trace = _as_dict(resolved_judgment_bundle.resolutionTrace) if resolved_judgment_bundle.resolutionTrace else None
 
-        judgment_rows = _dump_items(list_judgment_versions(db, client_id, limit=12))
+        judgment_rows = _dump_items(
+            list_judgment_versions(
+                db,
+                client_id,
+                limit=12,
+                target_type="event_line" if event_line_id else "client",
+                target_id=event_line_id or client_id,
+            )
+        )
+        context_pack = _sanitize_context_pack_by_active_documents(
+            db,
+            client_id=client_id,
+            context_pack=context_pack,
+            active_document_ids=active_client_document_id_set,
+        )
+        judgment_bundle = _sanitize_judgment_bundle_by_active_documents(
+            db,
+            client_id=client_id,
+            bundle=judgment_bundle,
+            active_document_ids=active_client_document_id_set,
+        )
         official_judgments, candidate_judgments = _split_judgments(judgment_rows)
         if judgment_bundle and isinstance(judgment_bundle.get("baselineJudgment"), dict):
             baseline = judgment_bundle["baselineJudgment"]
             baseline_id = str(baseline.get("id") or "")
+            baseline_target_type = str(baseline.get("targetType") or baseline.get("target_type") or "")
+            baseline_target_id = str(baseline.get("targetId") or baseline.get("target_id") or "")
+            expected_target_type = "event_line" if event_line_id else "client"
+            expected_target_id = event_line_id or client_id
             official_ids = {str(item.get("id") or "") for item in official_judgments}
             candidate_ids = {str(item.get("id") or "") for item in candidate_judgments}
             baseline_status = str(baseline.get("status") or "").strip().lower()
             baseline_authority = str(baseline.get("authorityLevel") or "").strip().lower()
-            if baseline_status == "approved" or baseline_authority == "approved":
+            baseline_matches_scope = (
+                baseline_target_type == expected_target_type
+                and baseline_target_id == expected_target_id
+            )
+            if baseline_matches_scope and (baseline_status == "approved" or baseline_authority == "approved"):
                 if baseline_id and baseline_id not in official_ids:
                     official_judgments.append(baseline)
-            elif baseline_id and baseline_id not in candidate_ids:
+            elif baseline_matches_scope and baseline_id and baseline_id not in candidate_ids:
                 candidate_judgments.append(baseline)
 
-        open_questions = _dump_items(list_open_questions(db, client_id, limit=12))
-        conflicts = _dump_items(list_conflict_groups(db, client_id, limit=12))
-        theme_clusters = _dump_items(list_theme_clusters(db, client_id, limit=8))
-
         if event_line_id:
-            open_questions = [
-                item for item in open_questions
-                if str(item.get("scopeType") or item.get("targetType") or "") in {"event_line", "client"}
-                and str(item.get("scopeId") or item.get("targetId") or "") in {event_line_id, client_id}
-            ]
-            conflicts = [
-                item for item in conflicts
-                if str(item.get("scopeType") or item.get("targetType") or "") in {"event_line", "client"}
-                and str(item.get("scopeId") or item.get("targetId") or "") in {event_line_id, client_id}
-            ]
+            open_questions = _dump_items(
+                list_open_questions(
+                    db, client_id, limit=12, scope_type="event_line", scope_id=event_line_id
+                )
+            )
+            conflicts = _dump_items(
+                list_conflict_groups(
+                    db, client_id, limit=12, scope_type="event_line", scope_id=event_line_id
+                )
+            )
+            theme_clusters = _dump_items(
+                list_theme_clusters(
+                    db, client_id, limit=8, scope_type="event_line", scope_id=event_line_id
+                )
+            )
+        else:
+            open_questions = _dump_items(
+                list_open_questions(db, client_id, limit=12, scope_type="client", scope_id=client_id)
+            )
+            conflicts = _dump_items(
+                list_conflict_groups(db, client_id, limit=12, scope_type="client", scope_id=client_id)
+            )
+            theme_clusters = _dump_items(
+                list_theme_clusters(db, client_id, limit=8, scope_type="client", scope_id=client_id)
+            )
 
-        related_task_rows = db.fetchall(
-            """
-            SELECT id, title, description, status, updated_at, event_line_id
-            FROM tasks
-            WHERE id != ? AND (client_id = ? OR (? != '' AND event_line_id = ?))
-              AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
-            ORDER BY updated_at DESC
-            LIMIT 16
-            """,
-            (task_id, client_id, event_line_id or "", event_line_id or ""),
+        # 任务 AI 的项目上下文只能由稳定 event_line_id 建立；同客户不是项目关系。
+        related_task_rows = (
+            db.fetchall(
+                """
+                SELECT id, title, description, status, updated_at, event_line_id
+                FROM tasks
+                WHERE id != ? AND client_id = ? AND event_line_id = ?
+                  AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
+                ORDER BY updated_at DESC
+                LIMIT 16
+                """,
+                (task_id, client_id, event_line_id),
+            )
+            if event_line_id
+            else []
         )
         related_tasks = [
             {
@@ -900,15 +1312,26 @@ def build_task_page_context_pack(
             for row in related_task_rows
         ]
 
-        meeting_rows = db.fetchall(
-            """
-            SELECT id, title, stage, updated_at
-            FROM meetings
-            WHERE client_id = ?
-            ORDER BY updated_at DESC
-            LIMIT 12
-            """,
-            (client_id,),
+        meeting_rows = (
+            db.fetchall(
+                """
+                SELECT m.id, m.title, m.stage, m.updated_at
+                FROM meetings m
+                WHERE m.client_id = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM event_line_activities ela
+                      WHERE ela.event_line_id = ?
+                        AND ela.source_type = 'meeting'
+                        AND ela.source_id = m.id
+                  )
+                ORDER BY m.updated_at DESC
+                LIMIT 12
+                """,
+                (client_id, event_line_id),
+            )
+            if event_line_id
+            else []
         )
         related_meetings = [
             {
@@ -921,7 +1344,53 @@ def build_task_page_context_pack(
         ]
 
         if not attachments:
-            related_documents.extend(fetch_document_cards(db, client_id, data_dir=data_dir, limit=10))
+            allowed_document_id_set = set(task_document_allowlist)
+            candidate_cards = fetch_document_cards(
+                db,
+                client_id,
+                data_dir=data_dir,
+                limit=10,
+                access_context=access_context,
+            )
+
+            def _task_can_use_document_card(card: dict[str, Any]) -> bool:
+                document_id = str(card.get("documentId") or "").strip()
+                if document_id not in active_client_document_id_set:
+                    return False
+                if document_id in allowed_document_id_set:
+                    return True
+                if not event_line_id:
+                    return True
+                source_entity_type = str(card.get("sourceEntityType") or "").strip()
+                source_entity_id = str(card.get("sourceEntityId") or "").strip()
+                if document_id and not source_entity_type and not source_entity_id:
+                    scope_row = db.fetchone(
+                        """
+                        SELECT
+                            COALESCE(NULLIF(d.source_entity_type, ''), NULLIF(vd.source_entity_type, ''), '') AS source_entity_type,
+                            COALESCE(NULLIF(d.source_entity_id, ''), NULLIF(vd.source_entity_id, ''), '') AS source_entity_id
+                        FROM documents d
+                        LEFT JOIN v2_documents vd
+                          ON vd.client_id = d.client_id
+                         AND (vd.document_id = d.id OR vd.id = ?)
+                        WHERE d.client_id = ?
+                          AND (d.id = ? OR vd.id = ? OR vd.document_id = ?)
+                        LIMIT 1
+                        """,
+                        (document_id, client_id, document_id, document_id, document_id),
+                    )
+                    if scope_row:
+                        source_entity_type = str(scope_row["source_entity_type"] or "").strip()
+                        source_entity_id = str(scope_row["source_entity_id"] or "").strip()
+                # 客户级原始资料属于主路背景；已经明确挂到其他任务/项目/事件线的资料，
+                # 必须通过 typed-document-scope 关系进入，不能靠客户级兜底串线。
+                return not source_entity_type and not source_entity_id
+
+            related_documents.extend(
+                card
+                for card in candidate_cards
+                if _task_can_use_document_card(card)
+            )
 
     raw_evidence: list[dict[str, Any]] = []
     should_pull_raw = bool(include_raw_evidence or resolved_intent.requiresRawEvidence)
@@ -935,7 +1404,14 @@ def build_task_page_context_pack(
             ]
         ).strip()
         if retrieval_query:
-            bundle = retrieve_knowledge_bundle(db, data_dir, client_id, retrieval_query)
+            bundle = retrieve_knowledge_bundle(
+                db,
+                data_dir,
+                client_id,
+                retrieval_query,
+                access_context=access_context,
+                allowed_document_ids=task_document_allowlist,
+            )
             raw_evidence = [
                 {
                     "title": item.title,
@@ -948,6 +1424,23 @@ def build_task_page_context_pack(
                 }
                 for item in bundle.citations[:10]
             ]
+
+    official_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=official_judgments,
+        active_document_ids=active_client_document_id_set,
+    )
+    candidate_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=candidate_judgments,
+        active_document_ids=active_client_document_id_set,
+    )
+    conflicts = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=conflicts,
+        active_document_ids=active_client_document_id_set,
+    )
+    theme_clusters = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=theme_clusters,
+        active_document_ids=active_client_document_id_set,
+    )
 
     missing_context: list[str] = []
     if not client_id:
@@ -984,7 +1477,12 @@ def build_task_page_context_pack(
         relatedDocuments=related_documents,
         notebookSummary=notebook_summary,
         memoryFacts=list(dict.fromkeys([*memory_facts, task_note]))[:24],
-        contextPack={"taskContextPreview": context_preview, "understanding": understanding_snapshot, "eventLineMemory": event_line_memory},
+        contextPack={
+            "taskContextPreview": context_preview,
+            "understanding": understanding_snapshot,
+            "eventLineMemory": event_line_memory,
+            "documentScopeReceipt": document_scope_receipt,
+        },
         judgmentBundle=judgment_bundle,
         resolutionTrace=resolution_trace,
         stateProjection={
@@ -996,6 +1494,7 @@ def build_task_page_context_pack(
             "eventLineCurrentBlocker": task_payload["event_line_blocker"] or None,
             "eventLineNextStep": task_payload["event_line_next_step"] or None,
             "eventLineRecentDecision": task_payload["event_line_recent_decision"] or None,
+            "documentScopeReceipt": document_scope_receipt,
         },
         missingContext=missing_context,
         boundaryNotes=boundary_notes,
@@ -1041,7 +1540,14 @@ def build_task_page_context_pack(
             ]
         ).strip()
         if retrieval_query:
-            bundle = retrieve_knowledge_bundle(db, data_dir, client_id, retrieval_query)
+            bundle = retrieve_knowledge_bundle(
+                db,
+                data_dir,
+                client_id,
+                retrieval_query,
+                access_context=access_context,
+                allowed_document_ids=task_document_allowlist,
+            )
             pack.rawEvidence = [
                 {
                     "title": item.title,
@@ -1111,6 +1617,8 @@ def _build_raw_evidence_for_scope(
     include_raw_evidence: bool,
     requires_raw_evidence: bool,
     extra_query_lines: list[str] | None = None,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
+    allowed_document_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if not client_id:
         return [], {}
@@ -1125,7 +1633,14 @@ def _build_raw_evidence_for_scope(
     retrieval_query = "\n".join(part for part in query_parts if part).strip()
     if not retrieval_query:
         return [], {}
-    bundle = retrieve_knowledge_bundle(db, data_dir, client_id, retrieval_query)
+    bundle = retrieve_knowledge_bundle(
+        db,
+        data_dir,
+        client_id,
+        retrieval_query,
+        access_context=access_context,
+        allowed_document_ids=allowed_document_ids,
+    )
     return _serialize_retrieval_citations(bundle), {"rawCitationCount": len(bundle.citations), "coverage": bundle.coverage}
 
 
@@ -1250,6 +1765,7 @@ def build_event_line_page_context_pack(
     page: str = "event_line_detail",
     intent: PageIntentRecord | None = None,
     include_raw_evidence: bool = False,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> PageContextPackRecord:
     resolved_intent = intent or infer_page_intent(prompt, page)
     retrieval_settings = get_retrieval_model_settings(db)
@@ -1274,6 +1790,17 @@ def build_event_line_page_context_pack(
         )
         if task_client and task_client["client_id"]:
             client_id = str(task_client["client_id"]).strip() or None
+
+    active_document_ids, _active_document_receipts = (
+        active_queryable_document_allowlist(
+            db,
+            client_id=client_id,
+            context=access_context,
+        )
+        if client_id
+        else ([], {})
+    )
+    active_document_id_set = set(active_document_ids)
 
     related_tasks = _dump_items(
         db.fetchall(
@@ -1323,10 +1850,18 @@ def build_event_line_page_context_pack(
             "createdAt": str(item.get("created_at") or ""),
         }
         for item in attachment_rows
+        if str(item.get("document_id") or "").strip() in active_document_id_set
     ]
     if client_id:
-        for card in fetch_document_cards(db, client_id, data_dir=data_dir, limit=24):
-            related_documents.append(dict(card))
+        for card in fetch_document_cards(
+            db,
+            client_id,
+            data_dir=data_dir,
+            limit=24,
+            access_context=access_context,
+        ):
+            if str(card.get("documentId") or "").strip() in active_document_id_set:
+                related_documents.append(dict(card))
 
     raw_evidence, raw_meta = _build_raw_evidence_for_scope(
         db,
@@ -1335,6 +1870,8 @@ def build_event_line_page_context_pack(
         prompt=prompt,
         include_raw_evidence=include_raw_evidence,
         requires_raw_evidence=resolved_intent.requiresRawEvidence,
+        access_context=access_context,
+        allowed_document_ids=active_document_ids,
         extra_query_lines=[
             str(row["name"] or ""),
             str(row["summary"] or ""),
@@ -1350,6 +1887,12 @@ def build_event_line_page_context_pack(
         scope_id=event_line_id,
         intent_profile="event_line_progress",
     )
+    context_pack = _sanitize_context_pack_by_active_documents(
+        db,
+        client_id=client_id,
+        context_pack=context_pack,
+        active_document_ids=active_document_id_set,
+    )
     open_questions, conflicts, theme_clusters = _scoped_analysis_objects(
         db,
         client_id=client_id,
@@ -1357,6 +1900,23 @@ def build_event_line_page_context_pack(
         scope_id=event_line_id,
     )
     memory_snapshot = _as_dict(get_event_line_memory_response(db, event_line_id).eventLineMemorySnapshot)
+
+    official_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=official_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    candidate_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=candidate_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    conflicts = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=conflicts,
+        active_document_ids=active_document_id_set,
+    )
+    theme_clusters = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=theme_clusters,
+        active_document_ids=active_document_id_set,
+    )
 
     missing_context: list[str] = []
     if not client_id:
@@ -1461,6 +2021,7 @@ def build_project_module_page_context_pack(
     page: str = "project_module_detail",
     intent: PageIntentRecord | None = None,
     include_raw_evidence: bool = False,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> PageContextPackRecord:
     resolved_intent = intent or infer_page_intent(prompt, page)
     retrieval_settings = get_retrieval_model_settings(db)
@@ -1469,6 +2030,16 @@ def build_project_module_page_context_pack(
     if not row:
         raise ValueError("Project module not found")
     client_id = str(row["client_id"] or "").strip() or None
+    active_document_ids, _active_document_receipts = (
+        active_queryable_document_allowlist(
+            db,
+            client_id=client_id,
+            context=access_context,
+        )
+        if client_id
+        else ([], {})
+    )
+    active_document_id_set = set(active_document_ids)
     flow_rows = db.fetchall(
         "SELECT id, name, scenario, trigger_condition, updated_at FROM project_flows WHERE module_id = ? ORDER BY updated_at DESC LIMIT 20",
         (module_id,),
@@ -1499,7 +2070,21 @@ def build_project_module_page_context_pack(
         (module_id,),
     )
     related_meetings = _dump_items(meeting_rows)
-    related_documents = [dict(item) for item in fetch_document_cards(db, client_id, data_dir=data_dir, limit=30)] if client_id else []
+    related_documents = (
+        [
+            dict(item)
+            for item in fetch_document_cards(
+                db,
+                client_id,
+                data_dir=data_dir,
+                limit=30,
+                access_context=access_context,
+            )
+            if str(item.get("documentId") or "").strip() in active_document_id_set
+        ]
+        if client_id
+        else []
+    )
     raw_evidence, raw_meta = _build_raw_evidence_for_scope(
         db,
         data_dir=data_dir,
@@ -1508,6 +2093,8 @@ def build_project_module_page_context_pack(
         include_raw_evidence=include_raw_evidence,
         requires_raw_evidence=resolved_intent.requiresRawEvidence,
         extra_query_lines=[str(row["name"] or ""), str(row["goal"] or ""), str(row["description"] or "")],
+        access_context=access_context,
+        allowed_document_ids=active_document_ids,
     )
     official_judgments, candidate_judgments, context_pack, resolution_trace = _scoped_judgment_pack(
         db,
@@ -1516,11 +2103,33 @@ def build_project_module_page_context_pack(
         scope_id=module_id,
         intent_profile="module_focus",
     )
+    context_pack = _sanitize_context_pack_by_active_documents(
+        db,
+        client_id=client_id,
+        context_pack=context_pack,
+        active_document_ids=active_document_id_set,
+    )
     open_questions, conflicts, theme_clusters = _scoped_analysis_objects(
         db,
         client_id=client_id,
         scope_type="project_module",
         scope_id=module_id,
+    )
+    official_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=official_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    candidate_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=candidate_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    conflicts = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=conflicts,
+        active_document_ids=active_document_id_set,
+    )
+    theme_clusters = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=theme_clusters,
+        active_document_ids=active_document_id_set,
     )
     missing_context: list[str] = []
     if not client_id:
@@ -1626,6 +2235,7 @@ def build_project_flow_page_context_pack(
     page: str = "project_flow_detail",
     intent: PageIntentRecord | None = None,
     include_raw_evidence: bool = False,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> PageContextPackRecord:
     resolved_intent = intent or infer_page_intent(prompt, page)
     retrieval_settings = get_retrieval_model_settings(db)
@@ -1642,6 +2252,16 @@ def build_project_flow_page_context_pack(
     if not row:
         raise ValueError("Project flow not found")
     client_id = str(row["client_id"] or "").strip() or None
+    active_document_ids, _active_document_receipts = (
+        active_queryable_document_allowlist(
+            db,
+            client_id=client_id,
+            context=access_context,
+        )
+        if client_id
+        else ([], {})
+    )
+    active_document_id_set = set(active_document_ids)
     related_tasks = _dump_items(
         db.fetchall(
             """
@@ -1668,7 +2288,21 @@ def build_project_flow_page_context_pack(
         (flow_id,),
     )
     related_meetings = _dump_items(meeting_rows)
-    related_documents = [dict(item) for item in fetch_document_cards(db, client_id, data_dir=data_dir, limit=30)] if client_id else []
+    related_documents = (
+        [
+            dict(item)
+            for item in fetch_document_cards(
+                db,
+                client_id,
+                data_dir=data_dir,
+                limit=30,
+                access_context=access_context,
+            )
+            if str(item.get("documentId") or "").strip() in active_document_id_set
+        ]
+        if client_id
+        else []
+    )
     raw_evidence, raw_meta = _build_raw_evidence_for_scope(
         db,
         data_dir=data_dir,
@@ -1677,6 +2311,8 @@ def build_project_flow_page_context_pack(
         include_raw_evidence=include_raw_evidence,
         requires_raw_evidence=resolved_intent.requiresRawEvidence,
         extra_query_lines=[str(row["name"] or ""), str(row["description"] or ""), str(row["scenario"] or ""), str(row["trigger_condition"] or "")],
+        access_context=access_context,
+        allowed_document_ids=active_document_ids,
     )
     official_judgments, candidate_judgments, context_pack, resolution_trace = _scoped_judgment_pack(
         db,
@@ -1685,11 +2321,33 @@ def build_project_flow_page_context_pack(
         scope_id=flow_id,
         intent_profile="flow_execution",
     )
+    context_pack = _sanitize_context_pack_by_active_documents(
+        db,
+        client_id=client_id,
+        context_pack=context_pack,
+        active_document_ids=active_document_id_set,
+    )
     open_questions, conflicts, theme_clusters = _scoped_analysis_objects(
         db,
         client_id=client_id,
         scope_type="project_flow",
         scope_id=flow_id,
+    )
+    official_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=official_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    candidate_judgments = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=candidate_judgments,
+        active_document_ids=active_document_id_set,
+    )
+    conflicts = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=conflicts,
+        active_document_ids=active_document_id_set,
+    )
+    theme_clusters = _filter_derived_items_by_active_documents(
+        db, client_id=client_id, items=theme_clusters,
+        active_document_ids=active_document_id_set,
     )
 
     missing_context: list[str] = []

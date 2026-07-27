@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveBatchTask, appendUnmatchedToDesc, type BatchDirectories } from './batchTaskResolve.ts';
+import {
+  resolveBatchTask,
+  appendUnmatchedToDesc,
+  getBatchAuthorityBlockers,
+  type BatchDirectories,
+} from './batchTaskResolve.ts';
 import { parseBatchTasks } from '../../shared/batchTaskParse.ts';
 
 function make(raw: string, dirs: BatchDirectories) {
@@ -66,6 +71,22 @@ test('★不误配协作者: "佳维" vs "林佳维" → 落背景', () => {
   const rv = make('标题：X\n日期：7/3\n协作者：佳维\n背景：y', D([{ id: 'emp_2', fullName: '林佳维' }]));
   assert.deepEqual(rv.collaborators, []);
   assert.deepEqual(rv.unmatchedPeople, ['佳维']);
+});
+
+test('★明确负责人或客户未命中时形成权威归属阻断，不能静默回退', () => {
+  const rv = make(
+    '标题：X\n日期：7/3\n负责人：顾源源\n客户：汇丰\n背景：y',
+    D(),
+  );
+  assert.deepEqual(getBatchAuthorityBlockers(rv), [
+    { kind: 'owner', name: '顾源源' },
+    { kind: 'client', name: '汇丰' },
+  ]);
+});
+
+test('没有明确负责人和客户时不形成预检阻断，负责人留给后端权威 actor 补全', () => {
+  const rv = make('标题：X\n日期：7/3\n背景：y', D());
+  assert.deepEqual(getBatchAuthorityBlockers(rv), []);
 });
 
 test('归一化: 括注/大小写/空格 不影响精确匹配', () => {

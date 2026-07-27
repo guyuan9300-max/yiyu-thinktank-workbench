@@ -95,10 +95,19 @@ def test_task_settings_default_list_only_allows_inbox_or_org_task_destination(tm
     )
     valid = client.post(
         "/api/v1/settings/tasks",
-        json={"defaultListId": "list-0", "defaultPriority": "normal", "defaultDueDatePreset": "none"},
+        json={
+            "defaultListId": "list-0",
+            "defaultPriority": "normal",
+            "defaultDueDatePreset": "none",
+            "defaultReviewScope": "personal",
+        },
     )
 
     assert invalid.status_code == 400, invalid.text
     assert "收集箱或组织任务" in invalid.text
     assert valid.status_code == 200, valid.text
     assert valid.json()["defaultListId"] == "list-0"
+    assert valid.json()["defaultReviewScope"] == "personal"
+    saved = client.get("/api/v1/settings/tasks")
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["defaultReviewScope"] == "personal"

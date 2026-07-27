@@ -5,6 +5,7 @@ from typing import Any
 
 from app.db import Database, from_json
 from app.services.ai import classify_llm_error_kind
+from app.services.derived_projection_access import authorize_derived_projection
 from app.services.evidence_quality import classify_evidence_quality_payload
 from app.services.generation_runtime_policy import get_generation_runtime_state
 from app.services.knowledge_v2 import compute_knowledge_status
@@ -101,6 +102,26 @@ def build_workspace_chat_diagnostics(
         """,
         (client_id, recent_messages),
     )
+
+    def _diagnostic_sample_readable(row) -> bool:
+        authorization = authorize_derived_projection(
+            db,
+            projection_type="chat_message",
+            projection_id=str(row["id"] or ""),
+            client_id=client_id,
+        )
+        if authorization.allowed:
+            return True
+        # Diagnostics has a compatibility window for old samples that predate
+        # exact dependency receipts.  Public reads still fail closed; this only
+        # prevents legacy metrics from being silently erased.
+        return authorization.reason == "legacy_projection_unverified"
+
+    rows = [
+        row
+        for row in rows
+        if _diagnostic_sample_readable(row)
+    ]
 
     total = len(rows)
     fallback_count = 0

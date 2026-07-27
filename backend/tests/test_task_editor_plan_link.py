@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -13,8 +12,8 @@ import app.main as app_main  # noqa: E402
 from app.main import create_app, now_iso  # noqa: E402
 from app.services.sandbox_registry import (  # noqa: E402
     ensure_organization_sandbox_for_session,
-    set_active_sandbox_setting,
 )
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 BASE_URL = "http://127.0.0.1:47830"
@@ -27,30 +26,33 @@ def make_client(tmp_path: Path) -> TestClient:
     return client
 
 
-def seed_cloud_session(client: TestClient) -> None:
-    user_payload = {
-        "id": "user_owner",
-        "organizationId": "org_default",
-        "email": "owner@example.com",
-        "fullName": "当前负责人",
-        "primaryRole": "employee",
-        "accountStatus": "approved",
-        "membershipStatus": "approved",
-    }
+def seed_cloud_session(client: TestClient) -> str:
     state = client.app.state.app_state
     state.cloud_api_url = BASE_URL
-    ensure_organization_sandbox_for_session(
+    workspace = ensure_organization_sandbox_for_session(
         state.db,
         organization_id="org_default",
         organization_name="默认组织",
         cloud_api_url=BASE_URL,
+        cloud_instance_id="cli_org_default",
     )
-    set_active_sandbox_setting(state.db, "cloud_access_token", "token_owner")
-    set_active_sandbox_setting(state.db, "cloud_session_user", json.dumps(user_payload, ensure_ascii=False))
+    bind_verified_organization_identity(
+        client,
+        workspace.id,
+        organization_id="org_default",
+        organization_name="默认组织",
+        cloud_instance_id="cli_org_default",
+        user_id="user_owner",
+        full_name="当前负责人",
+        access_token="token_owner",
+        primary_role="employee",
+    )
+    return workspace.id
 
 
 def test_create_task_returns_owner_in_collaborators(tmp_path: Path) -> None:
     client = make_client(tmp_path)
+    seed_cloud_session(client)
 
     response = client.post(
         "/api/v1/tasks",
@@ -72,9 +74,9 @@ def test_create_task_returns_owner_in_collaborators(tmp_path: Path) -> None:
     assert payload["ownerName"] == "当前负责人"
     assert payload["collaborators"] == [
         {
-            "userId": "user_owner",
-            "fullName": "当前负责人",
-            "email": "",
+                "userId": "user_owner",
+                "fullName": "当前负责人",
+                "email": "user_owner@example.test",
             "orderIndex": 0,
             "isOwner": True,
             "inboxStatus": "accepted",
@@ -87,17 +89,29 @@ def test_create_task_returns_owner_in_collaborators(tmp_path: Path) -> None:
 
 def test_read_plan_link_treats_unsynced_cloud_task_404_as_empty(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path)
-    seed_cloud_session(client)
+    sandbox_id = seed_cloud_session(client)
     db = client.app.state.app_state.db
     timestamp = now_iso()
     db.execute(
         """
         INSERT INTO tasks(
-            id, title, description, status, priority, list_id, owner_id, owner_name,
+            id, sandbox_id, organization_id, title, description, status, priority, list_id,
+            creator_id, owner_id, owner_name,
             ddl, due_date, source_type, tags_json, sync_status, created_at, updated_at
-        ) VALUES(?, ?, '', 'todo', 'normal', 'list-0', ?, ?, '待确认', ?, 'manual', '[]', 'syncing', ?, ?)
+        ) VALUES(?, ?, 'org_default', ?, '', 'todo', 'normal', 'list-0',
+                 'user_owner', ?, ?, '待确认', ?, 'manual', '[]', 'syncing', ?, ?)
         """,
-        ("task_local_pending", "刚创建的云端任务", "user_owner", "当前负责人", "2026-06-15", timestamp, timestamp),
+        ("task_local_pending", sandbox_id, "刚创建的云端任务", "user_owner", "当前负责人", "2026-06-15", timestamp, timestamp),
+    )
+    db.execute(
+        """
+        INSERT INTO task_collaborators(
+            task_id, user_id, full_name, email, order_index, is_owner,
+            inbox_status, created_at, updated_at
+        ) VALUES('task_local_pending', 'user_owner', '当前负责人', '', 0, 1,
+                 'accepted', ?, ?)
+        """,
+        (timestamp, timestamp),
     )
 
     def fake_request(method: str, url: str, json=None, headers=None, timeout=None):
@@ -116,18 +130,21 @@ def test_read_plan_link_treats_unsynced_cloud_task_404_as_empty(tmp_path: Path, 
 
 def test_patch_plan_link_uses_cloud_id_mapping(tmp_path: Path, monkeypatch) -> None:
     client = make_client(tmp_path)
-    seed_cloud_session(client)
+    sandbox_id = seed_cloud_session(client)
     db = client.app.state.app_state.db
     timestamp = now_iso()
     db.execute(
         """
         INSERT INTO tasks(
-            id, cloud_id, title, description, status, priority, list_id, owner_id, owner_name,
+            id, sandbox_id, organization_id, cloud_id, title, description, status, priority,
+            list_id, creator_id, owner_id, owner_name,
             ddl, due_date, source_type, tags_json, sync_status, created_at, updated_at
-        ) VALUES(?, ?, ?, '', 'todo', 'normal', 'list-0', ?, ?, '待确认', ?, 'manual', '[]', 'synced', ?, ?)
+        ) VALUES(?, ?, 'org_default', ?, ?, '', 'todo', 'normal', 'list-0',
+                 'user_owner', ?, ?, '待确认', ?, 'manual', '[]', 'synced', ?, ?)
         """,
         (
             "task_local_synced",
+            sandbox_id,
             "task_cloud_synced",
             "已同步的任务",
             "user_owner",
@@ -136,6 +153,16 @@ def test_patch_plan_link_uses_cloud_id_mapping(tmp_path: Path, monkeypatch) -> N
             timestamp,
             timestamp,
         ),
+    )
+    db.execute(
+        """
+        INSERT INTO task_collaborators(
+            task_id, user_id, full_name, email, order_index, is_owner,
+            inbox_status, created_at, updated_at
+        ) VALUES('task_local_synced', 'user_owner', '当前负责人', '', 0, 1,
+                 'accepted', ?, ?)
+        """,
+        (timestamp, timestamp),
     )
 
     def fake_request(method: str, url: str, json=None, headers=None, timeout=None):

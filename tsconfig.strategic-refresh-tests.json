@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": false,
+    "outDir": "tmp/strategic-refresh-tests",
+    "rootDir": "src"
+  },
+  "include": [
+    "src/shared/strategicRefreshCoordinator.ts",
+    "src/shared/strategicRefreshCoordinator.test.ts"
+  ],
+  "exclude": []
+}

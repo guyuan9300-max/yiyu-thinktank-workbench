@@ -241,19 +241,12 @@ export function ContradictionAlertPanel({ clientId, refreshKey = 0 }: Contradict
                     </div>
                     <div className="grid grid-cols-2 items-center gap-2">
                       <div className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5 ring-1 ring-inset ring-emerald-200/70">
-                        <button
-                          type="button"
-                          disabled={!group.docA.path}
-                          onClick={() => {
-                            if (group.docA.path) {
-                              void window.yiyuWorkbench.openPath(group.docA.path).catch(() => undefined);
-                            }
-                          }}
-                          className="cursor-pointer truncate text-left text-[10px] text-gray-500 hover:text-emerald-700 hover:underline disabled:cursor-not-allowed disabled:no-underline"
-                          title={group.docA.path ? `点击打开:${group.docA.fileName || ''}` : (group.docA.fileName || '')}
+                        <span
+                          className="truncate text-left text-[10px] text-gray-500"
+                          title="该冲突记录只有旧文件路径，没有文档稳定编号；权威打开暂不可用"
                         >
                           {group.docA.fileName || '资料 A'}
-                        </button>
+                        </span>
                         <span className="shrink-0 font-semibold text-emerald-700">
                           {it.valueA}
                         </span>
@@ -262,19 +255,12 @@ export function ContradictionAlertPanel({ clientId, refreshKey = 0 }: Contradict
                         <span className="shrink-0 font-semibold text-sky-700">
                           {it.valueB}
                         </span>
-                        <button
-                          type="button"
-                          disabled={!group.docB.path}
-                          onClick={() => {
-                            if (group.docB.path) {
-                              void window.yiyuWorkbench.openPath(group.docB.path).catch(() => undefined);
-                            }
-                          }}
-                          className="cursor-pointer truncate text-right text-[10px] text-gray-500 hover:text-sky-700 hover:underline disabled:cursor-not-allowed disabled:no-underline"
-                          title={group.docB.path ? `点击打开:${group.docB.fileName || ''}` : (group.docB.fileName || '')}
+                        <span
+                          className="truncate text-right text-[10px] text-gray-500"
+                          title="该冲突记录只有旧文件路径，没有文档稳定编号；权威打开暂不可用"
                         >
                           {group.docB.fileName || '资料 B'}
-                        </button>
+                        </span>
                       </div>
                     </div>
                   </li>

@@ -15,12 +15,17 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.db import Database
+from app.services.doubao_stage_receipts import content_hash, try_record_doubao_stage_run
 
 logger = logging.getLogger(__name__)
+
+DOU07_PROMPT_VERSION = "intelligence-query-strategy-v1"
+DOU07_TEMPLATE_VERSION = "query-plan-schema-v1"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -565,9 +570,51 @@ def generate_query_plan(
         "reason": "..." 可选
       }
     """
+    started_monotonic = time.perf_counter()
     signals = collect_signals(db, client_id=client_id)
+
+    def _with_receipt(result: dict[str, Any]) -> dict[str, Any]:
+        path = str(result.get("path") or "fallback")
+        reason = str(result.get("reason") or "")
+        queries = result.get("queries") if isinstance(result.get("queries"), list) else []
+        status = "completed" if path in {"llm", "hybrid"} else "fallback"
+        if reason == "client_not_found":
+            status = "refused"
+        signal_snapshot = _signals_to_dict(signals)
+        signal_version = content_hash(signal_snapshot)
+        try_record_doubao_stage_run(
+            db,
+            stage_id="DOU-07",
+            prompt_version=DOU07_PROMPT_VERSION,
+            template_version=DOU07_TEMPLATE_VERSION,
+            ai_service=ai_service,
+            client_id=client_id,
+            input_sources=(
+                {
+                    "source_type": "client_signal_snapshot",
+                    "source_id": client_id,
+                    "source_version": signal_version,
+                    "content_hash": signal_version,
+                },
+            ),
+            output=result,
+            quality_gate_status="passed" if queries else "empty",
+            quality_gate={
+                "path": path,
+                "query_count": len(queries),
+                "fallback_used": path == "fallback",
+                "mission_count": len(result.get("missions") or []),
+            },
+            write_action="none",
+            write_status="not_applicable",
+            status=status,
+            error_code=reason if status in {"fallback", "refused"} else "",
+            started_monotonic=started_monotonic,
+        )
+        return result
+
     if not signals.primary_name:
-        return {
+        return _with_receipt({
             "signals": {},
             "health": {"score": 0, "ready": False, "notes": ["客户不存在"], "suggestions": [], "potentialQueries": 0},
             "queries": [],
@@ -575,7 +622,7 @@ def generate_query_plan(
             "reason": "client_not_found",
             "missions": [],
             "missionReadiness": None,
-        }
+        })
 
     health = signals_health_report(signals)
     fallback_queries = _fallback_queries(signals, task_type=task_type)
@@ -592,7 +639,7 @@ def generate_query_plan(
     readiness = mission_readiness_report(mission_config, signals_dict)
 
     if force_fallback:
-        return {
+        return _with_receipt({
             "signals": signals_dict,
             "health": health,
             "queries": [q.to_dict() for q in fallback_queries],
@@ -600,7 +647,7 @@ def generate_query_plan(
             "reason": "forced_fallback",
             "missions": [{"key": m.key, "name": m.name} for m in active_missions],
             "missionReadiness": readiness,
-        }
+        })
 
     llm_queries = _llm_generate_queries(
         ai_service, signals,
@@ -611,7 +658,7 @@ def generate_query_plan(
 
     if not llm_queries:
         # LLM 失败，纯 fallback
-        return {
+        return _with_receipt({
             "signals": signals_dict,
             "health": health,
             "queries": [q.to_dict() for q in fallback_queries],
@@ -619,7 +666,7 @@ def generate_query_plan(
             "reason": "llm_failed_or_empty",
             "missions": [{"key": m.key, "name": m.name} for m in active_missions],
             "missionReadiness": readiness,
-        }
+        })
 
     # LLM 成功 — 用 LLM 的，但把 fallback 里 LLM 没覆盖到的 query 补齐（确保至少有基础覆盖）
     llm_query_texts = {q.query_text for q in llm_queries}
@@ -630,7 +677,7 @@ def generate_query_plan(
     # 按 priority 倒序
     merged.sort(key=lambda q: q.priority, reverse=True)
 
-    return {
+    return _with_receipt({
         "signals": signals_dict,
         "health": health,
         "queries": [q.to_dict() for q in merged],
@@ -638,7 +685,7 @@ def generate_query_plan(
         "reason": None,
         "missions": [{"key": m.key, "name": m.name} for m in active_missions],
         "missionReadiness": readiness,
-    }
+    })
 
 
 def _signals_to_dict(s: DataCenterSignals) -> dict[str, Any]:

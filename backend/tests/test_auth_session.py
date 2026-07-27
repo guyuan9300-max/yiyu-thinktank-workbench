@@ -21,6 +21,7 @@ from app.services.sandbox_registry import (  # noqa: E402
     ensure_organization_sandbox_for_session,
     get_active_sandbox_id,
     get_active_sandbox_setting,
+    get_sandbox_setting,
     set_active_sandbox_setting,
     set_sandbox_setting,
 )
@@ -32,6 +33,16 @@ def make_client(tmp_path: Path) -> TestClient:
     client = TestClient(app)
     client.__enter__()
     return client
+
+
+def approved_membership_payload(user_payload: dict[str, str]) -> dict[str, object]:
+    return {
+        "hasOrganization": True,
+        "organizationId": user_payload["organizationId"],
+        "organizationName": user_payload.get("organizationName", ""),
+        "membershipStatus": "approved",
+        "accountStatus": "approved",
+    }
 
 
 def test_auth_me_refreshes_expired_cloud_session(tmp_path: Path, monkeypatch):
@@ -63,7 +74,7 @@ def test_auth_me_refreshes_expired_cloud_session(tmp_path: Path, monkeypatch):
     activate = client.post(f"/api/v1/workspaces/{workspace.id}/activate")
     assert activate.status_code == 200, activate.text
 
-    def fake_request(method: str, url: str, json=None, headers=None, timeout=None):
+    def fake_request(method: str, url: str, json=None, headers=None, timeout=None, trust_env=None):
         if url.endswith("/api/v1/auth/me"):
             authorization = (headers or {}).get("Authorization")
             if authorization == "Bearer expired-access":
@@ -81,6 +92,8 @@ def test_auth_me_refreshes_expired_cloud_session(tmp_path: Path, monkeypatch):
                     "user": user_payload,
                 },
             )
+        if url.endswith("/api/v1/me/org-membership"):
+            return httpx.Response(200, json=approved_membership_payload(user_payload))
         raise AssertionError(f"unexpected request: {method} {url}")
 
     monkeypatch.setattr(app_main.httpx, "request", fake_request)
@@ -152,6 +165,8 @@ def test_concurrent_auth_refresh_rotates_once_and_preserves_session(tmp_path: Pa
                     "user": user_payload,
                 },
             )
+        if url.endswith("/api/v1/me/org-membership"):
+            return httpx.Response(200, json=approved_membership_payload(user_payload))
         raise AssertionError(f"unexpected request: {method} {url}")
 
     monkeypatch.setattr(app_main.httpx, "request", fake_request)
@@ -218,6 +233,8 @@ def test_stale_refresh_failure_cannot_clear_newer_session(tmp_path: Path, monkey
             ):
                 set_sandbox_setting(db, workspace.id, key, value)
             return httpx.Response(401, json={"detail": "stale refresh token"})
+        if url.endswith("/api/v1/me/org-membership"):
+            return httpx.Response(200, json=approved_membership_payload(user_payload))
         raise AssertionError(f"unexpected request: {method} {url}")
 
     monkeypatch.setattr(app_main.httpx, "request", fake_request)
@@ -291,6 +308,8 @@ def test_late_unauthorized_response_cannot_clear_newer_session(tmp_path: Path, m
                     "user": user_payload,
                 },
             )
+        if url.endswith("/api/v1/me/org-membership"):
+            return httpx.Response(200, json=approved_membership_payload(user_payload))
         raise AssertionError(f"unexpected request: {method} {url}")
 
     monkeypatch.setattr(app_main.httpx, "request", fake_request)
@@ -595,6 +614,253 @@ def test_cloud_login_rejects_membership_organization_mismatch_before_bootstrap(
     assert str(draft_row["sandbox_id"]) == original_sandbox_id
     assert get_active_sandbox_setting(state.db, "cloud_access_token", "") == ""
     assert get_active_sandbox_setting(state.db, "cloud_refresh_token", "") == ""
+
+
+def test_cloud_login_rejects_explicit_membership_forbidden_before_workspace_mutation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    client = make_client(tmp_path)
+    state = client.app.state.app_state
+    original_sandbox_id = get_active_sandbox_id(state.db)
+    draft_response = client.post(
+        "/api/v1/clients",
+        json={
+            "name": "成员资格拒绝时不得迁移的本机草稿",
+            "alias": "",
+            "domain": "auth-forbidden-test",
+            "type": "公益组织",
+            "intro": "应留在原本机草稿沙箱",
+            "stage": "active",
+            "color": "#5B7BFE",
+        },
+    )
+    assert draft_response.status_code == 200, draft_response.text
+    draft_client_id = str(draft_response.json()["id"])
+    cloud_url = "https://membership-forbidden.example.test"
+    request_paths: list[str] = []
+
+    class FakeCloudResponse:
+        def __init__(self, status_code: int, payload: object):
+            self.status_code = status_code
+            self._payload = payload
+            self.content = b"{}"
+            self.text = str(payload)
+            self.headers: dict[str, str] = {}
+
+        def json(self):
+            return self._payload
+
+    def fake_cloud_request(method: str, url: str, **kwargs):
+        del kwargs
+        request_paths.append(f"{method} {url.removeprefix(cloud_url)}")
+        if method == "POST" and url == f"{cloud_url}/api/v1/auth/login":
+            return FakeCloudResponse(
+                200,
+                {
+                    "accessToken": "forbidden-access",
+                    "refreshToken": "forbidden-refresh",
+                    "user": {
+                        "id": "forbidden-user",
+                        "organizationId": "forbidden-org",
+                        "organizationName": "被拒绝组织",
+                        "email": "forbidden@example.test",
+                        "fullName": "被拒绝用户",
+                        "primaryRole": "admin",
+                        "accountStatus": "approved",
+                        "membershipStatus": "approved",
+                    },
+                },
+            )
+        if method == "GET" and url == f"{cloud_url}/api/v1/me/org-membership":
+            return FakeCloudResponse(403, {"detail": "membership revoked"})
+        if method == "GET" and url == f"{cloud_url}/api/v1/cloud-instance":
+            return FakeCloudResponse(200, {"cloudInstanceId": "forbidden-cloud"})
+        if method == "GET" and url == f"{cloud_url}/api/v1/task-lists":
+            return FakeCloudResponse(200, {"lists": []})
+        if method == "GET" and url in {
+            f"{cloud_url}/api/v1/settings/org-ai-config/runtime-secret",
+            f"{cloud_url}/api/v1/settings/org-object-storage-config/secret",
+        }:
+            return FakeCloudResponse(403, {"detail": "forbidden"})
+        raise AssertionError(f"unexpected cloud request: {method} {url}")
+
+    def fake_directory_sync(*args, **kwargs):
+        del args, kwargs
+        from app.modules.organization import SyncReport
+
+        return SyncReport(status="ok", synced_at="2026-07-16T00:00:00Z")
+
+    monkeypatch.setattr(app_main.httpx, "request", fake_cloud_request)
+    monkeypatch.setattr(
+        "app.modules.organization.sync_organization_directory",
+        fake_directory_sync,
+    )
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "forbidden@example.test",
+            "password": "Password123!",
+            "rememberMe": True,
+            "cloudApiUrl": cloud_url,
+        },
+    )
+
+    assert response.status_code == 403, response.text
+    assert request_paths == [
+        "POST /api/v1/auth/login",
+        "GET /api/v1/me/org-membership",
+    ]
+    assert get_active_sandbox_id(state.db) == original_sandbox_id
+    assert state.db.fetchone(
+        "SELECT id FROM sandboxes WHERE organization_id = ?",
+        ("forbidden-org",),
+    ) is None
+    draft_row = state.db.fetchone(
+        "SELECT sandbox_id FROM clients WHERE id = ?",
+        (draft_client_id,),
+    )
+    assert draft_row is not None
+    assert str(draft_row["sandbox_id"]) == original_sandbox_id
+
+
+def test_cloud_login_does_not_persist_into_workspace_after_cloud_identity_change(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    client = make_client(tmp_path)
+    state = client.app.state.app_state
+    db = state.db
+    original_sandbox_id = get_active_sandbox_id(db)
+    draft_response = client.post(
+        "/api/v1/clients",
+        json={
+            "name": "云身份变化时不得迁移的本机草稿",
+            "alias": "",
+            "domain": "auth-cloud-race-test",
+            "type": "公益组织",
+            "intro": "应留在原本机草稿沙箱",
+            "stage": "active",
+            "color": "#5B7BFE",
+        },
+    )
+    assert draft_response.status_code == 200, draft_response.text
+    draft_client_id = str(draft_response.json()["id"])
+    cloud_a = "https://login-race-a.example.test"
+    cloud_b = "https://login-race-b.example.test"
+    user_a = {
+        "id": "login-race-user-a",
+        "organizationId": "login-race-org",
+        "organizationName": "登录竞态组织",
+        "email": "login-race-a@example.test",
+        "fullName": "登录竞态用户 A",
+        "primaryRole": "admin",
+        "accountStatus": "approved",
+        "membershipStatus": "approved",
+    }
+    user_b = {
+        **user_a,
+        "id": "login-race-user-b",
+        "email": "login-race-b@example.test",
+        "fullName": "登录竞态用户 B",
+    }
+
+    class FakeCloudResponse:
+        def __init__(self, status_code: int, payload: object):
+            self.status_code = status_code
+            self._payload = payload
+            self.content = b"{}"
+            self.text = str(payload)
+            self.headers: dict[str, str] = {}
+
+        def json(self):
+            return self._payload
+
+    def fake_cloud_request(method: str, url: str, **kwargs):
+        del kwargs
+        if method == "POST" and url == f"{cloud_a}/api/v1/auth/login":
+            return FakeCloudResponse(
+                200,
+                {
+                    "accessToken": "access-a",
+                    "refreshToken": "refresh-a",
+                    "user": user_a,
+                },
+            )
+        if method == "GET" and url == f"{cloud_a}/api/v1/me/org-membership":
+            return FakeCloudResponse(200, approved_membership_payload(user_a))
+        if method == "GET" and url == f"{cloud_a}/api/v1/cloud-instance":
+            return FakeCloudResponse(200, {"cloudInstanceId": "cloud-a"})
+        if method == "GET" and url == f"{cloud_a}/api/v1/task-lists":
+            return FakeCloudResponse(200, {"lists": []})
+        if method == "GET" and url in {
+            f"{cloud_a}/api/v1/settings/org-ai-config/runtime-secret",
+            f"{cloud_a}/api/v1/settings/org-object-storage-config/secret",
+        }:
+            return FakeCloudResponse(403, {"detail": "forbidden"})
+        raise AssertionError(f"unexpected cloud request: {method} {url}")
+
+    original_ensure = app_main.ensure_organization_sandbox_for_session
+    raced_workspace_id: dict[str, str] = {}
+
+    def ensure_then_change_cloud_identity(*args, **kwargs):
+        workspace = original_ensure(*args, **kwargs)
+        raced_workspace_id["id"] = workspace.id
+        db.execute(
+            """
+            UPDATE sandboxes
+               SET cloud_api_url = ?, cloud_instance_id = ?, identity_state = 'verified'
+             WHERE id = ?
+            """,
+            (cloud_b, "cloud-b", workspace.id),
+        )
+        for key, value in (
+            ("cloud_api_url", cloud_b),
+            ("cloud_access_token", "access-b"),
+            ("cloud_refresh_token", "refresh-b"),
+            ("cloud_session_user", json.dumps(user_b, ensure_ascii=False)),
+            ("cloud_session_user_snapshot", json.dumps(user_b, ensure_ascii=False)),
+        ):
+            set_sandbox_setting(db, workspace.id, key, value)
+        return workspace
+
+    monkeypatch.setattr(
+        app_main,
+        "ensure_organization_sandbox_for_session",
+        ensure_then_change_cloud_identity,
+    )
+    monkeypatch.setattr(app_main.httpx, "request", fake_cloud_request)
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "login-race-a@example.test",
+            "password": "Password123!",
+            "rememberMe": True,
+            "cloudApiUrl": cloud_a,
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    workspace_id = raced_workspace_id["id"]
+    row = db.fetchone(
+        "SELECT cloud_api_url, cloud_instance_id, identity_state FROM sandboxes WHERE id = ?",
+        (workspace_id,),
+    )
+    assert row is not None
+    assert str(row["cloud_api_url"]) == cloud_b
+    assert str(row["cloud_instance_id"]) == "cloud-b"
+    assert str(row["identity_state"]) == "verified"
+    assert get_sandbox_setting(db, workspace_id, "cloud_access_token", "") == "access-b"
+    assert get_sandbox_setting(db, workspace_id, "cloud_refresh_token", "") == "refresh-b"
+    assert json.loads(get_sandbox_setting(db, workspace_id, "cloud_session_user", ""))["id"] == user_b["id"]
+    draft_row = db.fetchone(
+        "SELECT sandbox_id FROM clients WHERE id = ?",
+        (draft_client_id,),
+    )
+    assert draft_row is not None
+    assert str(draft_row["sandbox_id"]) == original_sandbox_id
 
 
 def test_cloud_login_bootstrap_remains_bound_to_login_workspace_during_switch(

@@ -28,7 +28,9 @@ def test_local_mode_feishu_collaboration_requires_cloud_and_org(tmp_path: Path):
     assert integration.status_code == 200, integration.text
     integration_payload = integration.json()
     assert integration_payload["enabled"] is False
+    assert integration_payload["authorizationReady"] is False
     assert "连接云端" in integration_payload["lastValidationMessage"]
+    assert "组织" in integration_payload["authorizationBlockedReason"]
 
     delivery = client.get("/api/v1/me/feishu-delivery-profile")
     assert delivery.status_code == 200, delivery.text

@@ -182,7 +182,19 @@ export function DeepReadSettingsCard({ clientId, canEdit, onFlash }: DeepReadSet
     void apply(async () => {
       await backfillLocalAi(clientId || undefined); // 把存量入队（幂等）
       await updateLocalAiSettings({ manualActive: true, paused: false }); // 开手动直跑
-      await runLocalAiNow(true); // 立刻踢一条，不等下一轮轮询
+      const result = await runLocalAiNow(true); // 立刻踢一条，不等下一轮轮询
+      if (result.failed > 0) {
+        await updateLocalAiSettings({ manualActive: false });
+        throw new Error(
+          result.failure_reason
+            ? `深度解析未能启动：${result.failure_reason}`
+            : '深度解析未能启动，请检查模型配置后重试',
+        );
+      }
+      if (result.processed === 0 && result.skipped === 0) {
+        await updateLocalAiSettings({ manualActive: false });
+        throw new Error('当前没有符合条件的待解析文档');
+      }
     }, '已开始解析');
   };
 

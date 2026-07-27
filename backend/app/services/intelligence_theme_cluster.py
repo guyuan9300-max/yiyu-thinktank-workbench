@@ -418,6 +418,7 @@ def fetch_theme_items(
     db: Database,
     *,
     theme_id: str,
+    sandbox_id: str,
     limit: int = 10,
 ) -> dict[str, Any]:
     """点主题看原话（#4 溯源）。返回主题元信息 + 该簇下的前 N 条 items。"""
@@ -441,15 +442,28 @@ def fetch_theme_items(
         }
 
     placeholders = ",".join("?" * len(item_ids))
+    scope_type = str(theme_row["scope_type"] or "")
+    scope_id = str(theme_row["scope_id"] or "")
+    if scope_type == "project_module":
+        scope_clause = "ii.project_module_id = ?"
+    elif scope_type == "client":
+        scope_clause = "ii.client_id = ?"
+    else:
+        return {"ok": False, "reason": "invalid_theme_scope", "items": []}
+
     rows = db.fetchall(
         f"""
-        SELECT id, title, summary, source, source_url, captured_at,
-               timeliness_label, relevance_reason
-        FROM intelligence_items
-        WHERE id IN ({placeholders})
-        ORDER BY captured_at DESC
+        SELECT ii.id, ii.title, ii.summary, ii.source, ii.source_url, ii.captured_at,
+               ii.timeliness_label, ii.relevance_reason
+        FROM intelligence_items ii
+        JOIN clients c ON c.id = ii.client_id
+        WHERE ii.id IN ({placeholders})
+          AND ii.content_kind = 'public_opinion'
+          AND {scope_clause}
+          AND COALESCE(c.sandbox_id, '') = ?
+        ORDER BY ii.captured_at DESC
         """,
-        tuple(item_ids),
+        (*item_ids, scope_id, sandbox_id),
     )
     return {
         "ok": True,

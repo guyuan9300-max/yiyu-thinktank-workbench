@@ -29,19 +29,76 @@ import type {
 } from '../../lib/api';
 
 const MAX_FILES_PER_CHUNK = 20;
+const SMART_IMPORT_RESUME_STORAGE_PREFIX = 'yiyu.smart-import.resume.v1';
+const SMART_IMPORT_DRAFT_STORAGE_PREFIX = 'yiyu.smart-import.drafts.v1';
+
+function smartImportResumeStorageKey(
+  clientId?: string,
+  projectEventLineId?: string,
+  sessionTitle?: string,
+): string {
+  return [
+    SMART_IMPORT_RESUME_STORAGE_PREFIX,
+    encodeURIComponent(clientId || ''),
+    encodeURIComponent(projectEventLineId || ''),
+    encodeURIComponent(sessionTitle || ''),
+  ].join(':');
+}
+
+function readStoredValue(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredValue(key: string, value: string): void {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // Storage availability must not block the backend-backed import flow.
+  }
+}
+
+function smartImportDraftStorageKey(sessionId: string): string {
+  return `${SMART_IMPORT_DRAFT_STORAGE_PREFIX}:${sessionId}`;
+}
+
+function readStoredDrafts(sessionId: string): Record<string, string> {
+  const raw = readStoredValue(smartImportDraftStorageKey(sessionId));
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed)
+        .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredDrafts(sessionId: string, drafts: Record<string, string>): void {
+  writeStoredValue(smartImportDraftStorageKey(sessionId), JSON.stringify(drafts));
+}
 
 interface SmartFileImportModalProps {
   open: boolean;
   clientId?: string;
   projectEventLineId?: string;
+  sessionTitle?: string;
   onClose: () => void;
   onImported?: (stats: SmartImportCommitStats) => void;
   resumeSessionId?: string;
 }
 
 export function SmartFileImportModal({
-  open, clientId, projectEventLineId, onClose, onImported, resumeSessionId,
+  open, clientId, projectEventLineId, sessionTitle, onClose, onImported, resumeSessionId,
 }: SmartFileImportModalProps): JSX.Element | null {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [sessionState, setSessionState] = useState<SmartImportSessionState | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -52,6 +109,11 @@ export function SmartFileImportModal({
   const [parsingChunkIds, setParsingChunkIds] = useState<Set<string>>(new Set());
   // 每段本地未保存的文字(dirty 检测)
   const [draftTextByChunk, setDraftTextByChunk] = useState<Record<string, string>>({});
+  const resumeStorageKey = smartImportResumeStorageKey(
+    clientId,
+    projectEventLineId,
+    sessionTitle,
+  );
 
   // 初始化:resume 或新建,自动确保至少有 1 个空段
   useEffect(() => {
@@ -60,15 +122,35 @@ export function SmartFileImportModal({
     (async () => {
       setLoading(true); setErrorMsg(null);
       try {
-        let state: SmartImportSessionState;
-        if (resumeSessionId) {
-          state = await getSmartImportSession(resumeSessionId);
-        } else {
+        let state: SmartImportSessionState | null = null;
+        const candidateSessionId = resumeSessionId || readStoredValue(resumeStorageKey);
+        if (candidateSessionId) {
+          try {
+            const candidate = await getSmartImportSession(candidateSessionId);
+            const resumable = (
+              candidate.session.status === 'drafting'
+              || candidate.session.status === 'parsing'
+              || candidate.session.status === 'ready_for_review'
+            );
+            const scopeMatches = (
+              (!clientId || candidate.session.client_id === clientId)
+              && (!projectEventLineId
+                || candidate.session.project_event_line_id === projectEventLineId)
+              && (!sessionTitle || candidate.session.title === sessionTitle)
+            );
+            if (resumable && scopeMatches) state = candidate;
+          } catch {
+            // A missing/revoked stored session is not reusable; create a new one below.
+          }
+          if (!state && !resumeSessionId) writeStoredValue(resumeStorageKey, '');
+        }
+        if (!state) {
           state = await createSmartImportSession({
             clientId, projectEventLineId,
-            title: `智能文件导入 · ${new Date().toLocaleString('zh-CN')}`,
+            title: sessionTitle || `智能文件导入 · ${new Date().toLocaleString('zh-CN')}`,
           });
         }
+        writeStoredValue(resumeStorageKey, state.session.id);
         if (state.chunks.length === 0) {
           state = await addSmartImportChunk(state.session.id, {
             rawText: '', fileIds: [], autoParse: false,
@@ -77,9 +159,13 @@ export function SmartFileImportModal({
         if (!aborted) {
           setSessionState(state);
           // 初始化 drafts
+          const storedDrafts = readStoredDrafts(state.session.id);
           const drafts: Record<string, string> = {};
-          state.chunks.forEach(c => { drafts[c.id] = c.raw_text; });
+          state.chunks.forEach(c => {
+            drafts[c.id] = storedDrafts[c.id] ?? c.raw_text;
+          });
           setDraftTextByChunk(drafts);
+          writeStoredDrafts(state.session.id, drafts);
         }
       } catch (e) {
         if (!aborted) setErrorMsg(e instanceof Error ? e.message : '初始化失败');
@@ -88,7 +174,14 @@ export function SmartFileImportModal({
       }
     })();
     return () => { aborted = true; };
-  }, [open, resumeSessionId, clientId, projectEventLineId]);
+  }, [
+    open,
+    resumeSessionId,
+    clientId,
+    projectEventLineId,
+    sessionTitle,
+    resumeStorageKey,
+  ]);
 
   const handleClose = useCallback(() => {
     setSessionState(null); setPreviewOpen(false); setPreviewPlan(null);
@@ -97,6 +190,58 @@ export function SmartFileImportModal({
     setParsingChunkIds(new Set());
     onClose();
   }, [onClose]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const dialog = dialogRef.current;
+    if (!dialog) return undefined;
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const focusableSelector = [
+      'button:not([disabled])',
+      'input:not([disabled])',
+      'textarea:not([disabled])',
+      'select:not([disabled])',
+      'a[href]',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',');
+    const focusable = () =>
+      Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
+        .filter((element) => !element.hidden && element.getClientRects().length > 0);
+    (focusable()[0] || dialog).focus();
+
+    const handleDialogKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        handleClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleDialogKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', handleDialogKeyDown, true);
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, [open, handleClose]);
 
   const refresh = useCallback(async (): Promise<SmartImportSessionState | null> => {
     if (!sessionState) return null;
@@ -143,8 +288,12 @@ export function SmartFileImportModal({
 
   // 用户编辑文本(本地 draft, 不调后端)
   const handleDraftTextChange = useCallback((chunkId: string, text: string) => {
-    setDraftTextByChunk(prev => ({ ...prev, [chunkId]: text }));
-  }, []);
+    setDraftTextByChunk(prev => {
+      const next = { ...prev, [chunkId]: text };
+      if (sessionState) writeStoredDrafts(sessionState.session.id, next);
+      return next;
+    });
+  }, [sessionState]);
 
   // 点「保存并解析」 — 把 draft 写后端 + 触发 LLM
   const handleSaveAndParse = useCallback(async (chunkId: string) => {
@@ -295,6 +444,11 @@ export function SmartFileImportModal({
     setCommitting(true); setErrorMsg(null);
     try {
       const result = await commitSmartImportSession(sessionState.session.id);
+      if (!result.ok) {
+        throw new Error(result.message || '资料已导入，但文件识别尚未完成，请稍后重试确认');
+      }
+      writeStoredValue(resumeStorageKey, '');
+      writeStoredValue(smartImportDraftStorageKey(sessionState.session.id), '');
       if (onImported) onImported(result.stats);
       handleClose();
     } catch (e) {
@@ -302,29 +456,44 @@ export function SmartFileImportModal({
     } finally {
       setCommitting(false);
     }
-  }, [sessionState, onImported, handleClose, chunkNeedsAttention]);
+  }, [
+    sessionState,
+    onImported,
+    handleClose,
+    chunkNeedsAttention,
+    resumeStorageKey,
+  ]);
 
   const handleDiscard = useCallback(async () => {
     if (!sessionState) return;
     if (!window.confirm('放弃这次导入?本次讲述的内容和文件都会丢弃,不可恢复。')) return;
     try {
       await discardSmartImportSession(sessionState.session.id);
+      writeStoredValue(resumeStorageKey, '');
+      writeStoredValue(smartImportDraftStorageKey(sessionState.session.id), '');
       handleClose();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : '取消失败');
     }
-  }, [sessionState, handleClose]);
+  }, [sessionState, handleClose, resumeStorageKey]);
 
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-      <div className="relative flex h-[92vh] w-full max-w-[1100px] flex-col rounded-2xl border border-gray-200 bg-white shadow-2xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="smart-file-import-title"
+        tabIndex={-1}
+        className="relative flex h-[92vh] w-full max-w-[1100px] flex-col rounded-2xl border border-gray-200 bg-white shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-gray-100 px-6 py-4">
           <div className="flex items-center gap-3">
             <Sparkles size={20} className="text-[#5B7BFE]" />
-            <h2 className="text-[16px] font-bold text-gray-900">智能文件导入</h2>
+            <h2 id="smart-file-import-title" className="text-[16px] font-bold text-gray-900">智能文件导入</h2>
             <span className="text-[12px] text-gray-400">
               · 一段一段讲, 点「保存并解析」 AI 整理 角色/关系/时间
             </span>

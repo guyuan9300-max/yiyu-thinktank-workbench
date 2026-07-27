@@ -19,6 +19,7 @@ from app.services.sandbox_registry import (  # noqa: E402
     set_sandbox_setting,
 )
 from app.services.feishu_sync import FeishuSyncState  # noqa: E402
+from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
 class FakeCloudResponse:
@@ -95,10 +96,20 @@ def test_feishu_bot_settings_are_scoped_by_workspace(tmp_path: Path) -> None:
 def test_feishu_app_secret_does_not_bleed_to_new_workspace(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     db = client.app.state.app_state.db
-    register_local_user(client)
+    user_id = register_local_user(client)
 
     org_a = create_sandbox(db, kind="organization", name="组织 Secret A", cloud_api_url="https://cloud-secret-a.example.test")
     activate_sandbox(db, org_a.id)
+    bind_verified_organization_identity(
+        client,
+        org_a.id,
+        organization_id="org-secret-a",
+        organization_name="组织 Secret A",
+        cloud_instance_id="cli-secret-a",
+        user_id=user_id,
+        full_name="工作空间飞书测试",
+        primary_role="admin",
+    )
     saved = client.post(
         "/api/v1/settings/feishu-bot",
         json={"appId": "cli_org_a_secret", "appSecret": "secret-org-a"},
@@ -188,26 +199,18 @@ def test_legacy_feishu_user_binding_endpoint_maps_member_authorization(tmp_path:
         organization_id="org-feishu",
         organization_name="组织授权",
         cloud_api_url="https://cloud-auth.example.test",
+        cloud_instance_id="cli-org-feishu",
     )
-    set_sandbox_setting(db, org.id, "cloud_api_url", "https://cloud-auth.example.test")
-    set_sandbox_setting(db, org.id, "cloud_access_token", "token-feishu-auth")
-    set_sandbox_setting(
-        db,
+    bind_verified_organization_identity(
+        client,
         org.id,
-        "cloud_session_user",
-        json.dumps(
-            {
-                "id": "member-feishu",
-                "email": "member@example.com",
-                "fullName": "飞书成员",
-                "organizationId": "org-feishu",
-                "organizationName": "组织授权",
-                "primaryRole": "employee",
-                "accountStatus": "approved",
-                "membershipStatus": "approved",
-            },
-            ensure_ascii=False,
-        ),
+        organization_id="org-feishu",
+        organization_name="组织授权",
+        cloud_instance_id="cli-org-feishu",
+        user_id="member-feishu",
+        full_name="飞书成员",
+        access_token="token-feishu-auth",
+        primary_role="employee",
     )
     client.app.state.app_state.cloud_api_url = "https://cloud-auth.example.test"
 
@@ -251,6 +254,16 @@ def test_feishu_oauth_callback_writes_to_original_workspace(tmp_path: Path, monk
 
     origin_org = create_sandbox(db, kind="organization", name="组织 OAuth A", cloud_api_url="https://cloud-oauth-a.example.test")
     activate_sandbox(db, origin_org.id)
+    bind_verified_organization_identity(
+        client,
+        origin_org.id,
+        organization_id="org-oauth-a",
+        organization_name="组织 OAuth A",
+        cloud_instance_id="cli-oauth-a",
+        user_id=user_id,
+        full_name="工作空间飞书测试",
+        primary_role="admin",
+    )
     saved = client.post(
         "/api/v1/settings/feishu-bot",
         json={
@@ -283,6 +296,16 @@ def test_feishu_oauth_callback_writes_to_original_workspace(tmp_path: Path, monk
         json.dumps({"appId": "cli_org_oauth", "receiverId": "ou_org", "updatedAt": "2026-06-18T00:00:00+00:00"}),
     )
     activate_sandbox(db, org.id)
+    bind_verified_organization_identity(
+        client,
+        org.id,
+        organization_id="org-oauth-b",
+        organization_name="组织 OAuth B",
+        cloud_instance_id="cli-oauth-b",
+        user_id="user-oauth-b",
+        full_name="组织 B 飞书测试",
+        primary_role="admin",
+    )
 
     monkeypatch.setattr(app_main, "fetch_app_access_token", lambda **kwargs: ("tenant-token", 7200))
     monkeypatch.setattr(

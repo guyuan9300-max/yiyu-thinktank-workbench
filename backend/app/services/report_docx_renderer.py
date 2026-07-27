@@ -25,6 +25,8 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import os
+import platform
 import re
 import shutil
 import subprocess
@@ -65,6 +67,38 @@ _TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 
 class DocxRenderError(RuntimeError):
     """渲染失败（输入异常、文件写入失败等）。"""
+
+
+def _libreoffice_font_environment(
+    *,
+    system_name: str | None = None,
+    base_environment: dict[str, str] | None = None,
+    fontconfig_candidates: list[Path] | None = None,
+) -> dict[str, str]:
+    """Build a subprocess environment that can see macOS CJK fonts.
+
+    Some headless LibreOffice distributions ship an isolated Fontconfig file
+    whose placeholder font directories are not expanded outside the app
+    bundle.  They silently render Chinese text as tofu while returning exit
+    code 0.  When a system Fontconfig installation is available on macOS,
+    point LibreOffice at it so standard fonts such as Hiragino Sans GB are
+    discoverable.  Existing caller configuration always wins.
+    """
+    environment = dict(os.environ if base_environment is None else base_environment)
+    if environment.get("FONTCONFIG_FILE"):
+        return environment
+    if (system_name or platform.system()).strip().lower() != "darwin":
+        return environment
+
+    candidates = fontconfig_candidates or [
+        Path("/opt/homebrew/etc/fonts/fonts.conf"),
+        Path("/usr/local/etc/fonts/fonts.conf"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            environment["FONTCONFIG_FILE"] = str(candidate)
+            break
+    return environment
 
 
 def add_image_from_bytes(
@@ -232,6 +266,7 @@ def convert_docx_to_pdf_via_libreoffice(
             text=True,
             timeout=timeout_seconds,
             check=False,
+            env=_libreoffice_font_environment(),
         )
     except subprocess.TimeoutExpired:
         logger.warning(

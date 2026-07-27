@@ -39,6 +39,18 @@ export function buildBatchEventLineIdempotencyKey(sessionId: string, name: strin
   return `batch-event-line:${sessionHash}:${nameHash}`;
 }
 
+/**
+ * A task row keeps the same key for every transport retry inside one parsed
+ * import session.  The hashes keep user-entered text out of request headers.
+ */
+export function buildBatchTaskIdempotencyKey(sessionId: string, rowLocalId: string): string {
+  const normalizedSession = sessionId.trim();
+  const normalizedRowId = rowLocalId.trim();
+  const sessionHash = `${stableKeyHash(normalizedSession, 2166136261)}${stableKeyHash(normalizedSession, 2246822519)}`;
+  const rowHash = `${stableKeyHash(normalizedRowId, 2166136261)}${stableKeyHash(normalizedRowId, 3266489917)}`;
+  return `batch-task:${sessionHash}:${rowHash}`;
+}
+
 function normalizedApprovedNames(names: ReadonlySet<string>): Set<string> {
   return new Set(Array.from(names, normalizeBatchEventLineName).filter(Boolean));
 }

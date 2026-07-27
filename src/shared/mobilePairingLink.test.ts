@@ -69,6 +69,28 @@ test('fails closed during switches, stale identity windows, and any non-exact en
   }
 });
 
+test('does not treat an unmapped cloud API base path as the phone login origin', () => {
+  const yiyuCloudApiBaseUrl = 'https://yiyu.love/desktop-cloud-api';
+  const context = {
+    ...READY_PAIRING_CONTEXT,
+    workspace: {
+      ...READY_PAIRING_CONTEXT.workspace,
+      cloudApiUrl: yiyuCloudApiBaseUrl,
+      cloudInstanceId: 'cli_yiyu',
+    },
+  } as const;
+
+  assert.equal(normalizeMobilePairingEndpoint(yiyuCloudApiBaseUrl), null);
+  assert.equal(resolveVerifiedMobilePairingInput(context), null);
+  assert.equal(buildMobilePairingLink({
+    endpoint: yiyuCloudApiBaseUrl,
+    email: 'teammate@example.com',
+    workspace: '益语智库',
+    cloudInstanceId: 'cli_yiyu',
+    organizationId: 'org_yiyu',
+  }), null);
+});
+
 test('builds the exact v2 trusted HTTPS login QR without endpoint query', () => {
   const link = buildMobilePairingLink({
     endpoint: TRUSTED_MOBILE_PAIRING_ORIGIN,

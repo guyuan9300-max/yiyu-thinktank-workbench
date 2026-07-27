@@ -13,6 +13,21 @@ from app.services.agent_worklogs import (
 )
 
 
+def _insert_shared_task(db: Database, task_id: str = "task_1") -> None:
+    db.execute(
+        """
+        INSERT INTO tasks(
+            id, title, description, status, priority, list_id, owner_name, ddl,
+            source_type, source_id, tags_json, tag_ids_json, scope_mode,
+            created_at, updated_at
+        ) VALUES(?, '测试共享任务', '', 'doing', 'high', 'list-0', '庆华', '周五',
+                 'manual', NULL, '[]', '[]', 'COLLAB_SHARED',
+                 '2026-03-15T09:00:00', '2026-03-15T09:30:00')
+        """,
+        (task_id,),
+    )
+
+
 def test_build_agent_worklog_response_reads_db_and_thread_sync(tmp_path: Path):
     db = Database(tmp_path / "app.db")
     db.execute(
@@ -86,6 +101,7 @@ def test_monthly_worklog_response_uses_full_week_digest_range(tmp_path: Path):
         "INSERT INTO task_lists(id, name, color, sort_order, is_default, archived_at) VALUES(?, ?, ?, ?, ?, NULL)",
         ("list-0", "收集箱", "#5B7BFE", 0, 1),
     )
+    _insert_shared_task(db)
     db.execute(
         "INSERT INTO activity_logs(id, actor_name, action, entity_type, entity_id, detail_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
         ("log_1", "庆华", "task.update", "task", "task_1", "{}", "2026-03-31T09:00:00"),
@@ -197,6 +213,7 @@ def test_build_agent_weekly_review_items_turns_robot_work_into_review_samples(tm
         "INSERT INTO task_lists(id, name, color, sort_order, is_default, archived_at) VALUES(?, ?, ?, ?, ?, NULL)",
         ("list-0", "收集箱", "#5B7BFE", 0, 1),
     )
+    _insert_shared_task(db)
     db.execute(
         "INSERT INTO activity_logs(id, actor_name, action, entity_type, entity_id, detail_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
         (
@@ -231,6 +248,7 @@ def test_sync_agent_execution_tasks_writes_robot_tasks_into_local_task_table(tmp
         "INSERT INTO task_lists(id, name, color, sort_order, is_default, archived_at) VALUES(?, ?, ?, ?, ?, NULL)",
         ("list-0", "收集箱", "#5B7BFE", 0, 1),
     )
+    _insert_shared_task(db)
     db.execute(
         "INSERT INTO activity_logs(id, actor_name, action, entity_type, entity_id, detail_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
         (
@@ -267,6 +285,7 @@ def test_build_agent_execution_tasks_returns_formal_task_records(tmp_path: Path)
         "INSERT INTO task_lists(id, name, color, sort_order, is_default, archived_at) VALUES(?, ?, ?, ?, ?, NULL)",
         ("list-0", "收集箱", "#5B7BFE", 0, 1),
     )
+    _insert_shared_task(db)
     db.execute(
         "INSERT INTO activity_logs(id, actor_name, action, entity_type, entity_id, detail_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
         (

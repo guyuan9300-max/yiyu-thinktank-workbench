@@ -1,4 +1,12 @@
-"""客户战略文档 (战略定位 + 业务方法论) 的 prompt 注入 helper.
+"""客户战略文档（战略定位 + 业务方法论）的提示词注入入口。
+
+架构位置：第三层“故事、判断与延伸层”。它只能把已经通过授权的战略资料交给模型，
+不得自己裁决资料是否属于当前组织、沙箱、查看者和来源版本。
+
+主路径只消费 ``ClientFactBundle.strategic_documents``：该集合已经由 collector 用
+冻结的 sandbox/organization/client 范围装载，并带有内容哈希与 revision；它也进入
+叙事输入清单，因此模型运行期间重传文档会使发布前复核失败。兼容读取函数同样强制
+调用方显式传入 sandbox_id 与 organization_id，不再接受裸 client_id。
 
 设计哲学 — 连锁克制 (Chained Honesty):
   用户没上传这两份 .md 时, AI 不允许编造客户的战略基线.
@@ -13,11 +21,15 @@
   from app.services.strategic_context import get_strategic_context_for_prompt
   ctx = get_strategic_context_for_prompt(db, client_id)
   prompt = ctx["prompt_prefix"] + your_original_prompt + ctx["honesty_clause_appendix"]
+
+维护导航见 ``docs/益语智库数据库高速公路-中文维护导航.md``。本模块的范围与版本合同
+已经接入本地叙事主链；真实前台与真实模型验收仍由 run004/GC 验收门单独裁决。
 """
 from __future__ import annotations
 
 import sqlite3
-from typing import TypedDict
+from collections.abc import Iterable, Mapping
+from typing import Any, TypedDict
 
 
 class StrategicContext(TypedDict):
@@ -28,25 +40,31 @@ class StrategicContext(TypedDict):
     methodology_md: str
     prompt_prefix: str                # 拼在 user prompt 前面, 给 LLM 上下文 + 约束
     honesty_clause_appendix: str      # (可选) 拼在 prompt 末尾, 强调诚实声明要求
+    source_revisions: dict[str, int]
+    source_hashes: dict[str, str]
 
 
-def get_strategic_context_for_prompt(
-    db: sqlite3.Connection,
-    client_id: str,
+def build_strategic_context_for_prompt(
+    documents: Iterable[Any],
 ) -> StrategicContext:
-    """读客户的战略文档, 返回 prompt 注入需要的全部上下文."""
-    try:
-        rows = db.execute(
-            """SELECT doc_type, file_name, md_content
-               FROM client_strategic_documents WHERE client_id = ?""",
-            (client_id,),
-        ).fetchall()
-    except sqlite3.Error:
-        rows = []
-    docs = {str(r["doc_type"]): {
-        "file_name": str(r["file_name"] or ""),
-        "md_content": str(r["md_content"] or ""),
-    } for r in rows}
+    """从已授权、已版本化的战略文档集合构造模型上下文。"""
+
+    def _value(item: Any, key: str, default: Any = "") -> Any:
+        if isinstance(item, Mapping):
+            return item.get(key, default)
+        return getattr(item, key, default)
+
+    docs: dict[str, dict[str, Any]] = {}
+    for item in documents:
+        doc_type = str(_value(item, "doc_type") or "").strip()
+        if doc_type not in {"strategy", "methodology"}:
+            continue
+        docs[doc_type] = {
+            "file_name": str(_value(item, "file_name") or ""),
+            "md_content": str(_value(item, "md_content") or ""),
+            "content_sha256": str(_value(item, "content_sha256") or ""),
+            "revision": int(_value(item, "revision", 0) or 0),
+        }
     has_strategy = "strategy" in docs and bool(docs["strategy"]["md_content"].strip())
     has_methodology = "methodology" in docs and bool(docs["methodology"]["md_content"].strip())
     strategy_md = docs.get("strategy", {}).get("md_content", "") if has_strategy else ""
@@ -108,7 +126,38 @@ def get_strategic_context_for_prompt(
         "methodology_md": methodology_md,
         "prompt_prefix": prompt_prefix,
         "honesty_clause_appendix": honesty_clause_appendix,
+        "source_revisions": {
+            doc_type: int(doc.get("revision") or 0)
+            for doc_type, doc in docs.items()
+        },
+        "source_hashes": {
+            doc_type: str(doc.get("content_sha256") or "")
+            for doc_type, doc in docs.items()
+        },
     }
 
 
-__all__ = ["StrategicContext", "get_strategic_context_for_prompt"]
+def get_strategic_context_for_prompt(
+    db: sqlite3.Connection,
+    client_id: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> StrategicContext:
+    """兼容入口：只允许按完整稳定工作空间范围读取。"""
+
+    rows = db.execute(
+        """SELECT doc_type, file_name, md_content, content_sha256, revision
+             FROM client_strategic_documents
+            WHERE client_id = ? AND sandbox_id = ? AND organization_id = ?
+            ORDER BY doc_type ASC""",
+        (client_id, sandbox_id, organization_id),
+    ).fetchall()
+    return build_strategic_context_for_prompt(dict(row) for row in rows)
+
+
+__all__ = [
+    "StrategicContext",
+    "build_strategic_context_for_prompt",
+    "get_strategic_context_for_prompt",
+]

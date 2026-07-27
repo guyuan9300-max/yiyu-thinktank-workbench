@@ -1,0 +1,16 @@
+{
+  "files": [
+    {
+      "relativePath": "v1/同名验证资料.txt",
+      "sha256": "adb70d0c1ea7126bd5edd493e74e6662a16978bf44f519db7358f68d1d02883f",
+      "size": 651
+    },
+    {
+      "relativePath": "v2/同名验证资料.txt",
+      "sha256": "b38365748cc114833057ae885fb38e04bd9a101b9a0b9dd236f5eb61a4a4cda5",
+      "size": 769
+    }
+  ],
+  "kind": "yiyu.synthetic-fixture-manifest.v1",
+  "schemaVersion": 1
+}

@@ -3127,6 +3127,7 @@ def _verify_profile_candidate(
     draft: CandidateDraft,
     brief: ResearchBrief,
     timestamp: str,
+    lease_guard: Callable[[], None] | None = None,
 ) -> ProfileVerificationResult:
     identity_terms, positive_rules, exclude_rules = _verification_terms(db, scope)
     quick_text = _hit_search_text(draft.hit)
@@ -3144,6 +3145,8 @@ def _verify_profile_candidate(
             timestamp=timestamp,
         )
         return ProfileVerificationResult(False, "rejected", reason)
+    if lease_guard is not None:
+        lease_guard()
     body_status, body_text, body_reason = _fetch_page_text(draft.hit.url)
     body_excerpt = body_text[:1000]
     page_quality = _classify_fetched_page(draft.hit, body_status, body_text, body_reason)
@@ -3253,6 +3256,8 @@ def _verify_profile_candidate(
             quality_flags=page_quality.flags,
         )
         return ProfileVerificationResult(False, "pending", reason, "fetched", "not_attempted", body_excerpt=body_excerpt)
+    if lease_guard is not None:
+        lease_guard()
     enrichment = _build_profile_enrichment(ai_service, draft, body_text, mapped_tags, evidence)
     if enrichment is None:
         reason = "AI 未生成合格的资料摘要和可复用事实提炼，暂不成卡"
@@ -3501,6 +3506,7 @@ def discover_official_site_source_configs(
     hit_fetcher: Callable[[str, SourceConfig], list[CandidateHit | dict[str, object]]] | None = None,
     max_queries: int = 4,
     hits_per_query: int = 5,
+    lease_guard: Callable[[], None] | None = None,
 ) -> list[SourceConfig]:
     timestamp = now_iso()
     object_terms = _object_terms(db, scope)
@@ -3529,6 +3535,8 @@ def discover_official_site_source_configs(
         status = "success"
         failure_reason = ""
         try:
+            if lease_guard is not None:
+                lease_guard()
             raw_hits = fetcher(query, discovery_config)
         except Exception as exc:
             status = "failed"
@@ -4511,6 +4519,7 @@ def _promote_candidate(
     draft: CandidateDraft,
     timestamp: str,
     allow_ai_review: bool = True,
+    lease_guard: Callable[[], None] | None = None,
 ) -> bool:
     if _is_prototype_sample_hit(draft.hit):
         db.execute(
@@ -4568,6 +4577,7 @@ def _promote_candidate(
             draft=draft,
             brief=brief,
             timestamp=timestamp,
+            lease_guard=lease_guard,
         )
         if not verification.verified:
             return False
@@ -4703,6 +4713,8 @@ def _promote_candidate(
         )
         return True
     else:
+        if lease_guard is not None:
+            lease_guard()
         body_status, body_text, body_reason = _fetch_page_text(draft.hit.url)
         body_excerpt = body_text[:1000]
         page_quality = _classify_fetched_page(draft.hit, body_status, body_text, body_reason)
@@ -4838,6 +4850,8 @@ def _promote_candidate(
                 quality_flags=base_quality_flags,
             )
             return False
+        if lease_guard is not None:
+            lease_guard()
         enrichment = _build_timely_enrichment(ai_service, draft, body_text, evidence, brief)
         if enrichment is None:
             _update_candidate_verification(
@@ -5977,7 +5991,10 @@ def run_intelligence_candidate_refresh(
     hit_fetcher: Callable[[str, SourceConfig], list[CandidateHit | dict[str, object]]] | None = None,
     official_site_hit_fetcher: Callable[[str, SourceConfig], list[CandidateHit | dict[str, object]]] | None = None,
     timely_promote_limit: int | None = None,
+    lease_guard: Callable[[], None] | None = None,
 ) -> CandidateRefreshResult:
+    if lease_guard is not None:
+        lease_guard()
     timestamp = now_iso()
     brief = _load_research_brief(db, scope)
     configs = ensure_default_source_configs(db, scope)
@@ -5988,6 +6005,7 @@ def run_intelligence_candidate_refresh(
         db,
         scope=scope,
         hit_fetcher=official_site_hit_fetcher or hit_fetcher,
+        lease_guard=lease_guard,
     )
     _disable_invalid_discovered_sources(db, scope)
     configs = ensure_default_source_configs(db, scope)
@@ -6015,6 +6033,8 @@ def run_intelligence_candidate_refresh(
         status = "success"
         failure_reason = ""
         try:
+            if lease_guard is not None:
+                lease_guard()
             raw_hits = fetcher(query, config)
         except Exception as exc:
             status = "failed"
@@ -6034,6 +6054,8 @@ def run_intelligence_candidate_refresh(
             if page_quality.page_type == "list_page":
                 drilldown_terms = _unique_items([*object_terms, *_intent_terms(intent)], limit=24)
                 drilldown_limit = 5 if intent.content_kind == "profile_completion" else 2
+                if lease_guard is not None:
+                    lease_guard()
                 for child_hit in _drilldown_detail_hits_from_list(hit, drilldown_terms, limit=drilldown_limit):
                     if intent.content_kind == "timely_intelligence" and _is_own_official_hit(child_hit, official_domains):
                         own_official_filtered_count += 1
@@ -6240,6 +6262,8 @@ def run_intelligence_candidate_refresh(
                 ("本轮时效情报成卡已达 5 条上限，保留为后台候选诊断", timestamp, draft.id),
             )
             continue
+        if should_deep_review and lease_guard is not None:
+            lease_guard()
         if should_deep_review and _promote_candidate(
             db,
             data_dir=data_dir,
@@ -6249,6 +6273,7 @@ def run_intelligence_candidate_refresh(
             draft=draft,
             timestamp=timestamp,
             allow_ai_review=draft.content_kind != "timely_intelligence" or draft.id in timely_ai_review_ids,
+            lease_guard=lease_guard,
         ):
             promoted_count += 1
             _apply_source_classification_delta(

@@ -13,21 +13,15 @@ clarification_records schema:
 """
 from __future__ import annotations
 
-import json
-import uuid
-from datetime import datetime, timezone
 from typing import Any, Protocol
+
+from app.services.memory_foundation import create_system_clarification_record
 
 
 class _DbLike(Protocol):
     def execute(self, sql: str, params: tuple = ...) -> Any: ...
     def fetchone(self, sql: str, params: tuple = ...) -> Any: ...
     def fetchall(self, sql: str, params: tuple = ...) -> Any: ...
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
 
 def write_cross_source_candidate(
     db: _DbLike,
@@ -44,9 +38,6 @@ def write_cross_source_candidate(
     Returns:
         clarification_record_id
     """
-    rec_id = f"clar_{uuid.uuid4().hex[:24]}"
-    now = _now_iso()
-
     # 生成可回答的问题
     if suspicion >= 0.95:
         question = f"系统判断「{text_a}」跟「{text_b}」是同一概念 (相似度 {suspicion:.2f}), 是否确认合并?"
@@ -63,20 +54,18 @@ def write_cross_source_candidate(
         "candidates": [text_a, text_b],
     }
 
-    db.execute(
-        """INSERT INTO clarification_records (
-            id, scope_type, scope_id, slot_key, question, status,
-            write_scope_json, resolved_fact_ids_json, reusable,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?)""",
-        (
-            rec_id, "client", client_id, slot_key, question,
-            json.dumps(write_scope, ensure_ascii=False),
-            json.dumps(fact_ids or [], ensure_ascii=False),
-            now, now,
-        ),
+    record = create_system_clarification_record(
+        db,
+        scope_type="client",
+        scope_id=client_id,
+        slot_key=slot_key,
+        question=question,
+        producer="clarification_queue_writer",
+        producer_context=write_scope,
+        resolved_fact_ids=fact_ids or [],
+        reusable=False,
     )
-    return rec_id
+    return record.id
 
 
 def batch_write_scan_results(
@@ -100,8 +89,11 @@ def batch_write_scan_results(
         # 去重 (按 slot_key)
         slot_key = f"cross_source/char_similarity/{c['text_a'][:20]}__{c['text_b'][:20]}"
         existing = db.fetchone(
-            "SELECT id FROM clarification_records WHERE slot_key = ?",
-            (slot_key,),
+            """
+            SELECT id FROM clarification_records
+            WHERE scope_type = 'client' AND scope_id = ? AND slot_key = ?
+            """,
+            (client_id, slot_key),
         )
         if existing:
             stats["skipped_dup"] += 1

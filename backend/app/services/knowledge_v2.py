@@ -1,17 +1,39 @@
+"""资料目录、版本、分块、检索和规范生成文档的主干服务。
+
+它位于三层循环记忆高速公路的“目录/索引层”：原件先获得稳定文档身份和版本链，
+再形成可读正文、分块与向量投影。所有读取必须继续服从来源生命周期和查看者范围；
+``current`` 只表示版本位置，绝不能覆盖来源已经 ``revoked`` 的授权事实。
+
+维护时尤其禁止两类看似省事的合并：不能因为正文哈希相同就合并不同周次、任务、
+人物或项目的业务来源；不能让文件导入去重、生成文档幂等和版本升级共用一个模糊
+条件。三者分别由来源身份、稳定文档编号和正式版本链裁决，才能独立撤销、引用和审计。
+
+数据库事务与文件系统不能真正原子提交：管理文件必须先同目录暂存，再原子替换；若
+数据库激活失败，文件要补偿回暂存区或保留可恢复回执，不能一边把新文件丢进垃圾区、
+一边向前台报告成功。修改导入/重导路径时必须复验文件移动、数据库提交和失败补偿三者。
+
+长期导航见 ``docs/益语智库数据库高速公路-中文维护导航.md``。
+"""
+
 from __future__ import annotations
 
 import hashlib
 import base64
 import logging
+import os
 from io import BytesIO
 import re
 import shutil
+import subprocess
+import tempfile
 import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable
+from urllib.parse import urlencode
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
@@ -22,13 +44,131 @@ from app.services.async_job_scope import resolve_client_workspace_context
 from app.services.workspace_context import WorkspaceContext
 from app.services.data_center_access import (
     DataCenterAccessContext,
+    active_queryable_document_allowlist,
     build_document_access_where,
     normalize_department_ids,
 )
-from app.services.knowledge_base import append_file_reclass_event, get_vector_runtime_status
+from app.services.knowledge_base import (
+    append_file_reclass_event,
+    get_vector_runtime_status,
+    infer_query_categories,
+)
+from app.services.retrieval_model_settings import get_retrieval_model_settings
+from app.services.judgment_projection_authority import (
+    current_judgment_projection_predicate,
+    current_judgment_version_predicate,
+)
+from app.services.vector_projection import (
+    get_vector_projection_status,
+    search_confirmed_vector_projection,
+    validate_confirmed_vector_projection,
+)
+from app.services.shared_document_lineage import resolve_shared_document_lineage_for_fanout
 from app.services.workspace_relation_docs import materialize_workspace_relation_documents
 
 logger = logging.getLogger(__name__)
+
+
+def _select_team_cloud_reuse_document(
+    response: Any,
+    *,
+    expected_file_content_hash: str,
+) -> dict[str, Any] | None:
+    """Select an exact active team projection from the scoped search result."""
+
+    expected_hash = str(expected_file_content_hash or "").strip()
+    if not expected_hash or not isinstance(response, dict):
+        return None
+    items = response.get("items")
+    if not isinstance(items, list):
+        return None
+    matches: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        document = item.get("v2Document")
+        if not isinstance(document, dict):
+            continue
+        if str(document.get("fileContentHash") or "").strip() != expected_hash:
+            continue
+        if not str(document.get("markdownContent") or "").strip():
+            continue
+        matches.append(document)
+    if not matches:
+        return None
+    # Different local clients may publish distinct document IDs for the same
+    # immutable file bytes. Reuse remains safe only when every matching
+    # projection carries exactly the same Markdown body.
+    canonical_markdown = str(matches[0].get("markdownContent") or "")
+    if any(
+        str(document.get("markdownContent") or "") != canonical_markdown
+        for document in matches[1:]
+    ):
+        return None
+    return matches[0]
+
+
+def _write_managed_text_atomically(path: Any, text: str) -> None:
+    """同目录暂存后原子替换；暂存失败不触碰既有规范文件。"""
+
+    if not isinstance(path, Path):
+        # 保留可注入的路径协议，便于负向测试证明补偿行为。
+        path.write_text(text, encoding="utf-8")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged_path = path.with_name(f".{path.name}.{uuid4().hex}.staged")
+    try:
+        staged_path.write_text(text, encoding="utf-8")
+        staged_path.replace(path)
+    finally:
+        staged_path.unlink(missing_ok=True)
+
+
+def _publish_immutable_managed_text(path: Path, text: str) -> None:
+    """Publish content-addressed managed text without replacing any version.
+
+    SQLite cannot atomically commit a filesystem replacement.  Canonical
+    documents therefore publish each payload to a new content-addressed path.
+    A crash before COMMIT can leave an unreferenced file, but can never mutate
+    the file referenced by the last committed authority receipt.
+    """
+
+    payload = text.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        if path.is_file() and path.read_bytes() == payload:
+            return
+        raise RuntimeError("immutable managed document path already contains different bytes")
+
+    staged_path = path.with_name(f".{path.name}.{uuid4().hex}.staged")
+    try:
+        with staged_path.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            # A hard link is an atomic no-overwrite publication on the same
+            # filesystem.  Unlike replace(), it cannot clobber an authoritative
+            # version if two writers race for the same content hash.
+            os.link(staged_path, path)
+        except FileExistsError:
+            if not path.is_file() or path.read_bytes() != payload:
+                raise RuntimeError(
+                    "immutable managed document path raced with different bytes"
+                )
+        try:
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            # Some filesystems do not permit directory fsync.  The immutable
+            # no-overwrite safety property still holds; durability is left to
+            # the platform in that case.
+            pass
+    finally:
+        staged_path.unlink(missing_ok=True)
 
 try:
     from pypdf import PdfReader
@@ -59,6 +199,12 @@ except Exception:  # pragma: no cover - optional runtime dependency
 V2_PIPELINE_VERSION = "v2-minimal-evidence"
 MAIN_KNOWLEDGE_STATUS_JOB_TYPES = ("ingest_import", "backfill_workspace_import")
 _AUXILIARY_KNOWLEDGE_JOB_TYPES = ("generate_client_dna_candidates",)
+INDEPENDENT_GENERATED_DOCUMENT_SOURCES = {
+    "answer_export_doc",
+    "answer_memory_doc",
+    "consultation_knowledge_memory",
+    "template_fill",
+}
 TEXT_EXTENSIONS = {".md", ".txt", ".json", ".csv"}
 ARCHIVE_XML_EXTENSIONS = {".pptx", ".xlsx"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -76,10 +222,72 @@ LEGACY_FIXED_CATEGORIES = [
     ONLINE_TRANSCRIPT_CATEGORY,
     "战略陪伴",
 ]
+
+
+def _knowledge_status_table_exists(db: Database, table_name: str) -> bool:
+    row = db.fetchone(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (table_name,),
+    )
+    return row is not None
+
+
+def _activation_outbox_counts_for_knowledge_status(
+    db: Database,
+    *,
+    sandbox_id: str,
+    client_id: str,
+) -> tuple[int, int]:
+    """Count post-import activation work that must settle before UI can say done.
+
+    ``knowledge_jobs`` is only the worker queue.  A document is not genuinely
+    available to the frontend until its durable activation branches have also
+    reached terminal states.  Keeping these counts in the public status receipt
+    prevents the false-success window where an import is marked complete while
+    cards/search/surrogate projections are still pending or leased.
+    """
+
+    if not _knowledge_status_table_exists(db, "document_activation_outbox"):
+        return 0, 0
+    pending = int(
+        db.scalar(
+            """
+            SELECT COUNT(1)
+              FROM document_activation_outbox
+             WHERE sandbox_id=? AND client_id=? AND state IN ('pending', 'retry')
+            """,
+            (sandbox_id, client_id),
+        )
+        or 0
+    )
+    running = int(
+        db.scalar(
+            """
+            SELECT COUNT(1)
+              FROM document_activation_outbox
+             WHERE sandbox_id=? AND client_id=? AND state='leased'
+            """,
+            (sandbox_id, client_id),
+        )
+        or 0
+    )
+    return pending, running
 HUMAN_VISIBLE_CATEGORIES = LEGACY_FIXED_CATEGORIES  # kept for backward compat; new clients use dynamic folders
 EVIDENCE_CATEGORIES = [category for category in [*LEGACY_FIXED_CATEGORIES, *SYSTEM_FOLDER_CATEGORIES] if category != "战略陪伴"]
 DEFAULT_INBOX_LABEL = "收件箱"
-WORKSPACE_BACKFILL_EXTENSIONS = {".pdf", ".docx", ".md", ".txt", ".pptx", ".xlsx", ".json", ".csv", *IMAGE_EXTENSIONS}
+WORKSPACE_BACKFILL_EXTENSIONS = {
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".md",
+    ".txt",
+    ".ppt",
+    ".pptx",
+    ".xlsx",
+    ".json",
+    ".csv",
+    *IMAGE_EXTENSIONS,
+}
 
 
 # V2.3 Step 1 · 从已持久化 WorkspaceContext 解析 team context。
@@ -94,9 +302,87 @@ def _resolve_team_context_for_async_worker(
       表不存在 / 空时返 {} (调用方就退化成单机模式, 不接 source_registry)
     """
     org_id = str(workspace_context.organization_id or "").strip()
+    if workspace_context.kind == "local":
+        try:
+            local_row = db.fetchone(
+                """
+                SELECT local_identity_id
+                FROM sandboxes
+                WHERE id = ?
+                  AND kind = 'local'
+                  AND status = 'active'
+                  AND COALESCE(organization_id, '') = ''
+                """,
+                (str(workspace_context.sandbox_id or "").strip(),),
+            )
+        except Exception:
+            local_row = None
+        owner_id = str(local_row["local_identity_id"] or "").strip() if local_row else ""
+        # 本机草稿在正式本地身份尚未建立时，任务、日历和数据中心都以
+        # 当前本机操作者为权威行为人。文件导入必须沿用同一身份，否则会
+        # 产生“任务属于庆华、资料却没有负责人”的断裂，随后被共享读取总闸拒绝。
+        if local_row and not owner_id:
+            try:
+                current_operator_id = str(db.get_setting("current_operator_id", "") or "").strip()
+                operator_row = (
+                    db.fetchone(
+                        "SELECT id FROM operators WHERE id = ? AND is_current = 1",
+                        (current_operator_id,),
+                    )
+                    if current_operator_id
+                    else None
+                )
+                owner_id = str(operator_row["id"] or "").strip() if operator_row else ""
+            except Exception:
+                owner_id = ""
+        if owner_id:
+            return {
+                "organization_id": "",
+                "owner_user_id": owner_id,
+                "department_id": "",
+                "visibility_scope": "project_public",
+            }
+        return {}
     if not org_id:
         return {}
     fallback = {"organization_id": org_id, "visibility_scope": "project_public"}
+    # 组织导入的 owner 必须来自任务创建时冻结的 workspace 身份。旧逻辑直接取
+    # “第一个真人 admin”，会把林佳维发起的导入记到顾源源名下：文件列表可见，
+    # 但严格资料检索会按 owner/部门权限正确拒绝，形成“看得见、搜不到”的断链。
+    #
+    # session_user 是持久化任务上下文的一部分，不读取当前活动工作区。只在组织、
+    # 账号和成员状态都匹配时采用；显式失配时失败关闭，不能退回另一个管理员。
+    session_user = (
+        workspace_context.session_user
+        if isinstance(workspace_context.session_user, dict)
+        else {}
+    )
+    frozen_user_id = str(
+        workspace_context.user_id or session_user.get("id") or ""
+    ).strip()
+    if session_user:
+        session_org_id = str(session_user.get("organizationId") or "").strip()
+        account_status = str(session_user.get("accountStatus") or "").strip().lower()
+        membership_status = str(
+            session_user.get("membershipStatus") or ""
+        ).strip().lower()
+        session_user_id = str(session_user.get("id") or "").strip()
+        if (
+            not session_user_id
+            or frozen_user_id != session_user_id
+            or session_org_id != org_id
+            or account_status != "approved"
+            or membership_status != "approved"
+        ):
+            return fallback
+        return {
+            "organization_id": org_id,
+            "owner_user_id": frozen_user_id,
+            "department_id": str(
+                session_user.get("departmentId") or ""
+            ).strip(),
+            "visibility_scope": "project_public",
+        }
     try:
         # 跳过系统账号 (user_admin / @yiyu-system.com), 取真人 admin
         admin_row = db.fetchone(
@@ -302,7 +588,11 @@ def now_iso() -> str:
 
 
 def new_id(prefix: str) -> str:
-    return f"{prefix}_{uuid4().hex[:10]}"
+    # Production keeps its historic shape; a verified lab run receives a
+    # server-bound namespace so every created business object proves scope.
+    from app.services.lab_runtime_authority import authority_id
+
+    return authority_id(prefix, random_length=10)
 
 
 def classify_parse_failure_type(error_text: str, *, kind: str = "") -> str:
@@ -419,6 +709,7 @@ def backfill_client_document_family_metadata(db: Database, client_id: str) -> di
         SELECT
             d.id AS document_id,
             d.title AS document_title,
+            d.source AS document_source,
             d.document_family_id AS doc_family_id,
             d.canonical_kind AS doc_canonical_kind,
             d.origin_type AS doc_origin_type,
@@ -442,30 +733,56 @@ def backfill_client_document_family_metadata(db: Database, client_id: str) -> di
     updated_documents = 0
     updated_v2_documents = 0
     for row in rows:
+        document_source = str(row["document_source"] or "").strip()
+        resolved_origin_type = (
+            document_source
+            if document_source in INDEPENDENT_GENERATED_DOCUMENT_SOURCES
+            else "file_import"
+        )
         resolved_family_id = derive_document_family_id(
             title=str(row["file_name"] or row["document_title"] or ""),
             content_hash=str(row["content_hash"] or ""),
-            origin_type="file_import",
+            origin_type=resolved_origin_type,
             origin_id=str(row["document_id"] or ""),
         )
-        if str(row["doc_family_id"] or "") != resolved_family_id:
+        if (
+            str(row["doc_family_id"] or "") != resolved_family_id
+            or str(row["doc_canonical_kind"] or "") != "raw_file"
+            or str(row["doc_origin_type"] or "") != resolved_origin_type
+            or str(row["doc_origin_id"] or "") != str(row["document_id"] or "")
+        ):
             db.execute(
                 """
                 UPDATE documents
-                SET document_family_id = ?, canonical_kind = 'raw_file', origin_type = 'file_import', origin_id = ?, is_searchable = 1
+                SET document_family_id = ?, canonical_kind = 'raw_file', origin_type = ?, origin_id = ?
                 WHERE id = ?
                 """,
-                (resolved_family_id, str(row["document_id"] or ""), str(row["document_id"] or "")),
+                (
+                    resolved_family_id,
+                    resolved_origin_type,
+                    str(row["document_id"] or ""),
+                    str(row["document_id"] or ""),
+                ),
             )
             updated_documents += 1
-        if str(row["v2_family_id"] or "") != resolved_family_id:
+        if (
+            str(row["v2_family_id"] or "") != resolved_family_id
+            or str(row["v2_canonical_kind"] or "") != "raw_file"
+            or str(row["v2_origin_type"] or "") != resolved_origin_type
+            or str(row["v2_origin_id"] or "") != str(row["document_id"] or "")
+        ):
             db.execute(
                 """
                 UPDATE v2_documents
-                SET document_family_id = ?, canonical_kind = 'raw_file', origin_type = 'file_import', origin_id = ?, is_searchable = 1
+                SET document_family_id = ?, canonical_kind = 'raw_file', origin_type = ?, origin_id = ?
                 WHERE id = ?
                 """,
-                (resolved_family_id, str(row["document_id"] or ""), str(row["v2_document_id"] or "")),
+                (
+                    resolved_family_id,
+                    resolved_origin_type,
+                    str(row["document_id"] or ""),
+                    str(row["v2_document_id"] or ""),
+                ),
             )
             updated_v2_documents += 1
 
@@ -514,17 +831,6 @@ def backfill_client_document_family_metadata(db: Database, client_id: str) -> di
                     LIMIT 1
                 ),
                 origin_id
-            ),
-            is_searchable = COALESCE(
-                (
-                    SELECT d.is_searchable
-                    FROM knowledge_documents kd
-                    JOIN documents d ON d.id = kd.document_id
-                    WHERE kd.id = document_chunks.knowledge_document_id
-                    LIMIT 1
-                ),
-                is_searchable,
-                1
             )
         WHERE knowledge_document_id IN (
             SELECT id FROM knowledge_documents WHERE client_id = ?
@@ -592,6 +898,25 @@ def _system_document_path(data_dir: Path, client_id: str, canonical_kind: str, o
     root.mkdir(parents=True, exist_ok=True)
     stem = safe_filename(Path(title).stem or origin_id or canonical_kind)
     return root / f"{origin_id or stem}_{stem}.md"
+
+
+def _immutable_system_document_path(
+    data_dir: Path,
+    client_id: str,
+    canonical_kind: str,
+    origin_id: str,
+    content_hash: str,
+) -> Path:
+    """Return the immutable content-version path for a canonical document."""
+
+    root = (
+        client_workspace_root(data_dir, client_id)
+        / "_v2_meta"
+        / "system_docs"
+        / canonical_kind
+        / safe_filename(origin_id or canonical_kind)
+    )
+    return root / f"{content_hash}.md"
 
 
 def serialize_retrieval_bundle(bundle: RetrievalBundle) -> dict[str, Any]:
@@ -1016,6 +1341,63 @@ def inspect_pdf_page_count(path: Path) -> int | None:
     return _pdf_page_count(path)
 
 
+def extract_pdf_page_text(
+    path: Path,
+    *,
+    page_number: int,
+    title: str,
+    ai_service: Any | None,
+    stop_event: Any | None = None,
+) -> tuple[str, str]:
+    """Extract exactly one PDF page for the durable page-checkpoint worker.
+
+    Native text is preferred.  Image-only pages are rendered and sent through
+    the existing visual OCR adapter.  Returning an error instead of raising
+    lets the worker persist a deterministic failed-page artifact and continue
+    to the next safe boundary.
+    """
+    if stop_event is not None and stop_event.is_set():
+        return "", "PDF page OCR cancelled before extraction"
+    page_index = max(1, int(page_number)) - 1
+    if HAS_PYMUPDF and fitz is not None:
+        try:
+            document = fitz.open(str(path))
+            try:
+                raw = document[page_index].get_text("text") or ""
+            finally:
+                document.close()
+            native_text = _clean_ingested_text(str(raw))
+            if stop_event is not None and stop_event.is_set():
+                return "", "PDF page OCR cancelled after native extraction"
+            if native_text:
+                return native_text, ""
+        except Exception as exc:
+            native_error = f"native text extraction failed: {type(exc).__name__}"
+        else:
+            native_error = "native text layer empty"
+    else:
+        native_error = "PyMuPDF unavailable"
+
+    images = _render_pdf_pages_for_ai_ocr(
+        path,
+        start_page=page_number,
+        max_pages=1,
+        stop_event=stop_event,
+    )
+    result = _read_visual_markdown_with_ai_ocr_result(
+        images,
+        title=title,
+        ai_service=ai_service,
+        section_prefix="第",
+        source_kind="PDF 单页断点 OCR",
+        min_chars=1,
+        stop_event=stop_event,
+    )
+    if result.sections:
+        return str(result.sections[0].get("text") or ""), ""
+    return "", f"{native_error}; visual OCR returned no text"
+
+
 # 视觉 API 单图大小上限（base64 编码后 ≈ 原图 * 1.37）。
 # 豆包视觉 API 推荐 ≤ 4MB 原图，留 buffer 设 3.5MB
 _OCR_MAX_PAGE_BYTES = 3_500_000
@@ -1065,7 +1447,10 @@ def _render_pdf_pages_for_ai_ocr(
     start_page: int = 1,
     max_pages: int = OCR_DEFAULT_BATCH_SIZE,
     zoom: float = 1.6,
+    stop_event: Any | None = None,
 ) -> list[dict[str, object]]:
+    if stop_event is not None and stop_event.is_set():
+        return []
     if not HAS_PYMUPDF or fitz is None:
         return []
     try:
@@ -1077,6 +1462,8 @@ def _render_pdf_pages_for_ai_ocr(
     start_index = max(0, int(start_page or 1) - 1)
     end_index = min(len(document), start_index + max(0, int(max_pages or 0)))
     for page_index in range(start_index, end_index):
+        if stop_event is not None and stop_event.is_set():
+            break
         try:
             page = document[page_index]
             pixmap = page.get_pixmap(matrix=matrix, alpha=False)
@@ -1106,9 +1493,12 @@ def _call_visual_markdown_ocr(
     page_number: int | None = None,
     source_kind: str = "视觉资料",
     mode: str = "strict",
+    stop_event: Any | None = None,
 ) -> str:
+    if stop_event is not None and stop_event.is_set():
+        return ""
     if hasattr(ai_service, "generate_visual_markdown"):
-        # 兼容旧版本（不支持 mode 参数）
+        # 兼容旧版本（不支持 stop_event / mode 参数）。
         try:
             return str(
                 ai_service.generate_visual_markdown(
@@ -1118,30 +1508,56 @@ def _call_visual_markdown_ocr(
                     mime_type=mime_type,
                     source_kind=source_kind,
                     mode=mode,
+                    stop_event=stop_event,
+                )
+                or ""
+            )
+        except TypeError:
+            try:
+                return str(
+                    ai_service.generate_visual_markdown(
+                        title=title,
+                        page_number=page_number,
+                        image_base64=image_base64,
+                        mime_type=mime_type,
+                        source_kind=source_kind,
+                        mode=mode,
+                    )
+                    or ""
+                )
+            except TypeError:
+                return str(
+                    ai_service.generate_visual_markdown(
+                        title=title,
+                        page_number=page_number,
+                        image_base64=image_base64,
+                        mime_type=mime_type,
+                        source_kind=source_kind,
+                    )
+                    or ""
+                )
+    if hasattr(ai_service, "generate_pdf_page_markdown"):
+        try:
+            return str(
+                ai_service.generate_pdf_page_markdown(
+                    title=title,
+                    page_number=page_number or 1,
+                    image_base64=image_base64,
+                    mime_type=mime_type,
+                    stop_event=stop_event,
                 )
                 or ""
             )
         except TypeError:
             return str(
-                ai_service.generate_visual_markdown(
+                ai_service.generate_pdf_page_markdown(
                     title=title,
-                    page_number=page_number,
+                    page_number=page_number or 1,
                     image_base64=image_base64,
                     mime_type=mime_type,
-                    source_kind=source_kind,
                 )
                 or ""
             )
-    if hasattr(ai_service, "generate_pdf_page_markdown"):
-        return str(
-            ai_service.generate_pdf_page_markdown(
-                title=title,
-                page_number=page_number or 1,
-                image_base64=image_base64,
-                mime_type=mime_type,
-            )
-            or ""
-        )
     return ""
 
 
@@ -1154,7 +1570,10 @@ def _read_visual_markdown_with_ai_ocr_result(
     source_kind: str,
     min_chars: int = 24,
     ocr_mode: str = "strict",
+    stop_event: Any | None = None,
 ) -> VisualOcrResult:
+    if stop_event is not None and stop_event.is_set():
+        return VisualOcrResult(text="", sections=[])
     if ai_service is None or not (
         hasattr(ai_service, "generate_visual_markdown") or hasattr(ai_service, "generate_pdf_page_markdown")
     ):
@@ -1165,6 +1584,8 @@ def _read_visual_markdown_with_ai_ocr_result(
     visual_texts: list[str] = []
     attempted_pages = len(image_items)
     for index, item in enumerate(image_items, start=1):
+        if stop_event is not None and stop_event.is_set():
+            break
         page_number = int(item.get("pageNumber") or index)
         try:
             markdown = _call_visual_markdown_ocr(
@@ -1175,6 +1596,7 @@ def _read_visual_markdown_with_ai_ocr_result(
                 mime_type=str(item.get("mimeType") or "image/png"),
                 source_kind=source_kind,
                 mode=ocr_mode,
+                stop_event=stop_event,
             )
         except Exception:
             markdown = ""
@@ -1538,6 +1960,194 @@ def _read_pdf_markdown_with_ai_ocr(
     return combined, sections, metadata
 
 
+def _read_pdf_markdown_with_local_tesseract(
+    path: Path,
+    *,
+    start_page: int = 1,
+    max_pages: int = OCR_DEFAULT_MAX_PAGES,
+    batch_size: int = OCR_DEFAULT_BATCH_SIZE,
+    continue_to_end: bool = False,
+    ocr_progress_callback: Callable[[dict[str, object]], None] | None = None,
+) -> tuple[str, list[dict[str, str]], ExtractionMetadata]:
+    """Use an installed local Tesseract as the offline PDF OCR fallback.
+
+    The source PDF is never rewritten. Each image-only page is rendered in
+    memory and passed to the local executable through stdin. This keeps a
+    scanned document import usable when the organization has not configured a
+    vision model, while remaining fail-closed on machines without Tesseract.
+    """
+
+    total_pages = _pdf_page_count(path)
+    normalized_max_pages = max(1, int(max_pages or OCR_DEFAULT_MAX_PAGES))
+    normalized_batch_size = max(1, int(batch_size or OCR_DEFAULT_BATCH_SIZE))
+    normalized_start_page = max(1, int(start_page or 1))
+    metadata = ExtractionMetadata(
+        parse_status="failed",
+        parse_error="未能解析出可用正文",
+        failure_type="empty_pdf",
+        total_pages=total_pages,
+        ocr_page_limit=normalized_max_pages,
+        ocr_batch_size=normalized_batch_size,
+    )
+    if str(os.getenv("YIYU_DISABLE_LOCAL_TESSERACT_OCR") or "").strip() == "1":
+        return "", [], metadata
+    tesseract_binary = shutil.which("tesseract")
+    if not tesseract_binary:
+        return "", [], metadata
+    if total_pages is not None and normalized_start_page > total_pages:
+        return "", [], metadata
+
+    languages = str(os.getenv("YIYU_LOCAL_OCR_LANGUAGES") or "chi_sim+eng").strip()
+    timeout_seconds = max(
+        10,
+        int(str(os.getenv("YIYU_LOCAL_OCR_PAGE_TIMEOUT_SECONDS") or "90").strip()),
+    )
+    sections: list[dict[str, str]] = []
+    attempted_pages = 0
+    succeeded_pages = 0
+    processed_end_page = normalized_start_page - 1
+    current_window_start = normalized_start_page
+
+    while True:
+        if total_pages is not None and current_window_start > total_pages:
+            break
+        remaining_pages = (
+            total_pages - current_window_start + 1
+            if total_pages is not None
+            else normalized_max_pages
+        )
+        current_window_limit = min(max(0, remaining_pages), normalized_max_pages)
+        if current_window_limit <= 0:
+            break
+        current_window_end = current_window_start + current_window_limit - 1
+
+        for batch_start in range(
+            current_window_start,
+            current_window_end + 1,
+            normalized_batch_size,
+        ):
+            current_batch_size = min(
+                normalized_batch_size,
+                current_window_end - batch_start + 1,
+            )
+            page_images = _render_pdf_pages_for_ai_ocr(
+                path,
+                start_page=batch_start,
+                max_pages=current_batch_size,
+                zoom=2.0,
+            )
+            by_page = {
+                int(item.get("pageNumber") or 0): item
+                for item in page_images
+                if int(item.get("pageNumber") or 0) > 0
+            }
+            for page_number in range(
+                batch_start,
+                batch_start + current_batch_size,
+            ):
+                attempted_pages += 1
+                item = by_page.get(page_number)
+                if not item:
+                    continue
+                try:
+                    image_bytes = base64.b64decode(
+                        str(item.get("imageBase64") or ""),
+                        validate=True,
+                    )
+                    completed = subprocess.run(
+                        [
+                            tesseract_binary,
+                            "stdin",
+                            "stdout",
+                            "-l",
+                            languages,
+                            "--psm",
+                            "6",
+                        ],
+                        input=image_bytes,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                        timeout=timeout_seconds,
+                    )
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    continue
+                if completed.returncode != 0:
+                    continue
+                text = _clean_ingested_text(
+                    completed.stdout.decode("utf-8", errors="replace")
+                )
+                if not text:
+                    continue
+                sections.append({"title": f"第 {page_number} 页", "text": text})
+                succeeded_pages += 1
+            if ocr_progress_callback is not None:
+                try:
+                    ocr_progress_callback(
+                        {
+                            "engine": "local_tesseract",
+                            "totalPages": total_pages,
+                            "pageLimit": total_pages or current_window_end,
+                            "attemptedPages": attempted_pages,
+                            "succeededPages": succeeded_pages,
+                            "failedPages": max(0, attempted_pages - succeeded_pages),
+                            "currentPageRange": [
+                                batch_start,
+                                batch_start + current_batch_size - 1,
+                            ],
+                            "ocrWindowRange": [
+                                current_window_start,
+                                current_window_end,
+                            ],
+                            "continueToEnd": bool(continue_to_end),
+                        }
+                    )
+                except Exception:
+                    pass
+
+        processed_end_page = current_window_end
+        if (
+            not continue_to_end
+            or total_pages is None
+            or current_window_end >= total_pages
+        ):
+            break
+        current_window_start = current_window_end + 1
+
+    combined = normalize_text(
+        "\n\n".join(
+            f"## {section['title']}\n\n{section['text']}"
+            for section in sections
+            if section.get("text")
+        )
+    )
+    metadata.attempted_pages = attempted_pages
+    metadata.succeeded_pages = succeeded_pages
+    metadata.failed_pages = max(0, attempted_pages - succeeded_pages)
+    if not combined or len(combined) < 120:
+        return "", [], metadata
+
+    truncated_by_limit = bool(total_pages and processed_end_page < total_pages)
+    metadata.partial = bool(truncated_by_limit or metadata.failed_pages)
+    metadata.parse_status = "partial_ready" if metadata.partial else "ready"
+    metadata.failure_type = None if metadata.parse_status == "ready" else "ocr_required"
+    if metadata.partial:
+        metadata.parse_error = (
+            "本地 OCR 部分完成：成功 "
+            f"{succeeded_pages}/{total_pages or attempted_pages} 页"
+        )
+    else:
+        metadata.parse_error = None
+    logger.info(
+        "local Tesseract OCR completed path=%s pages=%s/%s status=%s",
+        path,
+        succeeded_pages,
+        total_pages or attempted_pages,
+        metadata.parse_status,
+    )
+    return combined, sections, metadata
+
+
 def _render_image_for_ai_ocr(
     path: Path,
     *,
@@ -1622,6 +2232,109 @@ def _build_generic_sections(text: str) -> list[dict[str, str]]:
     return sections
 
 
+def _extract_legacy_office_document(
+    path: Path,
+    *,
+    title: str | None,
+    ai_service: Any | None,
+) -> ExtractedDocument:
+    """Normalize a real binary ``.doc``/``.ppt`` before normal extraction.
+
+    Renaming an OLE document to an OOXML suffix is not conversion and must
+    never be accepted as proof.  LibreOffice is invoked without a shell into a
+    one-use directory; the original bytes remain the imported authority and
+    only the extracted text/sections leave the temporary directory.
+    """
+
+    target_suffix = {".doc": ".docx", ".ppt": ".pptx"}.get(path.suffix.lower())
+    if target_suffix is None:
+        return ExtractedDocument(
+            "",
+            [],
+            ExtractionMetadata(
+                parse_status="failed",
+                parse_error="不是受支持的旧版 Office 二进制格式",
+                failure_type="unsupported_format",
+            ),
+        )
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        return ExtractedDocument(
+            "",
+            [],
+            ExtractionMetadata(
+                parse_status="failed",
+                parse_error="缺少旧版 Office 转换器（soffice/libreoffice）",
+                failure_type="legacy_office_converter_unavailable",
+            ),
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="yiyu-legacy-office-") as temp_dir:
+            completed = subprocess.run(
+                [
+                    soffice,
+                    "--headless",
+                    "--convert-to",
+                    target_suffix.lstrip("."),
+                    "--outdir",
+                    temp_dir,
+                    str(path),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            converted_path = Path(temp_dir) / f"{path.stem}{target_suffix}"
+            if completed.returncode != 0 or not converted_path.is_file() or converted_path.stat().st_size <= 0:
+                detail = str(completed.stdout or "").strip().replace("\n", " ")[:300]
+                return ExtractedDocument(
+                    "",
+                    [],
+                    ExtractionMetadata(
+                        parse_status="failed",
+                        parse_error=f"旧版 Office 转换失败：{detail or '未生成目标文件'}",
+                        failure_type="legacy_office_conversion_failed",
+                    ),
+                )
+            extracted = extract_document_with_metadata(
+                converted_path,
+                title=title or path.name,
+                ai_service=ai_service,
+            )
+            if extracted.metadata.parse_status != "ready":
+                extracted.metadata.failure_type = (
+                    extracted.metadata.failure_type or "legacy_office_conversion_empty"
+                )
+                extracted.metadata.parse_error = (
+                    extracted.metadata.parse_error or "旧版 Office 转换后没有解析出正文"
+                )
+            return extracted
+    except subprocess.TimeoutExpired:
+        return ExtractedDocument(
+            "",
+            [],
+            ExtractionMetadata(
+                parse_status="failed",
+                parse_error="旧版 Office 转换超时（90 秒）",
+                failure_type="legacy_office_conversion_timeout",
+            ),
+        )
+    except Exception as exc:
+        logger.exception("legacy Office conversion failed for %s", path.name)
+        return ExtractedDocument(
+            "",
+            [],
+            ExtractionMetadata(
+                parse_status="failed",
+                parse_error=f"旧版 Office 转换异常：{exc}",
+                failure_type="legacy_office_conversion_failed",
+            ),
+        )
+
+
 def extract_document_with_metadata(
     path: Path,
     *,
@@ -1635,6 +2348,12 @@ def extract_document_with_metadata(
     ocr_progress_callback: Callable[[dict[str, object]], None] | None = None,
 ) -> ExtractedDocument:
     suffix = path.suffix.lower()
+    if suffix in {".doc", ".ppt"}:
+        return _extract_legacy_office_document(
+            path,
+            title=title,
+            ai_service=ai_service,
+        )
     if suffix in {".md"}:
         text = _read_plain_text(path)
         cleaned = _clean_ingested_text(text)
@@ -1681,6 +2400,18 @@ def extract_document_with_metadata(
             batch_size=ocr_batch_size,
             continue_to_end=ocr_continue_to_end,
             ocr_progress_callback=ocr_progress_callback,
+            # 普通知识库批量导入可以在隔离实验中关闭合同级三轮高分辨率
+            # OCR 质检；默认仍开启，生产质量边界不变。
+            enable_quality_retry=(
+                str(
+                    os.getenv(
+                        "YIYU_DISABLE_EXPENSIVE_OCR_QUALITY_RETRY",
+                        "",
+                    )
+                    or ""
+                ).strip()
+                != "1"
+            ),
         )
         if ai_text:
             cleaned_sections = [
@@ -1695,7 +2426,32 @@ def extract_document_with_metadata(
                 metadata.parse_error = "未能解析出可用正文"
                 metadata.failure_type = "empty_pdf"
             return ExtractedDocument(cleaned, final_sections, metadata)
-        return ExtractedDocument("", [], metadata)
+        local_text, local_sections, local_metadata = (
+            _read_pdf_markdown_with_local_tesseract(
+                path,
+                start_page=ocr_start_page,
+                max_pages=ocr_max_pages,
+                batch_size=ocr_batch_size,
+                continue_to_end=ocr_continue_to_end,
+                ocr_progress_callback=ocr_progress_callback,
+            )
+        )
+        if local_text:
+            cleaned_sections = [
+                {
+                    "title": section.get("title", "正文"),
+                    "text": _clean_ingested_text(str(section.get("text", ""))),
+                }
+                for section in local_sections
+            ]
+            cleaned_sections = [
+                section for section in cleaned_sections if section["text"]
+            ]
+            cleaned = _clean_ingested_text(local_text)
+            final_sections = cleaned_sections or _build_markdown_sections(cleaned)
+            if final_sections:
+                return ExtractedDocument(cleaned, final_sections, local_metadata)
+        return ExtractedDocument("", [], local_metadata)
     if suffix in IMAGE_EXTENSIONS:
         ai_text, ai_sections = _read_image_markdown_with_ai_ocr(path, title=title or path.name, ai_service=ai_service)
         if ai_text:
@@ -1844,9 +2600,14 @@ def build_chunks(section_text: str, section_title: str) -> list[dict[str, Any]]:
     return chunks
 
 
-def _copy_into_workspace(data_dir: Path, client_id: str, source_path: Path, category: str, document_id: str) -> Path:
+def _planned_workspace_path(
+    data_dir: Path,
+    client_id: str,
+    source_path: Path,
+    category: str,
+    document_id: str,
+) -> Path:
     workspace_root = client_workspace_root(data_dir, client_id) / category
-    workspace_root.mkdir(parents=True, exist_ok=True)
     safe_name = safe_filename(source_path.name)
     target = workspace_root / safe_name
     if source_path.resolve() == target.resolve():
@@ -1855,6 +2616,16 @@ def _copy_into_workspace(data_dir: Path, client_id: str, source_path: Path, cate
         stem = safe_filename(source_path.stem)
         suffix = source_path.suffix.lower()
         target = workspace_root / f"{stem}__{document_id[-6:]}{suffix}"
+    return target
+
+
+def _copy_into_workspace(data_dir: Path, client_id: str, source_path: Path, category: str, document_id: str) -> Path:
+    target = _planned_workspace_path(
+        data_dir, client_id, source_path, category, document_id
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source_path.resolve() == target.resolve():
+        return target
     source_parts = {part.lower() for part in source_path.parts}
     if source_path.exists() and "_imports" in source_parts:
         shutil.move(str(source_path), target)
@@ -1865,28 +2636,22 @@ def _copy_into_workspace(data_dir: Path, client_id: str, source_path: Path, cate
 
 def _compat_card_path(data_dir: Path, client_id: str, document_id: str, title: str) -> Path:
     meta_root = client_workspace_root(data_dir, client_id) / "_v2_meta" / "cards"
-    meta_root.mkdir(parents=True, exist_ok=True)
     stem = safe_filename(Path(title).stem or document_id)
     return meta_root / f"{document_id}_{stem}.md"
 
 
 def _markdown_derivative_path(data_dir: Path, client_id: str, document_id: str, title: str) -> Path:
     meta_root = client_workspace_root(data_dir, client_id) / "_v2_meta" / "markdown"
-    meta_root.mkdir(parents=True, exist_ok=True)
     stem = safe_filename(Path(title).stem or document_id)
     return meta_root / f"{document_id}_{stem}.md"
 
 
-def _write_compat_card_markdown(
-    data_dir: Path,
-    client_id: str,
-    document_id: str,
+def _render_compat_card_markdown(
     title: str,
     category: str,
     preview_text: str,
     sections: list[dict[str, str]],
-) -> Path:
-    target = _compat_card_path(data_dir, client_id, document_id, title)
+) -> str:
     lines = [
         f"# {safe_filename(title)}",
         "",
@@ -1901,7 +2666,43 @@ def _write_compat_card_markdown(
         for index, section in enumerate(sections[:12], start=1):
             section_title = normalize_text(section.get("title", "")) or f"正文 {index}"
             lines.append(f"{index}. {section_title}")
-    target.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+    return "\n".join(lines).strip() + "\n"
+
+
+def _render_markdown_derivative(
+    title: str,
+    sections: list[dict[str, str]],
+    fallback_text: str,
+) -> str:
+    lines = [f"# {safe_filename(title)}", ""]
+    if sections:
+        for index, section in enumerate(sections, start=1):
+            section_title = normalize_text(section.get("title", "")) or f"正文 {index}"
+            section_text = normalize_text(section.get("text", ""))
+            if not section_text:
+                continue
+            lines.extend([f"## {section_title}", "", section_text, ""])
+    else:
+        body = normalize_text(fallback_text)
+        if body:
+            lines.extend(["## 正文", "", body, ""])
+    return "\n".join(lines).strip() + "\n"
+
+
+def _write_compat_card_markdown(
+    data_dir: Path,
+    client_id: str,
+    document_id: str,
+    title: str,
+    category: str,
+    preview_text: str,
+    sections: list[dict[str, str]],
+) -> Path:
+    target = _compat_card_path(data_dir, client_id, document_id, title)
+    _write_managed_text_atomically(
+        target,
+        _render_compat_card_markdown(title, category, preview_text, sections),
+    )
     return target
 
 
@@ -1914,21 +2715,8 @@ def _write_markdown_derivative(
     fallback_text: str,
 ) -> tuple[Path, str]:
     target = _markdown_derivative_path(data_dir, client_id, document_id, title)
-    lines = [f"# {safe_filename(title)}", ""]
-    if sections:
-        for index, section in enumerate(sections, start=1):
-            section_title = normalize_text(section.get("title", "")) or f"正文 {index}"
-            section_text = normalize_text(section.get("text", ""))
-            if not section_text:
-                continue
-            heading = "##" if index == 1 else "##"
-            lines.extend([f"{heading} {section_title}", "", section_text, ""])
-    else:
-        body = normalize_text(fallback_text)
-        if body:
-            lines.extend(["## 正文", "", body, ""])
-    markdown_content = "\n".join(lines).strip() + "\n"
-    target.write_text(markdown_content, encoding="utf-8")
+    markdown_content = _render_markdown_derivative(title, sections, fallback_text)
+    _write_managed_text_atomically(target, markdown_content)
     return target, markdown_content
 
 
@@ -1980,6 +2768,7 @@ def _sync_legacy_knowledge_document(
     parse_status: str,
     content_hash: str,
     created_at: str,
+    lifecycle_status: str = "current",
 ) -> str:
     existing = db.fetchone(
         "SELECT id FROM knowledge_documents WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1",
@@ -2008,7 +2797,9 @@ def _sync_legacy_knowledge_document(
             SET client_id = ?, import_batch_id = ?, document_id = ?, doc_uid = ?, original_path = ?, import_source_path = ?,
                 current_human_path = ?, human_folder_category = ?, reclassified_at = ?, reclass_reason = ?, reclass_confidence = ?,
                 normalized_path = ?, kind = ?, primary_category = ?, secondary_category = ?, classification_confidence = ?,
-                needs_review = ?, dedup_status = ?, vector_status = ?, binary_hash = ?, normalized_hash = ?, created_at = ?, updated_at = ?
+                needs_review = ?, dedup_status = ?, vector_status = ?, binary_hash = ?, normalized_hash = ?, created_at = ?, updated_at = ?,
+                version_chain_id = COALESCE(NULLIF(version_chain_id, ''), ?),
+                version_number = CASE WHEN COALESCE(version_number, 0) < 1 THEN 1 ELSE version_number END
             WHERE id = ?
             """,
             (
@@ -2036,6 +2827,7 @@ def _sync_legacy_knowledge_document(
                 created_at,
                 updated_at,
                 knowledge_document_id,
+                knowledge_document_id,
             ),
         )
     else:
@@ -2045,9 +2837,10 @@ def _sync_legacy_knowledge_document(
                 id, client_id, import_batch_id, document_id, doc_uid, original_path, import_source_path, current_human_path,
                 human_folder_category, reclassified_at, reclass_reason, reclass_confidence, normalized_path, kind,
                 primary_category, secondary_category, classification_confidence, needs_review, deep_read,
-                last_hit_question, dedup_status, vector_status, version, binary_hash, normalized_hash, created_at, updated_at
+                last_hit_question, dedup_status, vector_status, version, binary_hash, normalized_hash, created_at, updated_at,
+                version_chain_id, version_number
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 1, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 1, ?, ?, ?, ?, ?, 1)
             """,
             (
                 knowledge_document_id,
@@ -2074,8 +2867,13 @@ def _sync_legacy_knowledge_document(
                 normalized_hash,
                 created_at,
                 updated_at,
+                knowledge_document_id,
             ),
         )
+    db.execute(
+        "UPDATE knowledge_documents SET lifecycle_status = ? WHERE id = ?",
+        (str(lifecycle_status or "current"), knowledge_document_id),
+    )
     existing_reclass = db.fetchone(
         """
         SELECT id
@@ -2091,7 +2889,7 @@ def _sync_legacy_knowledge_document(
             display_folder_category,
         ),
     )
-    if not existing_reclass:
+    if not existing_reclass and str(lifecycle_status or "") == "current":
         append_file_reclass_event(
             db,
             knowledge_document_id=knowledge_document_id,
@@ -2141,6 +2939,43 @@ def refresh_client_folder_counts(db: Database, client_id: str) -> None:
         )
 
 
+def _require_authoritative_backfill_import(
+    db: Database,
+    *,
+    client_id: str,
+    document_id: str,
+) -> tuple[bool, str]:
+    """工作区回填只能把真正可读取的资料计为成功。
+
+    回填是隐藏入口，不能绕开主导入链的来源生命周期、激活台账、知识投影和文件回执。
+    如果这条支路尚未接入统一激活流程，就返回失败原因，让上层诚实地暂停/跳过，
+    而不是把“已准备”误报成“已入库可用”。
+    """
+
+    try:
+        from app.services.active_queryable_authority import (
+            ActiveQueryableError,
+            require_active_queryable_document,
+        )
+
+        workspace_context = resolve_client_workspace_context(db, client_id)
+        require_active_queryable_document(
+            db,
+            actor_scope={
+                "organization_id": workspace_context.organization_id,
+                "sandbox_id": workspace_context.sandbox_id,
+            },
+            client_id=client_id,
+            document_id=document_id,
+            require_files_published=True,
+        )
+        return True, ""
+    except ActiveQueryableError as exc:
+        return False, exc.code
+    except Exception as exc:  # noqa: BLE001
+        return False, exc.__class__.__name__
+
+
 def ingest_document_knowledge(
     db: Database,
     *,
@@ -2156,34 +2991,67 @@ def ingest_document_knowledge(
     fallback_excerpt: str,
     created_at: str,
     ai_service: Any | None = None,
+    broadcast_ai_service: Any | None = None,
+    background_work_dispatcher: Any,
     ocr_start_page: int = 1,
     ocr_max_pages: int = OCR_DEFAULT_MAX_PAGES,
     ocr_batch_size: int = OCR_DEFAULT_BATCH_SIZE,
     ocr_continue_to_end: bool = False,
     force_ocr: bool = False,
     ocr_progress_callback: Callable[[dict[str, object]], None] | None = None,
+    pre_extracted_document: ExtractedDocument | None = None,
     # V2.3 Step 1 新增: 团队共享所需的 4 个权限字段 (默认空, 老调用方不破坏).
-    # 传了非空 organization_id 才会接 source_registry + data_center_sync_outbox 入队.
+    # 组织工作区必须有 organization_id；本地工作区以持久化 local_identity_id
+    # 作为 owner，也要接 source_registry，但绝不会进入云同步队列。
     organization_id: str = "",
+    sandbox_id: str = "",
+    cloud_instance_id: str = "",
     owner_user_id: str = "",
     department_id: str = "",
     visibility_scope: str = "project_public",
+    version_predecessor_document_id: str | None = None,
+    replace_existing_materialization: bool = False,
     # V2.3 PULL 新增: 云端复用 callback. 传了才查云端命中则跳 OCR + LLM.
     # 签名: cloud_request(method: str, path: str, *, json_body=None, timeout=3.0) -> object
     # 调用方 (main.py:process_knowledge_job) 把 cloud_request 闭包传进来,
     # knowledge_v2 不依赖 main.py (干净分层).
     cloud_request: Any | None = None,
 ) -> dict[str, Any]:
+    if replace_existing_materialization and (
+        not version_predecessor_document_id
+        or str(version_predecessor_document_id).strip() != str(document_id).strip()
+        or import_id is not None
+    ):
+        raise ValueError(
+            "stable document overwrite requires itself as the direct predecessor "
+            "and cannot use the managed-import preparation path"
+        )
+    # 文件导入、后台补建和工作区重扫必须共用同一个持久化身份来源。
+    # 这里只按 client 明确绑定的 sandbox 解析，绝不猜“当前/第一个客户”。
+    # 调用方显式传入的权限字段优先，便于组织工作区和受控迁移保持原语义。
+    client_scope = db.fetchone(
+        "SELECT sandbox_id FROM clients WHERE id = ?",
+        (client_id,),
+    )
+    client_sandbox_id = str(client_scope["sandbox_id"] or "").strip() if client_scope else ""
+    sandbox_id = str(sandbox_id or "").strip() or client_sandbox_id
+    if not owner_user_id:
+        if client_sandbox_id:
+            resolved_context = _resolve_team_context_for_async_worker(
+                db,
+                resolve_client_workspace_context(db, client_id),
+            )
+            organization_id = organization_id or resolved_context.get("organization_id", "")
+            owner_user_id = resolved_context.get("owner_user_id", "")
+            department_id = department_id or resolved_context.get("department_id", "")
+            visibility_scope = resolved_context.get("visibility_scope", "") or visibility_scope
+
     # 顾源源 5/26: AI 主动生成的成品文档 (导出答案 / 答案备忘 / 咨询沉淀 / 模板填写) 真不参与
     # 早期 family_id dedup — 用户每次点"导出"真期望拿到新文件, 即便标题相同 (问答历史可能更新).
     # 真bug 5/26: 导出 xlsx 真被同标题的旧 docx dedup 扔进 .trash + 删 db row, 用户感知"自动打开/右侧文件栏都没".
-    _SKIP_FAMILY_DEDUP_SOURCES = {
-        "answer_export_doc",
-        "answer_memory_doc",
-        "consultation_knowledge_memory",
-        "template_fill",
-    }
-    skip_family_dedup = source in _SKIP_FAMILY_DEDUP_SOURCES
+    skip_family_dedup = source in INDEPENDENT_GENERATED_DOCUMENT_SOURCES or bool(
+        str(version_predecessor_document_id or "").strip()
+    )
 
     # 早期 family_id dedup：title 经 _normalized_family_stem 后能识别 xxx(1)/副本xxx/xxx_1 等语义重复。
     # 已存在同 family 的 raw_file → 当前文件直接进垃圾桶，跳过 ingest，调用方插入的 documents 行也删掉。
@@ -2195,12 +3063,41 @@ def ingest_document_knowledge(
         if stem_part and stem_part != "unknown" and len(stem_part) >= 3:
             existing = db.fetchone(
                 """
-                SELECT id, path FROM documents
-                WHERE client_id = ? AND document_family_id = ?
-                  AND canonical_kind = 'raw_file' AND id != ?
-                ORDER BY created_at DESC LIMIT 1
+                SELECT d.id, d.path FROM documents d
+                WHERE d.client_id = ? AND d.document_family_id = ?
+                  AND d.canonical_kind = 'raw_file' AND d.id != ?
+                  AND COALESCE(d.lifecycle_status, 'active') = 'active'
+                  AND COALESCE(d.is_searchable, 1) = 1
+                  AND COALESCE(d.owner_user_id, '') != ''
+                  AND (? = '' OR d.owner_user_id = ?)
+                  AND EXISTS (
+                    SELECT 1 FROM v2_documents vd
+                    WHERE vd.client_id = d.client_id
+                      AND vd.document_id = d.id
+                      AND COALESCE(vd.lifecycle_status, 'active') = 'active'
+                      AND COALESCE(vd.is_searchable, 1) = 1
+                      AND COALESCE(vd.owner_user_id, '') = d.owner_user_id
+                      AND COALESCE(vd.organization_id, '') = COALESCE(d.organization_id, '')
+                  )
+                  AND EXISTS (
+                    SELECT 1 FROM source_registry sr
+                    WHERE sr.client_id = d.client_id
+                      AND sr.status = 'active'
+                      AND COALESCE(sr.user_id, '') = d.owner_user_id
+                      AND COALESCE(sr.source_owner, '') = d.owner_user_id
+                      AND COALESCE(sr.org_id, '') = COALESCE(d.organization_id, '')
+                      AND sr.raw_reference IN (
+                        d.id,
+                        d.path,
+                        d.original_source_path,
+                        d.document_family_id,
+                        d.origin_id,
+                        'v2doc_' || d.id
+                      )
+                  )
+                ORDER BY d.created_at DESC LIMIT 1
                 """,
-                (client_id, candidate_family_id, document_id),
+                (client_id, candidate_family_id, document_id, owner_user_id, owner_user_id),
             )
             if existing:
                 from app.services import trash_can as _trash_can
@@ -2231,20 +3128,115 @@ def ingest_document_knowledge(
                     "dedup_kept_document_id": str(existing["id"]),
                 }
 
+    # 可搜索文档的首张通行证。登记必须发生在 OCR、工作区文件写入以及
+    # v2_documents/sections/chunks 写入之前；失败时清理调用方刚建立的
+    # documents 占位行，避免重启后仍出现无来源的可搜索孤儿。
+    v2_document_id = f"v2doc_{document_id}"
+    source_content_hash = hash_file_bytes(source_path) or ""
+    predecessor_source_id = ""
+    predecessor_source_status = ""
+    if version_predecessor_document_id:
+        from app.services.document_source_authority import current_source_lineage_rows
+        from app.services.source_envelope import SourceEnvelopeError
+
+        predecessor_refs = {f"v2doc_{str(version_predecessor_document_id).strip()}"}
+        predecessor_v2_rows = db.fetchall(
+            "SELECT id FROM v2_documents WHERE client_id = ? AND document_id = ?",
+            (client_id, str(version_predecessor_document_id).strip()),
+        )
+        predecessor_refs.update(str(row["id"] or "").strip() for row in predecessor_v2_rows)
+        predecessor_refs.discard("")
+        placeholders = ",".join("?" for _ in predecessor_refs)
+        predecessor_rows = db.fetchall(
+            f"""
+            SELECT source_id, status, prev_version_id, source_type, source_role, raw_reference
+              FROM source_registry
+             WHERE client_id = ? AND raw_reference IN ({placeholders})
+            """,
+            (client_id, *tuple(sorted(predecessor_refs))),
+        ) if predecessor_refs else []
+        current_predecessor_rows = [
+            row
+            for row in current_source_lineage_rows([dict(row) for row in predecessor_rows])
+            if str(row.get("source_type") or "") == "file_import"
+        ]
+        if len(current_predecessor_rows) != 1:
+            raise SourceEnvelopeError("file import version predecessor source is ambiguous")
+        predecessor_source_id = str(current_predecessor_rows[0]["source_id"] or "").strip()
+        predecessor_source_status = str(current_predecessor_rows[0]["status"] or "").strip()
+    try:
+        from app.services.source_envelope import SourceEnvelope, register_source_envelope
+
+        source_registry_id = register_source_envelope(
+            db,
+            SourceEnvelope(
+                source_type="file_import",
+                source_channel="local_workspace",
+                source_owner=owner_user_id or None,
+                client_id=client_id,
+                user_id=owner_user_id or None,
+                org_id=organization_id or None,
+                sandbox_id=sandbox_id or None,
+                visibility_scope=visibility_scope or "org",
+                content=source_content_hash or title,
+                source_role="file",
+                raw_reference=v2_document_id,
+                prev_version_id=predecessor_source_id or None,
+                lifecycle_status="preparing" if import_id is not None else "active",
+            ),
+        )
+    except Exception:
+        db.execute(
+            """
+            DELETE FROM documents
+             WHERE id = ? AND client_id = ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM v2_documents WHERE document_id = documents.id
+               )
+            """,
+            (document_id, client_id),
+        )
+        raise
+    registered_source = db.fetchone(
+        "SELECT content_hash FROM source_registry WHERE source_id=?",
+        (source_registry_id,),
+    )
+    if registered_source is None or not str(registered_source["content_hash"] or "").strip():
+        raise RuntimeError("file import source content hash receipt missing")
+    source_registry_content_hash = str(registered_source["content_hash"])
+
     # ★ V2.3 PULL · 云端复用检查 (在 OCR + LLM 之前)
     # 算文件 binary SHA-256 → 查云端 team_documents → 命中直接用 cloud markdown 重建 sections, 跳过 OCR/LLM 30-60s
     # 任何失败 (网络/超时/未命中/没传 cloud_request) 都静默走原 extract 流程
     cloud_reuse_hit = False
     cloud_reuse_doc: dict[str, Any] | None = None
-    file_bytes_hash = ""
-    if organization_id and cloud_request is not None and not skip_family_dedup:
-        file_bytes_hash = hash_file_bytes(source_path) or ""
+    file_bytes_hash = source_content_hash
+    if (
+        pre_extracted_document is None
+        and organization_id
+        and sandbox_id
+        and cloud_instance_id
+        and cloud_request is not None
+        and not skip_family_dedup
+    ):
         if file_bytes_hash:
             try:
-                cloud_reuse_doc = cloud_request(
+                query = urlencode(
+                    {
+                        "organizationId": organization_id,
+                        "sandboxId": sandbox_id,
+                        "cloudInstanceId": cloud_instance_id,
+                        "query": file_bytes_hash,
+                    }
+                )
+                cloud_response = cloud_request(
                     "GET",
-                    f"/api/v1/data-center/items/by-hash?org_id={organization_id}&file_content_hash={file_bytes_hash}",
+                    f"/api/v1/data-center/search?{query}",
                     timeout=2.5,
+                )
+                cloud_reuse_doc = _select_team_cloud_reuse_document(
+                    cloud_response,
+                    expected_file_content_hash=file_bytes_hash,
                 )
             except Exception as exc:
                 # 静默降级: 云端不可用 / 超时 / 404 / 鉴权失败都走本地 OCR
@@ -2253,7 +3245,11 @@ def ingest_document_knowledge(
                     client_id, file_bytes_hash[:12], type(exc).__name__,
                 )
                 cloud_reuse_doc = None
-    if isinstance(cloud_reuse_doc, dict) and cloud_reuse_doc.get("markdownContent"):
+    if pre_extracted_document is not None:
+        extracted = pre_extracted_document
+        text, sections = extracted.text, extracted.sections
+        extraction_metadata = extracted.metadata
+    elif isinstance(cloud_reuse_doc, dict) and cloud_reuse_doc.get("markdownContent"):
         # 云端命中 — 直接用云端 markdown 重建 sections
         cloud_md = str(cloud_reuse_doc.get("markdownContent") or "")
         text = cloud_md
@@ -2274,17 +3270,35 @@ def ingest_document_knowledge(
         )
     else:
         # 没命中 — 走原 extract 流程
-        extracted = extract_document_with_metadata(
-            source_path,
-            title=title,
-            ai_service=ai_service,
-            ocr_start_page=ocr_start_page,
-            ocr_max_pages=ocr_max_pages,
-            ocr_batch_size=ocr_batch_size,
-            ocr_continue_to_end=ocr_continue_to_end,
-            force_ocr=force_ocr,
-            ocr_progress_callback=ocr_progress_callback,
-        )
+        try:
+            extracted = extract_document_with_metadata(
+                source_path,
+                title=title,
+                ai_service=ai_service,
+                ocr_start_page=ocr_start_page,
+                ocr_max_pages=ocr_max_pages,
+                ocr_batch_size=ocr_batch_size,
+                ocr_continue_to_end=ocr_continue_to_end,
+                force_ocr=force_ocr,
+                ocr_progress_callback=ocr_progress_callback,
+            )
+        except BaseException:
+            # 提取发生在原件之外；失败只撤销本次占位与未被引用的来源回执，
+            # 原始用户文件始终保留，重启后不会出现可搜索孤儿。
+            from app.services.source_envelope import discard_unreferenced_source_envelope
+
+            discard_unreferenced_source_envelope(db, source_registry_id)
+            db.execute(
+                """
+                DELETE FROM documents
+                 WHERE id = ? AND client_id = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM v2_documents WHERE document_id = documents.id
+                   )
+                """,
+                (document_id, client_id),
+            )
+            raise
         text, sections = extracted.text, extracted.sections
         extraction_metadata = extracted.metadata
     preview_text = build_excerpt(text or fallback_excerpt, title)
@@ -2299,25 +3313,9 @@ def ingest_document_knowledge(
     # 统一文件夹策略：所有 raw_file 落到「资料库」。primary_category / confidence
     # 仍然计算，作为 v2_documents.visible_category 等字段的元数据保留供检索用。
     display_category = UNIFIED_FOLDER_LABEL
-    managed_path = _copy_into_workspace(data_dir, client_id, source_path, display_category, document_id)
-    compat_card_path = _write_compat_card_markdown(
-        data_dir,
-        client_id,
-        document_id,
-        title,
-        primary_category,
-        preview_text,
-        sections,
-    )
-    markdown_path, markdown_content = _write_markdown_derivative(
-        data_dir,
-        client_id,
-        document_id,
-        title,
-        sections,
-        text or preview_text or fallback_excerpt,
-    )
-    v2_document_id = f"v2doc_{document_id}"
+    # Compute dedup identity while the staged original is still present.  A
+    # managed import must not move files or publish derivatives before it has
+    # passed dedup and committed its activation receipt.
     content_hash = _content_hash(text or preview_text or title, source_path)
 
     # ★ V2.3 Step 2 · content_hash dedup gate (跨 v2_document_id 同内容判重)
@@ -2330,11 +3328,36 @@ def ingest_document_knowledge(
     if content_hash and not skip_family_dedup:
         existing_hash_v2 = db.fetchone(
             """
-            SELECT id, document_id, file_name FROM v2_documents
-            WHERE client_id = ? AND content_hash = ? AND id != ?
-            ORDER BY imported_at ASC LIMIT 1
+            SELECT vd.id, vd.document_id, vd.file_name FROM v2_documents vd
+            JOIN documents d ON d.id = vd.document_id AND d.client_id = vd.client_id
+            WHERE vd.client_id = ? AND vd.content_hash = ? AND vd.id != ?
+              AND COALESCE(vd.lifecycle_status, 'active') = 'active'
+              AND COALESCE(vd.is_searchable, 1) = 1
+              AND COALESCE(d.lifecycle_status, 'active') = 'active'
+              AND COALESCE(d.is_searchable, 1) = 1
+              AND COALESCE(d.owner_user_id, '') != ''
+              AND COALESCE(vd.owner_user_id, '') = d.owner_user_id
+              AND COALESCE(vd.organization_id, '') = COALESCE(d.organization_id, '')
+              AND (? = '' OR d.owner_user_id = ?)
+              AND EXISTS (
+                SELECT 1 FROM source_registry sr
+                WHERE sr.client_id = vd.client_id
+                  AND sr.status = 'active'
+                  AND COALESCE(sr.user_id, '') = d.owner_user_id
+                  AND COALESCE(sr.source_owner, '') = d.owner_user_id
+                  AND COALESCE(sr.org_id, '') = COALESCE(d.organization_id, '')
+                  AND sr.raw_reference IN (
+                    vd.id,
+                    vd.document_id,
+                    vd.original_path,
+                    vd.managed_path,
+                    vd.document_family_id,
+                    vd.origin_id
+                  )
+              )
+            ORDER BY vd.imported_at ASC LIMIT 1
             """,
-            (client_id, content_hash, v2_document_id),
+            (client_id, content_hash, v2_document_id, owner_user_id, owner_user_id),
         )
         if existing_hash_v2:
             kept_v2_id = str(existing_hash_v2["id"])
@@ -2360,6 +3383,11 @@ def ingest_document_knowledge(
             except Exception:
                 logger.warning("trash_file dedup failed (continue)", exc_info=True)
             db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+            # 本次重复导入没有形成新的权威文档，必须同步撤销刚登记的来源信封；
+            # 否则一次次重导会在来源主干留下无法回到任何资料名片的孤儿回执。
+            from app.services.source_envelope import discard_unreferenced_source_envelope
+
+            discard_unreferenced_source_envelope(db, source_registry_id)
             # 返回 dedup 信号, 跟 family_id dedup 同格式让上游统一处理
             return {
                 "knowledge_document_id": "",
@@ -2380,16 +3408,109 @@ def ingest_document_knowledge(
                 "dedup_reason": "content_hash",
             }
 
+    existing_materialization = None
+    if replace_existing_materialization:
+        existing_materialization = db.fetchone(
+            """
+            SELECT vd.managed_path, vd.markdown_path, vd.file_name
+              FROM v2_documents vd
+             WHERE vd.id=? AND vd.client_id=? AND vd.document_id=?
+            """,
+            (v2_document_id, client_id, document_id),
+        )
+        if existing_materialization is None:
+            raise RuntimeError("stable document overwrite projection is missing")
+
+    if import_id is not None:
+        final_managed_path = _planned_workspace_path(
+            data_dir, client_id, source_path, display_category, document_id
+        )
+        managed_path = source_path
+        compat_card_path = _compat_card_path(
+            data_dir, client_id, document_id, title
+        )
+        markdown_path = _markdown_derivative_path(
+            data_dir, client_id, document_id, title
+        )
+        markdown_content = _render_markdown_derivative(
+            title,
+            sections,
+            text or preview_text or fallback_excerpt,
+        )
+    elif replace_existing_materialization:
+        managed_path = Path(str(existing_materialization["managed_path"] or "")).resolve()
+        markdown_path = Path(str(existing_materialization["markdown_path"] or "")).resolve()
+        existing_file_name = str(existing_materialization["file_name"] or title)
+        if not str(managed_path) or not str(markdown_path):
+            raise RuntimeError("stable document overwrite paths are incomplete")
+        managed_path.parent.mkdir(parents=True, exist_ok=True)
+        if source_path.resolve() != managed_path:
+            shutil.copy2(source_path, managed_path)
+        final_managed_path = managed_path
+        compat_card_path = _compat_card_path(
+            data_dir, client_id, document_id, existing_file_name
+        )
+        _write_managed_text_atomically(
+            compat_card_path,
+            _render_compat_card_markdown(
+                title, primary_category, preview_text, sections
+            ),
+        )
+        markdown_content = _render_markdown_derivative(
+            title, sections, text or preview_text or fallback_excerpt
+        )
+        _write_managed_text_atomically(markdown_path, markdown_content)
+    else:
+        managed_path = _copy_into_workspace(
+            data_dir, client_id, source_path, display_category, document_id
+        )
+        final_managed_path = managed_path
+        compat_card_path = _write_compat_card_markdown(
+            data_dir,
+            client_id,
+            document_id,
+            title,
+            primary_category,
+            preview_text,
+            sections,
+        )
+        markdown_path, markdown_content = _write_markdown_derivative(
+            data_dir,
+            client_id,
+            document_id,
+            title,
+            sections,
+            text or preview_text or fallback_excerpt,
+        )
+
+    # Generated deliverables deliberately skip title-family dedup because every
+    # click publishes an independent user-visible file.  Giving those files the
+    # same normalized file_import family anyway is unsafe: deleting one member
+    # resolves the whole family and revokes every sibling source while moving
+    # only the selected file.  Bind each generated deliverable to its stable
+    # document id instead; ordinary imports keep their title/version family.
+    document_origin_type = source if skip_family_dedup else "file_import"
     document_family_id = derive_document_family_id(
         title=title,
         content_hash=content_hash,
-        origin_type="file_import",
+        origin_type=document_origin_type,
         origin_id=document_id,
     )
     canonical_kind = "raw_file"
-    origin_type = "file_import"
+    origin_type = document_origin_type
     origin_id = document_id
-    is_searchable = 0 if _is_ingestion_noise_document(title, text or preview_text) else 1
+    content_search_eligible = 0 if _is_ingestion_noise_document(title, text or preview_text) else 1
+    content_search_reason = (
+        "ingestion_noise"
+        if content_search_eligible == 0
+        else "parsed_authoritative_content"
+    )
+    # A managed import only prepares projections here.  Nothing becomes
+    # queryable until the activation receipt, source lifecycle and all three
+    # document projections commit together in the caller's final transaction.
+    projection_lifecycle_status = "preparing" if import_id is not None else "active"
+    knowledge_lifecycle_status = "preparing" if import_id is not None else "current"
+    is_searchable = content_search_eligible if import_id is None else 0
     parse_status = extraction_metadata.parse_status if text and sections else "failed"
     if parse_status not in SEARCHABLE_PARSE_STATUSES:
         parse_status = "ready" if text and sections else "failed"
@@ -2399,12 +3520,15 @@ def ingest_document_knowledge(
     doc_index_text = " ".join(dict.fromkeys([*doc_tokens, *heading_tokens]))
     section_count = len(sections)
     chunk_count = 0
+    authoritative_source_path = (
+        managed_path if replace_existing_materialization else source_path
+    )
     legacy_knowledge_document_id = _sync_legacy_knowledge_document(
         db,
         client_id=client_id,
         import_id=import_id,
         document_id=document_id,
-        source_path=source_path,
+        source_path=authoritative_source_path,
         original_source_path=original_source_path or source_path,
         managed_path=managed_path,
         kind=kind,
@@ -2415,7 +3539,26 @@ def ingest_document_knowledge(
         parse_status=parse_status,
         content_hash=content_hash,
         created_at=created_at,
+        lifecycle_status=knowledge_lifecycle_status,
     )
+    if replace_existing_materialization:
+        db.execute(
+            """
+            UPDATE knowledge_documents
+               SET version_number=CASE
+                       WHEN COALESCE(version_number, 0) < 1 THEN 2
+                       ELSE version_number + 1
+                   END,
+                   updated_at=?
+             WHERE id=? AND client_id=? AND document_id=?
+            """,
+            (
+                now_iso(),
+                legacy_knowledge_document_id,
+                client_id,
+                document_id,
+            ),
+        )
 
     _remove_existing_v2_rows(db, v2_document_id)
     existing = db.fetchone("SELECT id FROM v2_documents WHERE id = ?", (v2_document_id,))
@@ -2423,7 +3566,7 @@ def ingest_document_knowledge(
         v2_document_id,
         client_id,
         document_id,
-        str(source_path),
+        str(authoritative_source_path),
         str(managed_path),
         str(markdown_path),
         safe_filename(title),
@@ -2472,14 +3615,29 @@ def ingest_document_knowledge(
         )
 
     db.execute(
+        """
+        UPDATE v2_documents
+        SET lifecycle_status = ?, content_search_eligible = ?, content_search_reason = ?
+        WHERE id = ?
+        """,
+        (
+            projection_lifecycle_status,
+            content_search_eligible,
+            content_search_reason,
+            v2_document_id,
+        ),
+    )
+
+    db.execute(
         "UPDATE v2_documents SET markdown_content = ? WHERE id = ?",
         (markdown_content if parse_status in SEARCHABLE_PARSE_STATUSES else "", v2_document_id),
     )
 
     # V2.3 Step 1 · 补充 organization/owner/department/visibility 字段 (团队共享必填)
     # INSERT 语句的 24 字段没含这些, 是 _ensure_column 后续加的. 这里用 UPDATE 补.
-    # 仅当 organization_id 非空才更新 (老调用方不传 → 不破坏默认行为)
-    if organization_id:
+    # 必须有可信 owner 才能建立共享血缘。组织 id 可为空，但只代表显式本地沙箱；
+    # 老调用方既不传组织也不传 owner 时继续 fail-closed，不伪造来源。
+    if owner_user_id:
         import json as _json
         dept_ids_json = _json.dumps([department_id]) if department_id else "[]"
         db.execute(
@@ -2495,36 +3653,26 @@ def ingest_document_knowledge(
                 v2_document_id,
             ),
         )
-
-        # V2.3 Step 1 · 接 source_registry — 让 raw_file 也参与统一来源登记
-        # 不接 outbox enqueue (那是 data_center_ingest 的事, 等 Step 3 接通)
-        try:
-            from app.services.source_registry_store import register_source
-            register_source(
-                db,
-                source_type="file_import",
-                source_channel="local_workspace",
-                source_owner=owner_user_id or None,
-                client_id=client_id,
-                user_id=owner_user_id or None,
-                org_id=organization_id,
-                visibility_scope=visibility_scope or "org",
-                content=content_hash,  # SHA-256 hex, 当 dedup key
-                source_role="file",
-                raw_reference=v2_document_id,
-                strict_4_required=False,  # 软校验 (向后兼容)
-            )
-        except Exception as exc:
-            logger.warning(
-                "V2.3 register_source failed for v2_doc=%s (continue): %s",
-                v2_document_id, exc,
-            )
+        db.execute(
+            """
+            UPDATE documents
+            SET organization_id = ?, owner_user_id = ?, department_id = ?,
+                department_ids_json = ?, visibility_scope = ?
+            WHERE id = ? AND client_id = ?
+            """,
+            (
+                organization_id, owner_user_id or "", department_id or "",
+                dept_ids_json, visibility_scope or "project_public",
+                document_id, client_id,
+            ),
+        )
 
     db.execute(
         """
         UPDATE documents
         SET title = ?, path = ?, original_source_path = ?, kind = ?, source = ?, excerpt = ?, tags_json = ?,
-            document_family_id = ?, canonical_kind = ?, origin_type = ?, origin_id = ?, is_searchable = ?
+            document_family_id = ?, canonical_kind = ?, origin_type = ?, origin_id = ?, is_searchable = ?,
+            lifecycle_status = ?, content_search_eligible = ?, content_search_reason = ?
         WHERE id = ?
         """,
         (
@@ -2540,6 +3688,9 @@ def ingest_document_knowledge(
             origin_type,
             origin_id,
             is_searchable,
+            projection_lifecycle_status,
+            content_search_eligible,
+            content_search_reason,
             document_id,
         ),
     )
@@ -2585,29 +3736,35 @@ def ingest_document_knowledge(
                 chunk_count += 1
                 # 迭代 2：规则层实体抽取（不阻塞、不调用 LLM）。
                 # 失败只记日志不打断入库——下次 backfill 会补上。
-                try:
-                    from app.services.entity_extractor import extract_entities_from_chunk
-                    from app.services.entity_store import persist_chunk_entities
+                # Managed imports are still invisible preparation rows here.
+                # Entity and relation tables are public client projections and
+                # have no useful preparing representation, so publish them only
+                # from the post-commit activation outbox.  The legacy direct
+                # route keeps its historical synchronous behavior.
+                if import_id is None:
+                    try:
+                        from app.services.entity_extractor import extract_entities_from_chunk
+                        from app.services.entity_store import persist_chunk_entities
 
-                    # 不能复用外层 `extracted` 变量名 —— 外层 line 1808 的 `extracted`
-                    # 是 extract_document_with_metadata 返回的对象，line 2105 还要读它的
-                    # .structured_sheets；这里覆盖会让外层挂在 AttributeError。
-                    chunk_entities = extract_entities_from_chunk(chunk["content"])
-                    if chunk_entities:
-                        persist_chunk_entities(
-                            db.conn,
-                            client_id=client_id,
-                            v2_document_id=v2_document_id,
-                            v2_chunk_id=chunk_id,
-                            extracted=chunk_entities,
-                            now=created_at,
+                        # 不能复用外层 `extracted` 变量名 —— 外层 line 1808 的 `extracted`
+                        # 是 extract_document_with_metadata 返回的对象，line 2105 还要读它的
+                        # .structured_sheets；这里覆盖会让外层挂在 AttributeError。
+                        chunk_entities = extract_entities_from_chunk(chunk["content"])
+                        if chunk_entities:
+                            persist_chunk_entities(
+                                db.conn,
+                                client_id=client_id,
+                                v2_document_id=v2_document_id,
+                                v2_chunk_id=chunk_id,
+                                extracted=chunk_entities,
+                                now=created_at,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "entity extraction failed for chunk %s (doc=%s)",
+                            chunk_id,
+                            document_id,
                         )
-                except Exception:
-                    logger.exception(
-                        "entity extraction failed for chunk %s (doc=%s)",
-                        chunk_id,
-                        document_id,
-                    )
                 # 迭代 4：chunk 语义分类（规则层，不阻塞）
                 try:
                     from app.services.semantic_classifier import classify_chunk_semantic
@@ -2625,48 +3782,50 @@ def ingest_document_knowledge(
                     )
                 # 迭代 5：关系三元组抽取（规则层）。
                 # 依赖实体已经入库（同一 chunk 内 entity 在前面已 persist）。
-                try:
-                    from app.services.relation_extractor import extract_relations_from_chunk
-                    from app.services.relation_store import persist_chunk_relations
+                if import_id is None:
+                    try:
+                        from app.services.relation_extractor import extract_relations_from_chunk
+                        from app.services.relation_store import persist_chunk_relations
 
-                    relations = extract_relations_from_chunk(chunk["content"])
-                    if relations:
-                        persist_chunk_relations(
-                            db.conn,
-                            client_id=client_id,
-                            v2_document_id=v2_document_id,
-                            v2_chunk_id=chunk_id,
-                            extracted=relations,
-                            now=created_at,
+                        relations = extract_relations_from_chunk(chunk["content"])
+                        if relations:
+                            persist_chunk_relations(
+                                db.conn,
+                                client_id=client_id,
+                                v2_document_id=v2_document_id,
+                                v2_chunk_id=chunk_id,
+                                extracted=relations,
+                                now=created_at,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "relation extraction failed for chunk %s (doc=%s)",
+                            chunk_id,
+                            document_id,
                         )
-                except Exception:
-                    logger.exception(
-                        "relation extraction failed for chunk %s (doc=%s)",
-                        chunk_id,
-                        document_id,
-                    )
                 # 迭代 6：原子事实 + 矛盾检测（同 client 同 subject+attribute
                 # 不同 value → 自动 detect 并写入 fact_contradictions）
-                try:
-                    from app.services.contradiction_detector import persist_chunk_facts
-                    from app.services.fact_extractor import extract_facts_from_chunk
+                if import_id is None:
+                    try:
+                        from app.services.contradiction_detector import persist_chunk_facts
+                        from app.services.fact_extractor import extract_facts_from_chunk
 
-                    facts = extract_facts_from_chunk(chunk["content"])
-                    if facts:
-                        persist_chunk_facts(
-                            db.conn,
-                            client_id=client_id,
-                            v2_document_id=v2_document_id,
-                            v2_chunk_id=chunk_id,
-                            facts=facts,
-                            now=created_at,
+                        facts = extract_facts_from_chunk(chunk["content"])
+                        if facts:
+                            persist_chunk_facts(
+                                db.conn,
+                                client_id=client_id,
+                                v2_document_id=v2_document_id,
+                                v2_chunk_id=chunk_id,
+                                facts=facts,
+                                now=created_at,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "fact extraction / contradiction detection failed for chunk %s (doc=%s)",
+                            chunk_id,
+                            document_id,
                         )
-                except Exception:
-                    logger.exception(
-                        "fact extraction / contradiction detection failed for chunk %s (doc=%s)",
-                        chunk_id,
-                        document_id,
-                    )
 
     db.execute(
         """
@@ -2689,6 +3848,7 @@ def ingest_document_knowledge(
                     knowledge_document_id=None,  # 这一步 knowledge_documents 行还没建
                     sheet_index=sheet_index,
                     parsed=parsed_sheet,
+                    activation_state="preparing" if import_id is not None else "active",
                     now=created_at,
                 )
         except Exception:
@@ -2697,7 +3857,98 @@ def ingest_document_knowledge(
                 title,
                 document_id,
             )
-    refresh_client_folder_counts(db, client_id)
+    if import_id is None:
+        refresh_client_folder_counts(db, client_id)
+
+    prepared_result = {
+        "knowledge_document_id": v2_document_id,
+        "legacy_knowledge_document_id": legacy_knowledge_document_id,
+        "title": safe_filename(title),
+        "current_human_path": str(managed_path),
+        "final_managed_path": str(final_managed_path),
+        "compat_card_path": str(compat_card_path),
+        "markdown_path": str(markdown_path),
+        "primary_category": primary_category,
+        "secondary_category": secondary_category,
+        "short_summary": preview_text,
+        "summary": preview_text,
+        "classification_confidence": confidence,
+        "material_layer": material_layer,
+        "needs_review": parse_status != "ready",
+        "parse_status": parse_status,
+        "parse_error": parse_error,
+        "ocr_metadata": {
+            "totalPages": extraction_metadata.total_pages,
+            "attemptedPages": extraction_metadata.attempted_pages,
+            "succeededPages": extraction_metadata.succeeded_pages,
+            "failedPages": extraction_metadata.failed_pages,
+            "pageLimit": extraction_metadata.ocr_page_limit,
+            "batchSize": extraction_metadata.ocr_batch_size,
+            "partial": extraction_metadata.partial,
+        },
+        "chunk_count": chunk_count,
+        "raw_text": text,
+        "source_registry_id": source_registry_id,
+        "source_content_hash": source_registry_content_hash,
+        "raw_file_hash": source_content_hash,
+        "cloud_reuse_hit": cloud_reuse_hit,
+        "content_search_eligible": content_search_eligible,
+        "content_search_reason": content_search_reason,
+        "predecessor_source_id": predecessor_source_id,
+        "supersede_predecessor_source_id": (
+            predecessor_source_id
+            if predecessor_source_id and predecessor_source_status == "active"
+            else ""
+        ),
+    }
+    # Imported documents are only prepared here.  Every business-visible
+    # derivative branch is published from the durable activation outbox after
+    # the exact source/version receipt commits.  Direct legacy callers retain
+    # their previous synchronous behavior until they are routed through the
+    # same activation contract.
+    if import_id is not None:
+        return prepared_result
+
+    # 直接创建资料不伪装成导入批次。只有主文件、可读正文、稳定知识版本和
+    # active 来源全部完成后才发布最终回执；中途崩溃只会留下 fail-closed 投影。
+    if (
+        parse_status in SEARCHABLE_PARSE_STATUSES
+        and content_search_eligible == 1
+        and chunk_count > 0
+    ):
+        if replace_existing_materialization:
+            if not predecessor_source_id or predecessor_source_status != "active":
+                raise RuntimeError(
+                    "stable document overwrite predecessor is not active"
+                )
+            from app.services.source_registry_store import (
+                supersede_version_in_transaction,
+            )
+
+            supersede_version_in_transaction(
+                db.conn,
+                predecessor_source_id,
+                source_registry_id,
+            )
+        from app.services.document_materialization_receipts import (
+            publish_document_materialization_receipt,
+        )
+
+        materialization_receipt = publish_document_materialization_receipt(
+            db,
+            materialization_kind="direct",
+            client_id=client_id,
+            document_id=document_id,
+            v2_document_id=v2_document_id,
+            knowledge_document_id=legacy_knowledge_document_id,
+            source_registry_id=source_registry_id,
+            published_path=Path(markdown_path),
+            operation_id=f"direct:{document_id}",
+            now=now_iso(),
+        )
+        prepared_result["materialization_receipt_id"] = materialization_receipt[
+            "receiptId"
+        ]
 
     # Phase 2：根据文档 kind 自动派发本地推理任务（如 pptx → per-slide visual_ocr）
     # 不阻塞导入主流程；任何异常吞掉只打日志
@@ -2767,6 +4018,7 @@ def ingest_document_knowledge(
             document_id=document_id,
             file_name=safe_filename(title),
             created_at=created_at,
+            viewer_user_id=owner_user_id,
         )
         if n_event_lines > 0:
             logger.info(
@@ -2920,41 +4172,20 @@ def ingest_document_knowledge(
     try:
         from app.services.data_center_broadcast import broadcast_data_changed
         broadcast_data_changed(
-            db, ai_service,
+            db,
+            broadcast_ai_service
+            if broadcast_ai_service is not None
+            else ai_service,
+            dispatcher=background_work_dispatcher,
             client_id=client_id,
             scope="document_ingest",
+            input_version=f"v2_document:{v2_document_id}",
+            idempotency_key=f"document_ingest:{v2_document_id}",
         )
     except Exception:
         logger.exception("[fanout#11] broadcast failed (client=%s)", client_id)
 
-    return {
-        "knowledge_document_id": v2_document_id,
-        "legacy_knowledge_document_id": legacy_knowledge_document_id,
-        "title": safe_filename(title),
-        "current_human_path": str(managed_path),
-        "compat_card_path": str(compat_card_path),
-        "markdown_path": str(markdown_path),
-        "primary_category": primary_category,
-        "secondary_category": secondary_category,
-        "short_summary": preview_text,
-        "summary": preview_text,
-        "classification_confidence": confidence,
-        "material_layer": material_layer,
-        "needs_review": parse_status != "ready",
-        "parse_status": parse_status,
-        "parse_error": parse_error,
-        "ocr_metadata": {
-            "totalPages": extraction_metadata.total_pages,
-            "attemptedPages": extraction_metadata.attempted_pages,
-            "succeededPages": extraction_metadata.succeeded_pages,
-            "failedPages": extraction_metadata.failed_pages,
-            "pageLimit": extraction_metadata.ocr_page_limit,
-            "batchSize": extraction_metadata.ocr_batch_size,
-            "partial": extraction_metadata.partial,
-        },
-        "chunk_count": chunk_count,
-        "raw_text": text,
-    }
+    return prepared_result
 
 
 def _stable_canonical_document_id(client_id: str, origin_type: str, origin_id: str) -> str:
@@ -3007,10 +4238,11 @@ def fanout_contradictions_to_judgment_impact(
 
     # 该客户所有 confirmed judgments 都标 needs_reevaluation
     judgment_rows = db.fetchall(
-        """
+        f"""
         SELECT id, topic FROM judgment_versions
         WHERE client_id = ? AND status = 'confirmed'
           AND COALESCE(needs_reevaluation, 0) = 0
+          AND {current_judgment_version_predicate('judgment_versions')}
         """,
         (client_id,),
     )
@@ -3196,6 +4428,7 @@ def fanout_document_to_event_lines(
     document_id: str,
     file_name: str,
     created_at: str,
+    viewer_user_id: str = "",
 ) -> int:
     """Stage B 扇出 #2：新资料 ingest 后，通过 entity 关联自动建立和 event_lines 的活动联系。
 
@@ -3203,6 +4436,16 @@ def fanout_document_to_event_lines(
     产出的 event_line_activities is_key=0、source_type='document_ingest'，等用户在战略陪伴看到后确认。
     """
     if not v2_document_id or not client_id:
+        return 0
+
+    lineage = resolve_shared_document_lineage_for_fanout(
+        db,
+        client_id=client_id,
+        v2_document_id=v2_document_id,
+        document_id=document_id,
+        viewer_user_id=viewer_user_id,
+    )
+    if lineage is None:
         return 0
 
     entity_rows = db.fetchall(
@@ -3232,9 +4475,12 @@ def fanout_document_to_event_lines(
         SELECT id, name, summary, intent, primary_client_name
         FROM event_lines
         WHERE primary_client_id = ?
-          AND COALESCE(status, 'active') NOT IN ('archived', 'completed')
+          AND sandbox_id = ?
+          AND organization_id = ?
+          AND visibility_scope = 'project_public'
+          AND status = 'active'
         """,
-        (client_id,),
+        (client_id, lineage.sandbox_id, lineage.organization_id),
     )
 
     file_name_lower = (file_name or "").lower()
@@ -3276,7 +4522,7 @@ def fanout_document_to_event_lines(
             WHERE event_line_id = ? AND source_type = 'document_ingest' AND source_id = ?
             LIMIT 1
             """,
-            (str(el["id"]), v2_document_id),
+            (str(el["id"]), lineage.source_registry_id),
         )
         if existing:
             continue
@@ -3284,6 +4530,8 @@ def fanout_document_to_event_lines(
         metadata = to_json({
             "v2DocumentId": v2_document_id,
             "documentId": document_id,
+            "sourceRegistryId": lineage.source_registry_id,
+            "sourceOwnerUserId": lineage.viewer_user_id,
             "fileName": file_name,
             "matchedEntities": matched_entities[:10],
             "matchedByFilename": filename_substring_match,
@@ -3310,7 +4558,7 @@ def fanout_document_to_event_lines(
             (
                 activity_id,
                 str(el["id"]),
-                v2_document_id,
+                lineage.source_registry_id,
                 created_at,
                 f"新资料关联：{file_name[:60]}",
                 summary_text,
@@ -3331,7 +4579,7 @@ def _canonical_sections(text: str) -> list[dict[str, str]]:
     return _build_generic_sections(normalized)
 
 
-def upsert_canonical_text_document(
+def _upsert_canonical_text_document_in_transaction(
     db: Database,
     *,
     data_dir: Path,
@@ -3354,6 +4602,7 @@ def upsert_canonical_text_document(
     visibility_scope: str = "project_public",
     content_domain: str = "work",
     lifecycle_status: str = "active",
+    skip_inactive_source: bool = False,
 ) -> dict[str, Any] | None:
     cleaned_text = _clean_ingested_text(text)
     if not cleaned_text:
@@ -3387,8 +4636,6 @@ def upsert_canonical_text_document(
     department_ids_json = to_json(list(normalize_department_ids(department_ids or department_id)))
     document_id = _stable_canonical_document_id(client_id, origin_type, origin_id)
     v2_document_id = f"v2doc_{document_id}"
-    managed_path = _system_document_path(data_dir, client_id, canonical_kind, origin_id, title)
-    managed_path.write_text(cleaned_text.strip() + "\n", encoding="utf-8")
     sections = _canonical_sections(cleaned_text)
     preview_text = build_excerpt(cleaned_text, title)
     content_hash = hashlib.sha256(cleaned_text.encode("utf-8")).hexdigest()
@@ -3407,16 +4654,137 @@ def upsert_canonical_text_document(
         )
     )
 
+    # 来源登记是规范知识文档进入可检索层之前的硬闸门。登记或归属核验失败时，
+    # 不允许先写 documents / v2_documents / sections / chunks 后再记录告警继续。
+    from app.services.source_envelope import (
+        SourceEnvelope,
+        SourceEnvelopeError,
+        register_source_envelope,
+    )
+
+    source_type_by_origin = {
+        "file_import": "file_import",
+        "task": "task_review",
+        "meeting": "task_review",
+        "mobile_recording_text": "file_import",
+        "weekly_review": "task_review",
+        "weekly_review_entry": "task_review",
+        "judgment_version": "ai_inference",
+        "internet_source": "internet_crawl",
+        "internet_fact_card": "internet_crawl",
+        "internet_enrichment": "internet_crawl",
+        "wechat_sogou_search": "internet_crawl",
+        "event_line": "task_review",
+        "event_line_manual_update": "task_review",
+        "calendar_rollup": "task_review",
+        "project_module": "task_review",
+        "video_transcript": "file_import",
+    }
+    source_channel = f"canonical_{canonical_kind}"
+    # register_source 会再次对传入值取 SHA-256 前 16 位；历史规范文档传入的
+    # 正是 document content_hash，因此比对必须使用同一算法，避免幂等维护
+    # 永远误判为“新版本”。
+    receipt_content_hash = hashlib.sha256(content_hash.encode("utf-8")).hexdigest()[:16]
+    prior_receipts = db.fetchall(
+        """
+        SELECT source_id, content_hash, status
+          FROM source_registry
+         WHERE client_id = ? AND source_channel = ? AND raw_reference = ?
+         ORDER BY capture_time DESC, source_id DESC
+        """,
+        (client_id, source_channel, v2_document_id),
+    )
+    active_receipts = [
+        row for row in prior_receipts if str(row["status"] or "").strip() == "active"
+    ]
+    exact_active = next(
+        (
+            row
+            for row in active_receipts
+            if str(row["content_hash"] or "").strip() == receipt_content_hash
+        ),
+        None,
+    )
+    if prior_receipts and not active_receipts:
+        # 普通索引维护没有恢复来源的资格。只有 source_lifecycle 的显式恢复命令
+        # 才能把原稳定来源编号、文档链和事实链一并恢复。
+        if skip_inactive_source:
+            return None
+        raise SourceEnvelopeError(
+            "canonical source is inactive; use the explicit source lifecycle restore command"
+        )
+
+    source_registry_id = str(exact_active["source_id"]) if exact_active else ""
+    registered_new_receipt = False
+    if not source_registry_id:
+        source_registry_id = register_source_envelope(
+            db,
+            SourceEnvelope(
+                source_type=source_type_by_origin.get(origin_type, "ai_inference"),
+                source_channel=source_channel,
+                source_owner=owner_user_id or None,
+                client_id=client_id,
+                user_id=owner_user_id or None,
+                org_id=organization_id or None,
+                visibility_scope=visibility_scope or "org",
+                content=content_hash,
+                source_role="generated",
+                raw_reference=v2_document_id,
+                prev_version_id=(
+                    str(active_receipts[0]["source_id"]) if active_receipts else None
+                ),
+            ),
+        )
+        registered_new_receipt = True
+
+    managed_text = cleaned_text.strip() + "\n"
+    managed_file_hash = hashlib.sha256(managed_text.encode("utf-8")).hexdigest()
+    managed_path = _immutable_system_document_path(
+        data_dir,
+        client_id,
+        canonical_kind,
+        origin_id,
+        managed_file_hash,
+    )
+    try:
+        _publish_immutable_managed_text(managed_path, managed_text)
+    except BaseException:
+        # 文件还未成为规范文档时，撤销这张尚未被任何事实引用的回执。
+        # 真 Path 走同目录暂存+原子替换，因此旧版本和原始用户文件不会被截断。
+        from app.services.source_envelope import discard_unreferenced_source_envelope
+
+        if registered_new_receipt:
+            discard_unreferenced_source_envelope(db, source_registry_id)
+        raise
+
+    canonical_content_search_eligible = (
+        0 if _is_ingestion_noise_document(title, cleaned_text) else 1
+    )
+    canonical_content_search_reason = (
+        "ingestion_noise"
+        if canonical_content_search_eligible == 0
+        else "canonical_authoritative_content"
+    )
+    canonical_is_searchable = (
+        1
+        if canonical_content_search_eligible == 1
+        and (lifecycle_status or "active") == "active"
+        and (visibility_scope or "project_public").lower()
+        not in {"self", "private", "personal"}
+        else 0
+    )
+
     if db.fetchone("SELECT id FROM documents WHERE id = ?", (document_id,)) is None:
         db.execute(
             """
             INSERT INTO documents(
                 id, client_id, folder_id, title, path, original_source_path, kind, source, excerpt, tags_json, created_at,
                 document_family_id, canonical_kind, origin_type, origin_id, is_searchable,
+                content_search_eligible, content_search_reason,
                 organization_id, department_id, department_ids_json, owner_user_id, source_entity_type, source_entity_id,
                 visibility_scope, content_domain, lifecycle_status
             )
-            VALUES(?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 document_id,
@@ -3433,6 +4801,9 @@ def upsert_canonical_text_document(
                 canonical_kind,
                 origin_type,
                 origin_id,
+                canonical_is_searchable,
+                canonical_content_search_eligible,
+                canonical_content_search_reason,
                 organization_id,
                 department_id,
                 department_ids_json,
@@ -3450,6 +4821,7 @@ def upsert_canonical_text_document(
             UPDATE documents
             SET client_id = ?, title = ?, path = ?, original_source_path = ?, kind = ?, source = ?, excerpt = ?, tags_json = ?,
                 document_family_id = ?, canonical_kind = ?, origin_type = ?, origin_id = ?, is_searchable = ?,
+                content_search_eligible = ?, content_search_reason = ?,
                 organization_id = ?, department_id = ?, department_ids_json = ?, owner_user_id = ?, source_entity_type = ?, source_entity_id = ?,
                 visibility_scope = ?, content_domain = ?, lifecycle_status = ?
             WHERE id = ?
@@ -3467,7 +4839,9 @@ def upsert_canonical_text_document(
                 canonical_kind,
                 origin_type,
                 origin_id,
-                1 if (lifecycle_status or "active") == "active" and (visibility_scope or "project_public").lower() not in {"self", "private", "personal"} else 0,
+                canonical_is_searchable,
+                canonical_content_search_eligible,
+                canonical_content_search_reason,
                 organization_id,
                 department_id,
                 department_ids_json,
@@ -3504,7 +4878,9 @@ def upsert_canonical_text_document(
         canonical_kind,
         origin_type,
         origin_id,
-        1 if (lifecycle_status or "active") == "active" and (visibility_scope or "project_public").lower() not in {"self", "private", "personal"} else 0,
+        canonical_is_searchable,
+        canonical_content_search_eligible,
+        canonical_content_search_reason,
         organization_id,
         department_id,
         department_ids_json,
@@ -3517,21 +4893,13 @@ def upsert_canonical_text_document(
         created_at,
         updated_at,
     )
-    # V2.3 Step 2 UNIQUE INDEX (client_id, content_hash) 落地后, 按 id 查不到不代表能 INSERT —
-    # 同一文件可能因 document_id 派生路径变化导致 v2_document_id 不同但 (client_id, content_hash) 已存在.
-    # 这里在 INSERT 前再按 UNIQUE 列查一次, 命中冲突就重用现存 id 走 UPDATE 分支, 避免 IntegrityError.
+    # 架构意图：内容相同不等于业务来源相同。两个周次、任务、会议或判断即使正文
+    # 恰好相同，也必须保留各自稳定 document_id / v2_document_id，才能独立追踪人物、
+    # 项目、时间、版本、撤销与引用。历史代码按 (client_id, content_hash) 复用另一来源
+    # 的 v2 行，会让“内容去重”吞掉“来源身份”，造成跨周次和跨任务串线。
+    # 现行表只要求 document_id 唯一；文件导入去重由正式导入/版本链处理，不在规范
+    # 生成正文路径中猜测合并。
     existing_row = db.fetchone("SELECT id FROM v2_documents WHERE id = ?", (v2_document_id,))
-    if existing_row is None:
-        conflict_row = db.fetchone(
-            "SELECT id FROM v2_documents WHERE client_id = ? AND content_hash = ? LIMIT 1",
-            (client_id, content_hash),
-        )
-        if conflict_row is not None:
-            v2_document_id = str(conflict_row["id"])
-            existing_row = conflict_row
-            # 重用了别的 v2_document_id, 但上面 _remove_existing_v2_rows 用的是老 id,
-            # 现在要按新 id 再清一次 sections/chunks, 否则下面 INSERT v2_sections 会撞 UNIQUE.
-            _remove_existing_v2_rows(db, v2_document_id)
     if existing_row is None:
         db.execute(
             """
@@ -3539,10 +4907,11 @@ def upsert_canonical_text_document(
                 id, client_id, document_id, original_path, managed_path, markdown_path, file_name, kind, material_layer, visible_category,
                 secondary_category, parse_status, parse_error, preview_text, doc_index_text, content_hash,
                 classification_confidence, document_family_id, canonical_kind, origin_type, origin_id, is_searchable,
+                content_search_eligible, content_search_reason,
                 organization_id, department_id, department_ids_json, owner_user_id, source_entity_type, source_entity_id,
                 visibility_scope, content_domain, lifecycle_status, imported_at, updated_at
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             payload,
         )
@@ -3554,6 +4923,7 @@ def upsert_canonical_text_document(
                 material_layer = ?, visible_category = ?, secondary_category = ?, parse_status = ?, parse_error = ?,
                 preview_text = ?, doc_index_text = ?, content_hash = ?, classification_confidence = ?,
                 document_family_id = ?, canonical_kind = ?, origin_type = ?, origin_id = ?, is_searchable = ?,
+                content_search_eligible = ?, content_search_reason = ?,
                 organization_id = ?, department_id = ?, department_ids_json = ?, owner_user_id = ?, source_entity_type = ?, source_entity_id = ?,
                 visibility_scope = ?, content_domain = ?, lifecycle_status = ?, imported_at = ?, updated_at = ?
             WHERE id = ?
@@ -3617,50 +4987,65 @@ def upsert_canonical_text_document(
         (len(sections), chunk_count, updated_at, v2_document_id),
     )
 
-    # V2.3 Step 1.5 · 让 upsert_canonical_text_document 也接 source_registry
-    # 跟 ingest_document_knowledge 对齐 — 让 task_doc / meeting_doc / weekly_review_doc / judgment_doc 等
-    # canonical 文档也参与统一来源登记, Step 3 sync executor 才能按 source_registry 扫描
-    if organization_id:
-        try:
-            from app.services.source_registry_store import register_source
-            # origin_type → source_type 映射 (跟 V2.3 蓝图对齐)
-            _SOURCE_TYPE_MAP = {
-                "file_import": "file_import",          # raw 文件 (其实走 ingest_document_knowledge)
-                "task": "task_review",                 # 任务文档
-                "meeting": "task_review",              # 会议纪要
-                "weekly_review": "task_review",        # 周复盘
-                "weekly_review_entry": "task_review",  # 周复盘单条
-                "judgment_version": "ai_inference",    # 判断版本 (用户判断)
-                "internet_source": "internet_crawl",   # 互联网原文
-                "internet_fact_card": "internet_crawl",
-                "internet_enrichment": "internet_crawl",
-                "wechat_sogou_search": "internet_crawl",
-                "event_line": "task_review",
-                "event_line_manual_update": "task_review",
-                "calendar_rollup": "task_review",
-                "project_module": "task_review",
-                "video_transcript": "file_import",
-            }
-            sr_source_type = _SOURCE_TYPE_MAP.get(origin_type, "ai_inference")
-            register_source(
-                db,
-                source_type=sr_source_type,
-                source_channel=f"canonical_{canonical_kind}",
-                source_owner=owner_user_id or None,
-                client_id=client_id,
-                user_id=owner_user_id or None,
-                org_id=organization_id,
-                visibility_scope=visibility_scope or "org",
-                content=content_hash,  # SHA-256 hex 作 content key
-                source_role="generated",
-                raw_reference=v2_document_id,
-                strict_4_required=False,
-            )
-        except Exception as exc:
-            logger.warning(
-                "V2.3 upsert_canonical register_source failed for v2_doc=%s (continue): %s",
-                v2_document_id, exc,
-            )
+    # Canonical workspace material (judgments, meetings, reviews, tasks) is not
+    # a second-class shortcut.  It receives the same stable knowledge-version
+    # identity as imported files so every public reader can use one authority
+    # predicate instead of type-specific exceptions.
+    knowledge_document_id = _sync_legacy_knowledge_document(
+        db,
+        client_id=client_id,
+        import_id=None,
+        document_id=document_id,
+        source_path=managed_path,
+        original_source_path=managed_path,
+        managed_path=managed_path,
+        kind=canonical_kind,
+        primary_category=visible_category,
+        secondary_category=secondary_category,
+        human_folder_category=visible_category,
+        confidence=0.95,
+        parse_status="ready",
+        content_hash=content_hash,
+        created_at=created_at,
+        lifecycle_status=(
+            "current" if (lifecycle_status or "active") == "active" else lifecycle_status
+        ),
+    )
+
+    # 同一规范对象只保留一个当前来源版本。旧回执在新文档和分块全部落地后
+    # 再单调转为 superseded；失败不会先关闭旧版本。
+    superseded_ids = [
+        str(row["source_id"])
+        for row in active_receipts
+        if str(row["source_id"]) != source_registry_id
+    ]
+    if superseded_ids:
+        from app.services.source_registry_store import supersede_version
+
+        for previous_source_id in superseded_ids:
+            supersede_version(db, previous_source_id, source_registry_id)
+
+    materialization_receipt_id = ""
+    if canonical_is_searchable == 1 and chunk_count > 0:
+        from app.services.document_materialization_receipts import (
+            publish_document_materialization_receipt,
+        )
+
+        materialization_receipt = publish_document_materialization_receipt(
+            db,
+            materialization_kind="canonical",
+            client_id=client_id,
+            document_id=document_id,
+            v2_document_id=v2_document_id,
+            knowledge_document_id=knowledge_document_id,
+            source_registry_id=source_registry_id,
+            published_path=managed_path,
+            operation_id=f"canonical:{origin_type}:{origin_id}",
+            now=updated_at,
+        )
+        materialization_receipt_id = str(
+            materialization_receipt["receiptId"] or ""
+        )
 
     return {
         "documentId": document_id,
@@ -3669,7 +5054,71 @@ def upsert_canonical_text_document(
         "canonicalKind": canonical_kind,
         "originType": origin_type,
         "originId": origin_id,
+        "sourceRegistryId": source_registry_id,
+        "knowledgeDocumentId": knowledge_document_id,
+        "materializationReceiptId": materialization_receipt_id,
     }
+
+
+def upsert_canonical_text_document(
+    db: Database,
+    *,
+    data_dir: Path,
+    client_id: str,
+    canonical_kind: str,
+    origin_type: str,
+    origin_id: str,
+    title: str,
+    text: str,
+    visible_category: str,
+    secondary_category: str,
+    created_at: str,
+    updated_at: str,
+    organization_id: str = "",
+    department_id: str = "",
+    department_ids: list[str] | tuple[str, ...] | None = None,
+    owner_user_id: str = "",
+    source_entity_type: str = "",
+    source_entity_id: str = "",
+    visibility_scope: str = "project_public",
+    content_domain: str = "work",
+    lifecycle_status: str = "active",
+    skip_inactive_source: bool = False,
+) -> dict[str, Any] | None:
+    """Atomically publish one canonical document and its authority receipt.
+
+    Each payload is published to an immutable content-addressed file before the
+    SQLite commit.  An ordinary failure or abrupt process exit can leave only
+    an unreferenced orphan; it cannot overwrite the last committed version.
+    """
+
+    def _write(_conn) -> dict[str, Any] | None:
+        return _upsert_canonical_text_document_in_transaction(
+            db,
+            data_dir=data_dir,
+            client_id=client_id,
+            canonical_kind=canonical_kind,
+            origin_type=origin_type,
+            origin_id=origin_id,
+            title=title,
+            text=text,
+            visible_category=visible_category,
+            secondary_category=secondary_category,
+            created_at=created_at,
+            updated_at=updated_at,
+            organization_id=organization_id,
+            department_id=department_id,
+            department_ids=department_ids,
+            owner_user_id=owner_user_id,
+            source_entity_type=source_entity_type,
+            source_entity_id=source_entity_id,
+            visibility_scope=visibility_scope,
+            content_domain=content_domain,
+            lifecycle_status=lifecycle_status,
+            skip_inactive_source=skip_inactive_source,
+        )
+
+    return db.run_in_transaction(_write)
 
 
 def _render_meeting_doc_text(
@@ -3823,6 +5272,185 @@ def _render_judgment_doc_text(row: Any) -> str:
     return "\n".join(lines)
 
 
+def _retire_noncurrent_judgment_documents(
+    db: Database, *, client_id: str
+) -> int:
+    """让已失效判断及其所有可读投影在同一批事务内退出。
+
+    ``judgment_versions`` 是判断是否仍然有效的业务权威；``documents``、
+    ``v2_documents`` 和 ``source_registry`` 都只是可重建投影。旧判断可能先被
+    物化、后被新判断推翻，所以不能只依赖物化查询的 WHERE 条件。调用方须在
+    进入本函数前初始化生命周期和同步表；资格扫描会在写锁事务内重新执行。
+    """
+    from app.services.source_lifecycle import (
+        revoke_active_source_in_transaction,
+    )
+    from app.services.source_registry_store import supersede_version
+
+    def retire_batch(conn: Any) -> int:
+        # 在 IMMEDIATE 写锁内重新读取资格；并发恢复/回批不能被事务外旧快照清退。
+        rows = conn.execute(
+            """
+            SELECT d.id AS document_id,
+                   vd.id AS v2_document_id,
+                   j.id AS judgment_id,
+                   COALESCE(j.invalidated_by, '') AS invalidated_by
+              FROM documents d
+              JOIN v2_documents vd
+                ON vd.client_id = d.client_id
+               AND vd.document_id = d.id
+              JOIN judgment_versions j
+                ON j.client_id = d.client_id
+               AND j.id = COALESCE(
+                    NULLIF(vd.source_entity_id, ''),
+                    NULLIF(d.source_entity_id, ''),
+                    CASE WHEN vd.origin_type = 'judgment_version'
+                         THEN NULLIF(vd.origin_id, '') END,
+                    CASE WHEN d.origin_type = 'judgment_version'
+                         THEN NULLIF(d.origin_id, '') END
+               )
+               AND (
+                    vd.canonical_kind = 'judgment_doc'
+                    OR vd.origin_type = 'judgment_version'
+                    OR vd.source_entity_type = 'judgment_version'
+                    OR d.canonical_kind = 'judgment_doc'
+                    OR d.origin_type = 'judgment_version'
+                    OR d.source_entity_type = 'judgment_version'
+               )
+             WHERE j.client_id = ?
+               AND (
+                    COALESCE(j.invalidated_by, '') != ''
+                    OR COALESCE(j.status, 'draft') IN ('rejected', 'superseded')
+               )
+               AND (
+                    COALESCE(NULLIF(d.lifecycle_status, ''), 'active') = 'active'
+                    OR COALESCE(NULLIF(vd.lifecycle_status, ''), 'active') = 'active'
+                    OR EXISTS (
+                        SELECT 1 FROM source_registry sr
+                         WHERE sr.client_id = j.client_id
+                           AND sr.raw_reference = vd.id
+                           AND sr.status = 'active'
+                    )
+               )
+             ORDER BY j.updated_at, j.id
+            """,
+            (client_id,),
+        ).fetchall()
+        retired = 0
+        for row in rows:
+            document_id = str(row["document_id"])
+            v2_document_id = str(row["v2_document_id"])
+            invalidated_by = str(row["invalidated_by"] or "").strip()
+            replacement = None
+            if invalidated_by:
+                replacement = conn.execute(
+                    """
+                    SELECT sr.source_id, sr.sandbox_id, sr.cloud_instance_id, sr.org_id
+                      FROM documents next_d
+                      JOIN v2_documents next_vd
+                        ON next_vd.document_id = next_d.id
+                       AND next_vd.client_id = next_d.client_id
+                      JOIN source_registry sr
+                        ON sr.client_id = next_vd.client_id
+                       AND sr.raw_reference = next_vd.id
+                       AND sr.status = 'active'
+                      JOIN clients c ON c.id = sr.client_id
+                      JOIN sandboxes s ON s.id = c.sandbox_id
+                     WHERE next_d.client_id = ?
+                       AND COALESCE(
+                            NULLIF(next_vd.source_entity_id, ''),
+                            NULLIF(next_d.source_entity_id, ''),
+                            CASE WHEN next_vd.origin_type = 'judgment_version'
+                                 THEN NULLIF(next_vd.origin_id, '') END,
+                            CASE WHEN next_d.origin_type = 'judgment_version'
+                                 THEN NULLIF(next_d.origin_id, '') END
+                       ) = ?
+                       AND (
+                            next_vd.canonical_kind = 'judgment_doc'
+                            OR next_vd.origin_type = 'judgment_version'
+                            OR next_vd.source_entity_type = 'judgment_version'
+                            OR next_d.canonical_kind = 'judgment_doc'
+                            OR next_d.origin_type = 'judgment_version'
+                            OR next_d.source_entity_type = 'judgment_version'
+                       )
+                       AND COALESCE(sr.sandbox_id, '') = COALESCE(c.sandbox_id, '')
+                       AND COALESCE(sr.cloud_instance_id, '') = COALESCE(s.cloud_instance_id, '')
+                       AND COALESCE(sr.org_id, '') = COALESCE(s.organization_id, '')
+                     ORDER BY sr.capture_time DESC, sr.source_id DESC
+                     LIMIT 1
+                    """,
+                    (client_id, invalidated_by),
+                ).fetchone()
+            replacement_source_id = (
+                str(replacement["source_id"] or "").strip() if replacement else ""
+            )
+            now_text = now_iso()
+            active_sources = conn.execute(
+                """
+                SELECT source_id, lifecycle_version, sandbox_id, cloud_instance_id, org_id
+                  FROM source_registry
+                 WHERE client_id = ? AND raw_reference = ? AND status = 'active'
+                 ORDER BY capture_time, source_id
+                """,
+                (client_id, v2_document_id),
+            ).fetchall()
+            if replacement is not None and any(
+                str(source[field] or "") != str(replacement[field] or "")
+                for source in active_sources
+                for field in ("sandbox_id", "cloud_instance_id", "org_id")
+            ):
+                raise RuntimeError("judgment replacement source scope mismatch")
+            for source_index, source in enumerate(active_sources):
+                source_id = str(source["source_id"])
+                if replacement_source_id and source_index == 0:
+                    # 复用来源登记层的版本链事务 primitive；外层事务使来源、
+                    # 文档和 V2 投影成为一个不可分割的失效单元。
+                    supersede_version(db, source_id, replacement_source_id)
+                else:
+                    changed = revoke_active_source_in_transaction(
+                        conn,
+                        source_id=source_id,
+                        expected_lifecycle_version=int(source["lifecycle_version"]),
+                        revoked_at=now_text,
+                        revoked_by="system:judgment_authority",
+                        revoke_reason="judgment is no longer current",
+                        command_id=f"judgment-retire:{row['judgment_id']}:{source_id}",
+                    )
+                    if changed != 1:
+                        raise RuntimeError("judgment source changed concurrently")
+
+            target_status = "superseded" if replacement_source_id else "revoked"
+            conn.execute(
+                """
+                UPDATE documents
+                   SET lifecycle_status = ?, is_searchable = 0
+                 WHERE id = ? AND client_id = ?
+                """,
+                (target_status, document_id, client_id),
+            )
+            conn.execute(
+                """
+                UPDATE v2_documents
+                   SET lifecycle_status = ?, is_searchable = 0
+                 WHERE id = ? AND document_id = ? AND client_id = ?
+                """,
+                (target_status, v2_document_id, document_id, client_id),
+            )
+            conn.execute(
+                """
+                UPDATE knowledge_documents
+                   SET lifecycle_status = 'superseded', updated_at = ?
+                 WHERE document_id = ? AND client_id = ?
+                   AND COALESCE(lifecycle_status, 'current') = 'current'
+                """,
+                (now_text, document_id, client_id),
+            )
+            retired += 1
+        return retired
+
+    return int(db.run_in_transaction(retire_batch, mode="IMMEDIATE"))
+
+
 def materialize_workspace_native_documents(db: Database, *, data_dir: Path, client_id: str) -> dict[str, int]:
     counts = {
         "meeting_doc": 0,
@@ -3833,6 +5461,10 @@ def materialize_workspace_native_documents(db: Database, *, data_dir: Path, clie
         "project_doc": 0,
         "calendar_doc": 0,
     }
+
+    def maintenance_upsert(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        kwargs["skip_inactive_source"] = True
+        return upsert_canonical_text_document(*args, **kwargs)
 
     meeting_rows = db.fetchall(
         "SELECT id, title, stage, scheduled_at, transcript_text, notes, created_at, updated_at FROM meetings WHERE client_id = ?",
@@ -3848,7 +5480,7 @@ def materialize_workspace_native_documents(db: Database, *, data_dir: Path, clie
             notes=str(row["notes"] or ""),
             transcript_text=str(row["transcript_text"] or ""),
         )
-        if upsert_canonical_text_document(
+        if maintenance_upsert(
             db,
             data_dir=data_dir,
             client_id=client_id,
@@ -3875,7 +5507,7 @@ def materialize_workspace_native_documents(db: Database, *, data_dir: Path, clie
     )
     for row in task_rows:
         content = _render_task_doc_text(db, task_id=str(row["id"]), row=row)
-        if upsert_canonical_text_document(
+        if maintenance_upsert(
             db,
             data_dir=data_dir,
             client_id=client_id,
@@ -3891,33 +5523,53 @@ def materialize_workspace_native_documents(db: Database, *, data_dir: Path, clie
         ):
             counts["task_doc"] += 1
 
-    judgment_rows = db.fetchall(
-        "SELECT * FROM judgment_versions WHERE client_id = ? ORDER BY updated_at DESC",
-        (client_id,),
-    )
-    for row in judgment_rows:
-        content = _render_judgment_doc_text(row)
-        if upsert_canonical_text_document(
-            db,
-            data_dir=data_dir,
-            client_id=client_id,
-            canonical_kind="judgment_doc",
-            origin_type="judgment_version",
-            origin_id=str(row["id"]),
-            title=str(row["topic"] or "") or f"judgment_{row['id']}",
-            text=content,
-            visible_category="正式判断",
-            secondary_category="软件沉淀",
-            created_at=str(row["created_at"] or row["updated_at"] or now_iso()),
-            updated_at=str(row["updated_at"] or row["created_at"] or now_iso()),
-        ):
-            counts["judgment_doc"] += 1
+    # 统一生命周期结构已由启动引导建设；维护任务只验证冻结合同，不能
+    # 在业务批次中补列或补远端 outbox。
+    from app.services.source_registry_store import require_source_versioning_schema
+
+    require_source_versioning_schema(db)
+
+    def materialize_and_retire_judgments(_conn: Any) -> None:
+        judgment_rows = db.fetchall(
+            """
+            SELECT *
+              FROM judgment_versions
+             WHERE client_id = ?
+               AND COALESCE(invalidated_by, '') = ''
+               AND COALESCE(status, 'draft') NOT IN ('rejected', 'superseded')
+             ORDER BY updated_at DESC
+            """,
+            (client_id,),
+        )
+        for row in judgment_rows:
+            content = _render_judgment_doc_text(row)
+            if maintenance_upsert(
+                db,
+                data_dir=data_dir,
+                client_id=client_id,
+                canonical_kind="judgment_doc",
+                origin_type="judgment_version",
+                origin_id=str(row["id"]),
+                title=str(row["topic"] or "") or f"judgment_{row['id']}",
+                text=content,
+                visible_category="正式判断",
+                secondary_category="软件沉淀",
+                created_at=str(row["created_at"] or row["updated_at"] or now_iso()),
+                updated_at=str(row["updated_at"] or row["created_at"] or now_iso()),
+            ):
+                counts["judgment_doc"] += 1
+
+        # 时间顺序门：旧判断可能在上一轮已物化，之后才被 invalidate/supersede。
+        # 当前判断落成与旧投影整批关闭共用一个事务，任一条失败则全部回滚。
+        _retire_noncurrent_judgment_documents(db, client_id=client_id)
+
+    db.run_in_transaction(materialize_and_retire_judgments, mode="IMMEDIATE")
 
     relation_counts = materialize_workspace_relation_documents(
         db,
         data_dir=data_dir,
         client_id=client_id,
-        upsert_canonical_text_document=upsert_canonical_text_document,
+        upsert_canonical_text_document=maintenance_upsert,
         now_iso=now_iso,
     )
     for key, value in relation_counts.items():
@@ -3932,6 +5584,7 @@ def backfill_knowledge_documents(
     *,
     data_dir: Path,
     client_id: str,
+    background_work_dispatcher: Any,
     ai_service: Any | None = None,
     progress_callback: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
@@ -3962,7 +5615,7 @@ def backfill_knowledge_documents(
             else:
                 missing += 1
                 continue
-        ingest_document_knowledge(
+        prepared = ingest_document_knowledge(
             db,
             data_dir=data_dir,
             client_id=client_id,
@@ -3976,6 +5629,7 @@ def backfill_knowledge_documents(
             fallback_excerpt=str(row["excerpt"] or row["title"]),
             created_at=str(row["created_at"]),
             ai_service=None,
+            background_work_dispatcher=background_work_dispatcher,
         )
         processed += 1
         if progress_callback:
@@ -3989,6 +5643,7 @@ def backfill_workspace_import(
     *,
     data_dir: Path,
     client_id: str,
+    background_work_dispatcher: Any,
     source_root: Path | None = None,
     progress_callback: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
@@ -4108,7 +5763,7 @@ def backfill_workspace_import(
                 timestamp,
             ),
         )
-        ingest_document_knowledge(
+        prepared = ingest_document_knowledge(
             db,
             data_dir=data_dir,
             client_id=client_id,
@@ -4122,7 +5777,47 @@ def backfill_workspace_import(
             fallback_excerpt=excerpt,
             created_at=timestamp,
             ai_service=None,
+            background_work_dispatcher=background_work_dispatcher,
         )
+        if isinstance(prepared, dict) and prepared.get("dedup_skipped"):
+            skipped += 1
+            db.execute(
+                "UPDATE imports SET imported_count = ?, skipped_count = ?, status = 'processing' WHERE id = ?",
+                (imported, skipped, import_id),
+            )
+            db.execute(
+                "UPDATE knowledge_jobs SET processed_items = ?, last_error = ?, updated_at = ? WHERE id = ? AND sandbox_id = ?",
+                (
+                    imported,
+                    f"workspace_backfill_dedup_not_imported:{prepared.get('dedup_reason') or 'family_dedup'}",
+                    now_iso(),
+                    job_id,
+                    workspace_context.sandbox_id,
+                ),
+            )
+            continue
+        authoritative, authority_reason = _require_authoritative_backfill_import(
+            db,
+            client_id=client_id,
+            document_id=document_id,
+        )
+        if not authoritative:
+            skipped += 1
+            db.execute(
+                "UPDATE imports SET imported_count = ?, skipped_count = ?, status = 'processing' WHERE id = ?",
+                (imported, skipped, import_id),
+            )
+            db.execute(
+                "UPDATE knowledge_jobs SET processed_items = ?, last_error = ?, updated_at = ? WHERE id = ? AND sandbox_id = ?",
+                (
+                    imported,
+                    f"workspace_backfill_not_active_queryable:{authority_reason or 'missing_authoritative_receipt'}",
+                    now_iso(),
+                    job_id,
+                    workspace_context.sandbox_id,
+                ),
+            )
+            continue
         existing_paths.add(path_str)
         imported += 1
         db.execute(
@@ -4138,17 +5833,18 @@ def backfill_workspace_import(
 
     refresh_client_folder_counts(db, client_id)
     finished_at = now_iso()
+    terminal_status = "completed" if imported > 0 or not candidates else "failed"
     db.execute(
-        "UPDATE imports SET imported_count = ?, skipped_count = ?, status = 'completed' WHERE id = ?",
-        (imported, skipped, import_id),
+        "UPDATE imports SET imported_count = ?, skipped_count = ?, status = ? WHERE id = ?",
+        (imported, skipped, terminal_status, import_id),
     )
     db.execute(
         """
         UPDATE knowledge_jobs
-        SET status = 'completed', processed_items = ?, finished_at = ?, updated_at = ?
+        SET status = ?, processed_items = ?, finished_at = ?, updated_at = ?
         WHERE id = ? AND sandbox_id = ?
         """,
-        (imported, finished_at, finished_at, job_id, workspace_context.sandbox_id),
+        (terminal_status, imported, finished_at, finished_at, job_id, workspace_context.sandbox_id),
     )
     return {
         "importId": import_id,
@@ -4162,10 +5858,64 @@ def backfill_workspace_import(
 
 def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     workspace_context = resolve_client_workspace_context(db, client_id)
-    runtime_status = (
-        get_vector_runtime_status(db, data_dir=data_dir, client_id=client_id)
-        if data_dir is not None
-        else {
+    try:
+        projection_status = get_vector_projection_status(db, client_id=client_id)
+    except Exception:
+        projection_status = None
+    if projection_status is not None:
+        settings = get_retrieval_model_settings(db)
+        projection_state = str(projection_status.get("status") or "queued")
+        counts_match = (
+            int(projection_status.get("expectedMasterCount") or 0)
+            == int(projection_status.get("actualMasterCount") or 0)
+            and int(projection_status.get("expectedChunkCount") or 0)
+            == int(projection_status.get("actualChunkCount") or 0)
+        )
+        generation_current = int(projection_status.get("desiredGeneration") or 0) == int(
+            projection_status.get("activeGeneration") or 0
+        )
+        confirmed_state = projection_state in {"ready", "ready_empty", "degraded"}
+        projection_validation: dict[str, Any] = {
+            "ready": False,
+            "reason": "qdrant_runtime_not_checked",
+        }
+        if data_dir is not None and confirmed_state and counts_match and generation_current:
+            try:
+                projection_validation = validate_confirmed_vector_projection(
+                    db,
+                    data_dir=data_dir,
+                    client_id=client_id,
+                )
+            except Exception as exc:
+                projection_validation = {
+                    "ready": False,
+                    "reason": f"projection_validation_failed:{exc}",
+                }
+        actual_signature = str(projection_status.get("actualSignature") or "")
+        runtime_status = {
+            "qdrantReady": (
+                confirmed_state
+                and counts_match
+                and generation_current
+                and bool(projection_validation.get("ready"))
+            ),
+            "embeddingMode": actual_signature.split(":", 1)[0] if actual_signature else settings.embeddingMode,
+            "embeddingModel": settings.embeddingModel or None,
+            "embeddingError": projection_status.get("error") or projection_validation.get("reason"),
+            "embeddingProvider": actual_signature.split(":", 1)[0] if actual_signature else settings.embeddingProvider,
+            "embeddingDimension": int(projection_status.get("dimension") or 0) or settings.embeddingDimension,
+            "embeddingSignature": actual_signature or projection_status.get("configuredSignature"),
+            "activeVectorCollection": projection_status.get("activeMasterCollection"),
+            "vectorIndexStatus": projection_state,
+            "routerEnabled": bool(settings.routerEnabled),
+            "routerModel": settings.routerModel or None,
+            "rerankEnabled": bool(settings.rerankEnabled),
+        }
+    else:
+        runtime_status = (
+            get_vector_runtime_status(db, data_dir=data_dir, client_id=client_id)
+            if data_dir is not None
+            else {
             "qdrantReady": True,
             "embeddingMode": "hash_fallback",
             "embeddingModel": None,
@@ -4178,8 +5928,8 @@ def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None
             "routerEnabled": False,
             "routerModel": None,
             "rerankEnabled": False,
-        }
-    )
+            }
+        )
     main_job_placeholders = ",".join("?" for _ in MAIN_KNOWLEDGE_STATUS_JOB_TYPES)
     job_params = (workspace_context.sandbox_id, client_id, *MAIN_KNOWLEDGE_STATUS_JOB_TYPES)
     document_count = int(db.scalar("SELECT COUNT(1) AS count FROM v2_documents WHERE client_id = ? AND material_layer IN ('evidence', 'external_media_transcript')", (client_id,)) or 0)
@@ -4217,6 +5967,17 @@ def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None
     )
     last_status = str(last_job["status"]) if last_job else "idle"
     last_error = str(last_job["last_error"]) if last_job and last_job["last_error"] else None
+    activation_pending_jobs, activation_running_jobs = _activation_outbox_counts_for_knowledge_status(
+        db,
+        sandbox_id=workspace_context.sandbox_id,
+        client_id=client_id,
+    )
+    pending_jobs += activation_pending_jobs
+    running_jobs += activation_running_jobs
+    if activation_running_jobs > 0 and last_status in {"idle", "completed"}:
+        last_status = "running"
+    elif activation_pending_jobs > 0 and last_status in {"idle", "completed"}:
+        last_status = "queued"
     last_success_row = db.fetchone(
         f"""
         SELECT finished_at
@@ -4239,6 +6000,31 @@ def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None
     )
     last_success = str(last_success_row["finished_at"]) if last_success_row and last_success_row["finished_at"] else None
     last_updated = str(last_updated_row["updated_at"]) if last_updated_row and last_updated_row["updated_at"] else None
+    vectorized_documents = 0
+    if projection_status is not None and int(projection_status.get("activeGeneration") or 0) > 0:
+        vectorized_documents = int(
+            db.scalar(
+                """
+                SELECT COUNT(1)
+                FROM vector_projection_receipts vr
+                JOIN v2_documents vd
+                  ON vd.id = vr.v2_document_id
+                 AND vd.client_id = vr.client_id
+                 AND vd.content_hash = vr.content_hash
+                WHERE vr.organization_id = ? AND vr.sandbox_id = ? AND vr.client_id = ?
+                  AND vr.generation = ? AND vr.status IN ('ready', 'degraded')
+                  AND COALESCE(vd.lifecycle_status, 'active') = 'active'
+                  AND COALESCE(vd.is_searchable, 1) = 1
+                """,
+                (
+                    str(projection_status.get("organizationId") or ""),
+                    str(projection_status.get("sandboxId") or ""),
+                    client_id,
+                    int(projection_status.get("activeGeneration") or 0),
+                ),
+            )
+            or 0
+        )
     return {
         "totalDocuments": document_count,
         "evidenceDocuments": document_count,
@@ -4248,7 +6034,7 @@ def compute_knowledge_status(db: Database, client_id: str, data_dir: Path | None
         "totalChunks": chunk_count,
         "parseFailedDocuments": failed_count,
         "ocrReadyRate": ocr_ready_rate,
-        "vectorizedDocuments": 0,
+        "vectorizedDocuments": vectorized_documents,
         "dedupedDocuments": 0,
         "reviewPendingDocuments": review_count,
         "surrogateCount": document_count,
@@ -4284,10 +6070,41 @@ def fetch_document_cards(
     limit: int | None = 120,
     access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    try:
+        projection_status = get_vector_projection_status(db, client_id=client_id)
+    except Exception:
+        projection_status = None
+    receipt_status_by_document: dict[str, tuple[str, str]] = {}
+    projection_default_status = "not_built"
+    if projection_status is not None:
+        projection_default_status = str(projection_status.get("status") or "queued")
+        active_generation = int(projection_status.get("activeGeneration") or 0)
+        if active_generation > 0:
+            receipt_status_by_document = {
+                str(row["v2_document_id"]): (str(row["status"]), str(row["content_hash"] or ""))
+                for row in db.fetchall(
+                    """
+                    SELECT v2_document_id, status, content_hash
+                    FROM vector_projection_receipts
+                    WHERE organization_id = ? AND sandbox_id = ? AND client_id = ?
+                      AND generation = ?
+                    """,
+                    (
+                        str(projection_status.get("organizationId") or ""),
+                        str(projection_status.get("sandboxId") or ""),
+                        client_id,
+                        active_generation,
+                    ),
+                )
+            }
     access = build_document_access_where("vd", "d", access_context)
     rows = db.fetchall(
         f"""
         SELECT vd.*, d.created_at AS document_created_at, d.excerpt AS legacy_excerpt,
+               COALESCE(NULLIF(vd.source_entity_type, ''), NULLIF(d.source_entity_type, ''), '') AS resolved_source_entity_type,
+               COALESCE(NULLIF(vd.source_entity_id, ''), NULLIF(d.source_entity_id, ''), '') AS resolved_source_entity_id,
+               kd.primary_category AS business_primary_category,
+               kd.human_folder_category AS physical_folder_category,
                dc.purpose AS card_purpose,
                dc.audience AS card_audience,
                dc.project_context AS card_project_context,
@@ -4326,14 +6143,37 @@ def fetch_document_cards(
         )
         WHERE vd.client_id = ? AND vd.material_layer IN ('evidence', 'external_media_transcript')
           AND COALESCE(vd.canonical_kind, 'raw_file') = 'raw_file'
+          AND {current_judgment_projection_predicate("vd")}
           AND {access.sql}
         ORDER BY vd.updated_at DESC
         LIMIT ?
         """,
         (client_id, *access.params, limit or 120),
     )
+    # Document cards are consumed by client DNA, workspace summaries and
+    # strategic-generation paths.  The visibility SQL above only narrows the
+    # candidates; it is not proof that the import committed, the authoritative
+    # source is still active, or all content projections agree.  Re-authorize
+    # every candidate at the single active/queryable boundary before any
+    # summary, heading, excerpt or path metadata can leave this service.
+    allowed_document_ids, _authority_receipts = active_queryable_document_allowlist(
+        db,
+        client_id=client_id,
+        context=access_context,
+        document_references=[str(row["document_id"] or "") for row in rows],
+        require_semantic=False,
+    )
+    allowed_document_id_set = set(allowed_document_ids)
     cards: list[dict[str, Any]] = []
     for row in rows:
+        if str(row["document_id"] or "") not in allowed_document_id_set:
+            continue
+        receipt = receipt_status_by_document.get(str(row["id"]))
+        vector_status = (
+            receipt[0]
+            if receipt is not None and receipt[1] == str(row["content_hash"] or "")
+            else projection_default_status
+        )
         compat_md_path = (
             str(_compat_card_path(data_dir, client_id, str(row["document_id"]), str(row["file_name"])))
             if data_dir is not None
@@ -4345,11 +6185,9 @@ def fetch_document_cards(
         summary_text = str(card_meta.get("cardSummary") or row["preview_text"] or row["legacy_excerpt"] or "")
         short_summary = str(card_meta.get("oneLineSummary") or row["preview_text"] or row["legacy_excerpt"] or "")
         visible_category = str(row["visible_category"] or "")
-        logical_category = (
-            str(card_meta.get("recommendedFolderLabel") or visible_category)
-            if card_meta.get("virtualOptimizedPath")
-            else visible_category
-        )
+        # 统一“资料库”只代表真实文件所在的物理入口。业务分类必须独立保留，
+        # 否则品牌、财务、项目等消费者都会在入口合并后失去选择信息的能力。
+        logical_category = str(row["business_primary_category"] or visible_category)
         classification_reason = (
             f"32B 本地模型建议归入 {logical_category}，真实文件路径保持不变。"
             if card_meta.get("virtualOptimizedPath")
@@ -4389,13 +6227,13 @@ def fetch_document_cards(
                 "title": str(row["file_name"]),
                 "originalPath": str(row["original_path"]),
                 "importSourcePath": str(row["original_path"]),
-                "currentHumanPath": display_path,
-                "humanFolderCategory": logical_category,
-                "sourcePath": display_path,
+                "currentHumanPath": physical_source_path,
+                "humanFolderCategory": visible_category,
+                "sourcePath": physical_source_path,
                 "logicalCategory": logical_category,
                 "logicalSubcategory": str(row["secondary_category"]),
                 "classificationReason": classification_reason,
-                "normalizedPath": display_path,
+                "normalizedPath": physical_source_path,
                 "surrogateMdPath": compat_md_path,
                 "kind": str(row["kind"]),
                 "primaryCategory": logical_category,
@@ -4404,6 +6242,8 @@ def fetch_document_cards(
                 "summary": summary_text,
                 "retrievalSummary": retrieval_summary,
                 "documentRole": "原始证据",
+                "sourceEntityType": str(row["resolved_source_entity_type"] or ""),
+                "sourceEntityId": str(row["resolved_source_entity_id"] or ""),
                 "queryHints": query_hints,
                 "distinctFindings": [],
                 "coreQuestions": [],
@@ -4416,7 +6256,7 @@ def fetch_document_cards(
                 "deepRead": False,
                 "lastHitQuestion": None,
                 "dedupStatus": "unchecked",
-                "vectorStatus": "disabled",
+                "vectorStatus": vector_status,
                 "version": 1,
                 "chunkCount": int(row["chunk_count"] or 0),
                 "createdAt": str(row["imported_at"] or row["document_created_at"]),
@@ -4899,11 +6739,27 @@ def _split_reading_segments(text: str, *, min_chars: int = 1200, max_chars: int 
     return [segment for segment in segments if segment]
 
 
+def _retrieval_category_for_row(row: Any) -> str:
+    """Return the logical knowledge category used for retrieval diversification.
+
+    ``visible_category`` describes the physical unified-library location (usually
+    just ``资料库``).  Cross-category reasoning needs the classifier result from
+    ``knowledge_documents.primary_category`` instead.
+    """
+    primary_category = str(row["knowledge_primary_category"] or "").strip()
+    if primary_category:
+        return primary_category
+    human_folder_category = str(row["knowledge_human_folder_category"] or "").strip()
+    if human_folder_category:
+        return human_folder_category
+    return str(row["visible_category"] or "其他资料").strip() or "其他资料"
+
+
 def _score_document_row(query_terms: list[str], prompt: str, row: Any) -> tuple[float, list[str]]:
     title = str(row["file_name"] or row["title"] or "")
     preview = str(row["preview_text"] or "")
     index_text = str(row["doc_index_text"] or "")
-    category = str(row["visible_category"] or "其他资料")
+    category = _retrieval_category_for_row(row)
     canonical_kind = _canonical_kind_for_row(row)
     card_support = _card_support_text_for_row(row)
     score, matched = _score_by_terms(
@@ -4926,22 +6782,53 @@ def _score_document_row(query_terms: list[str], prompt: str, row: Any) -> tuple[
     return score, matched
 
 
+def _current_judgment_authority_clause(v2_alias: str = "vd") -> str:
+    """最终读取门：判断投影必须仍有一条有效的权威判断记录。"""
+    return f"AND {current_judgment_projection_predicate(v2_alias)}"
+
+
 def _retrieve_atomic_facts_for_prompt(
     db: Database,
     client_id: str,
     prompt: str,
     query_terms: list[str],
     limit: int = 5,
+    allowed_document_ids: set[str] | None = None,
+    access_context: DataCenterAccessContext | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # 让工作台搜索能命中 atomic_facts 里的客户本质属性（成立时间、核心目标、人物头衔等）。
-    # 关键词命中 subject/attribute/value 三列，无命中则用 confidence 最高的兜底。
+    # Atomic facts are derived data, not a parallel authority.  Every fact must
+    # be explicitly confirmed and still prove an active, model-visible source
+    # document for this viewer. AI confidence alone is never a promotion gate.
     rows: list = []
     keys = [t for t in (query_terms or [])[:6] if len(t) >= 2]
+    if allowed_document_ids is not None and not allowed_document_ids:
+        return {"text": "", "count": 0}
     if keys and client_id:
         like_clauses = " OR ".join(
-            ["(subject_text LIKE ? OR attribute LIKE ? OR value_text LIKE ?)"] * len(keys)
+            ["(af.subject_text LIKE ? OR af.attribute LIKE ? OR af.value_text LIKE ?)"]
+            * len(keys)
         )
-        params: list = [client_id]
+        access = build_document_access_where("vd", "d", access_context)
+        judgment_authority = _current_judgment_authority_clause("vd")
+        from app.services.company_brain_context_builder import atomic_fact_authority_clause
+
+        fact_authority, fact_authority_params = atomic_fact_authority_clause(
+            db,
+            source_scope_requested=False,
+            normalized_source_ids=[],
+            project_id=None,
+            organization_id=None,
+            sandbox_id=None,
+            fact_alias="af",
+        )
+        params: list[Any] = [client_id, client_id, client_id, *access.params]
+        params.extend(fact_authority_params)
+        source_scope = ""
+        if allowed_document_ids is not None:
+            ordered_allowed_ids = sorted(allowed_document_ids)
+            placeholders = ",".join("?" for _ in ordered_allowed_ids)
+            source_scope = f" AND d.id IN ({placeholders})"
+            params.extend(ordered_allowed_ids)
         for term in keys:
             pat = f"%{term}%"
             params.extend([pat, pat, pat])
@@ -4949,9 +6836,19 @@ def _retrieve_atomic_facts_for_prompt(
         try:
             rows = list(
                 db.fetchall(
-                    f"SELECT subject_text, attribute, value_text, confidence "
-                    f"FROM atomic_facts WHERE client_id = ? AND status = 'active' AND ({like_clauses}) "
-                    f"ORDER BY confidence DESC, updated_at DESC LIMIT ?",
+                    f"SELECT DISTINCT af.subject_text, af.attribute, af.value_text, af.confidence "
+                    "FROM atomic_facts af "
+                    "JOIN v2_documents vd ON vd.id = af.source_v2_document_id "
+                    "JOIN documents d ON d.id = vd.document_id AND d.client_id = vd.client_id "
+                    "LEFT JOIN knowledge_documents kd "
+                    "  ON kd.document_id = vd.document_id AND kd.client_id = vd.client_id "
+                    "WHERE af.client_id = ? AND vd.client_id = ? AND d.client_id = ? "
+                    "AND af.status = 'active' "
+                    f"AND ({access.sql}) "
+                    "AND COALESCE(kd.lifecycle_status, 'current') = 'current' "
+                    f"{fact_authority}{judgment_authority}{source_scope} "
+                    f"AND ({like_clauses}) "
+                    f"ORDER BY af.confidence DESC, af.updated_at DESC LIMIT ?",
                     tuple(params),
                 )
             )
@@ -4978,14 +6875,74 @@ def retrieve_knowledge_bundle(
     prompt: str,
     access_context: DataCenterAccessContext | dict[str, Any] | None = None,
     priority_document_ids: list[str] | None = None,
+    allowed_document_ids: list[str] | None = None,
 ) -> RetrievalBundle:
-    del data_dir
+    retrieval_started_at = perf_counter()
     query_style = _query_style(prompt)
     query_terms = tokenize(prompt)
     if not query_terms and prompt.strip():
         query_terms = [prompt.strip().lower()]
+    strategic_mode = is_strategy_analysis_query(prompt)
+    preferred_categories = infer_query_categories(prompt, query_terms)
     priority_ids = {str(item).strip() for item in (priority_document_ids or []) if str(item).strip()}
+    # `priority_document_ids` only changes ranking and must never be mistaken
+    # for an authorization boundary.  The central receipt always establishes
+    # the client-wide maximum; a caller-supplied allowlist can only narrow it.
+    caller_allowed_ids = None if allowed_document_ids is None else {
+        str(item).strip() for item in allowed_document_ids if str(item).strip()
+    }
+    authority_allowed_ids, _authority_receipts = active_queryable_document_allowlist(
+        db,
+        client_id=client_id,
+        context=access_context,
+    )
+    allowed_ids = set(authority_allowed_ids)
+    if caller_allowed_ids is not None:
+        # A page-specific or strict-source allowlist can only narrow the central
+        # authority result.  It can never re-admit a preparing, revoked,
+        # unpublished or projection-inconsistent document.
+        allowed_ids.intersection_update(caller_allowed_ids)
+    if not allowed_ids:
+        return RetrievalBundle(
+            citations=[],
+            coverage=0.0,
+            retrieval_summary={
+                "docHitCount": 0,
+                "sectionHitCount": 0,
+                "rawChunkHitCount": 0,
+                "masterHitCount": 0,
+                "surrogateHitCount": 0,
+                "semanticHitCount": 0,
+                "authorizedDocumentCandidateCount": 0,
+                "semanticAuthorizedCandidateCount": 0,
+                "sqlCandidateQueryElapsedMs": 0.0,
+                "semanticQueryElapsedMs": 0.0,
+                "retrievalElapsedMs": round((perf_counter() - retrieval_started_at) * 1000, 2),
+                "readingPassCount": 0,
+                "selectedDocumentFamilyCount": 0,
+                "selectedCanonicalKinds": [],
+                "softwareMaterialIncluded": False,
+                "backgroundTrail": [],
+                "workingDocumentIds": sorted(priority_ids),
+                "workingDocumentHitCount": 0,
+                "allowedDocumentIds": [],
+                "allowedDocumentHitCount": 0,
+                "atomicFactHitCount": 0,
+                "strategicMode": strategic_mode,
+                "categoryCoverage": [],
+                "preferredCategories": preferred_categories,
+            },
+            context_text="",
+            matched_terms=[],
+            failure_reason="no_candidate_documents",
+        )
     access = build_document_access_where("vd", "d", access_context)
+    allowed_scope_sql = ""
+    allowed_scope_params: tuple[str, ...] = ()
+    ordered_allowed_ids = sorted(allowed_ids)
+    allowed_scope_sql = f"AND d.id IN ({','.join('?' for _ in ordered_allowed_ids)})"
+    allowed_scope_params = tuple(ordered_allowed_ids)
+    sql_candidate_query_started_at = perf_counter()
     rows = db.fetchall(
         f"""
         SELECT vd.*, d.title AS document_title, d.path AS document_path, d.original_source_path AS original_source_path,
@@ -5003,6 +6960,18 @@ def retrieve_knowledge_bundle(
                dc.one_line_summary AS card_one_line_summary,
                dc.keywords_json AS card_keywords_json,
                dc.tags_json AS card_tags_json,
+               kd.id AS knowledge_document_row_id,
+               kd.primary_category AS knowledge_primary_category,
+               kd.human_folder_category AS knowledge_human_folder_category,
+               (
+                   SELECT mi.id
+                   FROM knowledge_master_index mi
+                   JOIN knowledge_surrogates ks2 ON ks2.id = mi.surrogate_id
+                   WHERE ks2.client_id = vd.client_id
+                     AND ks2.knowledge_document_id IN (COALESCE(kd.id, ''), vd.id, d.id)
+                   ORDER BY mi.updated_at DESC
+                   LIMIT 1
+               ) AS semantic_master_index_id,
                dpo.virtual_path AS path_virtual_path,
                dpo.classification_tags_json AS path_category_tags_json,
                dpo.client_id AS path_recommended_client_id,
@@ -5015,7 +6984,7 @@ def retrieve_knowledge_bundle(
                dpo.reason AS path_optimization_reasoning,
                dpo.updated_at AS path_optimization_updated_at
         FROM v2_documents vd
-        JOIN documents d ON d.id = vd.document_id
+        JOIN documents d ON d.id = vd.document_id AND d.client_id = vd.client_id
         LEFT JOIN knowledge_documents kd ON kd.document_id = vd.document_id AND kd.client_id = vd.client_id
         LEFT JOIN document_cards dc ON dc.knowledge_document_id = kd.id
         LEFT JOIN document_path_optimizations dpo ON dpo.id = (
@@ -5028,11 +6997,30 @@ def retrieve_knowledge_bundle(
         WHERE vd.client_id = ?
           AND vd.material_layer IN ('evidence', 'external_media_transcript')
           AND vd.parse_status IN ('ready', 'partial_ready')
-          AND COALESCE(vd.is_searchable, d.is_searchable, 1) = 1
-          AND COALESCE(vd.lifecycle_status, d.lifecycle_status, 'active') = 'active'
+          AND COALESCE(vd.is_searchable, 1) = 1
+          AND COALESCE(d.is_searchable, 1) = 1
+          AND COALESCE(NULLIF(vd.lifecycle_status, ''), 'active') = 'active'
+          AND COALESCE(NULLIF(d.lifecycle_status, ''), 'active') = 'active'
+          -- 新导入资料的 source_registry 是来源通行证。旧兼容资料可以暂时没有回执，
+          -- 但一旦存在回执，就必须至少有一个仍然 active；撤销来源不能被旧向量复活。
+          AND (
+            NOT EXISTS (
+              SELECT 1 FROM source_registry sr_any
+               WHERE sr_any.client_id = vd.client_id
+                 AND sr_any.raw_reference = vd.id
+            )
+            OR EXISTS (
+              SELECT 1 FROM source_registry sr_active
+               WHERE sr_active.client_id = vd.client_id
+                 AND sr_active.raw_reference = vd.id
+                 AND sr_active.status = 'active'
+            )
+          )
           -- 迭代 2 F3：默认只检索 current 版本，被 superseded 的旧版不进检索池
           AND COALESCE(kd.lifecycle_status, 'current') = 'current'
           AND {access.sql}
+          {allowed_scope_sql}
+          {_current_judgment_authority_clause("vd")}
           AND NOT (
             vd.canonical_kind = 'task_doc'
             AND vd.origin_type = 'task'
@@ -5082,8 +7070,74 @@ def retrieve_knowledge_bundle(
           )
         ORDER BY vd.updated_at DESC
         """,
-        (client_id, *access.params),
+        (client_id, *access.params, *allowed_scope_params),
     )
+    sql_candidate_query_elapsed_ms = round((perf_counter() - sql_candidate_query_started_at) * 1000, 2)
+    semantic_master_scores: dict[str, float] = {}
+    semantic_chunk_scores: dict[str, float] = {}
+    semantic_chunk_document_ids: dict[str, str] = {}
+    semantic_projection_status = "legacy_compatibility"
+    semantic_projection_reason: str | None = None
+    semantic_candidate_threshold = 0.10
+    semantic_query_elapsed_ms = 0.0
+    semantic_authorized_entry_ids = {
+        entry_id
+        for row in rows
+        for entry_id in (
+            str(row["id"] or "").strip(),
+            str(row["document_id"] or "").strip(),
+            str(row["knowledge_document_row_id"] or "").strip(),
+            str(row["semantic_master_index_id"] or "").strip(),
+        )
+        if entry_id
+    }
+    if rows and prompt.strip():
+        semantic_query_started_at = perf_counter()
+        try:
+            from app.services import knowledge_base as _knowledge_base
+
+            semantic_candidate_threshold = float(_knowledge_base.MASTER_VECTOR_CANDIDATE_THRESHOLD)
+            projection_status = get_vector_projection_status(db, client_id=client_id)
+            if projection_status is not None:
+                projection_result = search_confirmed_vector_projection(
+                    db,
+                    data_dir=data_dir,
+                    client_id=client_id,
+                    prompt=prompt,
+                    allowed_v2_document_ids={str(row["id"]) for row in rows},
+                    limit=max(8, min(len(rows) * 3, 72)),
+                )
+                semantic_projection_status = str(projection_result.get("status") or "unavailable")
+                semantic_projection_reason = str(projection_result.get("reason") or "") or None
+                semantic_master_scores = {
+                    str(key): float(value)
+                    for key, value in dict(projection_result.get("masterScores") or {}).items()
+                }
+                semantic_chunk_scores = {
+                    str(key): float(value)
+                    for key, value in dict(projection_result.get("chunkScores") or {}).items()
+                }
+                semantic_chunk_document_ids = {
+                    str(key): str(value)
+                    for key, value in dict(projection_result.get("chunkDocumentIds") or {}).items()
+                }
+            else:
+                # Migration compatibility only: once a client has a projection
+                # scope, an unconfirmed generation must degrade to lexical
+                # retrieval rather than silently resurrect a legacy collection.
+                semantic_master_scores = _knowledge_base.search_master_index_qdrant(
+                    data_dir,
+                    client_id,
+                    prompt,
+                    limit=max(8, min(len(rows), 72)),
+                    db=db,
+                    allowed_entry_ids=semantic_authorized_entry_ids,
+                )
+        except Exception:
+            # 向量服务不可用时仍保留原有词法检索，不把一次外部故障扩大为资料库不可用。
+            logger.debug("semantic master-index retrieval unavailable", exc_info=True)
+        finally:
+            semantic_query_elapsed_ms = round((perf_counter() - semantic_query_started_at) * 1000, 2)
     scored_docs: list[dict[str, Any]] = []
     family_pool: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -5095,6 +7149,30 @@ def retrieve_knowledge_bundle(
         card_meta = _card_metadata_for_row(row)
         display_path = str(card_meta.get("displayPath") or openable_paths.get("path") or "")
         score, matched = _score_document_row(query_terms, prompt, row)
+        semantic_entry_ids = {
+            str(row["id"] or "").strip(),
+            str(row["document_id"] or "").strip(),
+            str(row["knowledge_document_row_id"] or "").strip(),
+            str(row["semantic_master_index_id"] or "").strip(),
+        }
+        semantic_score = max(
+            (float(semantic_master_scores.get(entry_id, 0.0)) for entry_id in semantic_entry_ids if entry_id),
+            default=0.0,
+        )
+        semantic_score = max(
+            semantic_score,
+            max(
+                (
+                    float(score)
+                    for chunk_id, score in semantic_chunk_scores.items()
+                    if semantic_chunk_document_ids.get(chunk_id) == str(row["id"])
+                ),
+                default=0.0,
+            ),
+        )
+        if semantic_score >= semantic_candidate_threshold:
+            score += semantic_score * 0.65
+            matched = list(dict.fromkeys([*matched, "semantic_vector"]))
         is_priority_document = bool(
             priority_ids
             and (
@@ -5152,6 +7230,8 @@ def retrieve_knowledge_bundle(
             "familyId": family_id,
             "canonicalKind": canonical_kind,
             "isPriorityWorkingDocument": is_priority_document,
+            "semanticScore": semantic_score,
+            "folderCategory": _retrieval_category_for_row(row),
         }
         scored_docs.append(doc_payload)
         bucket = family_pool.setdefault(
@@ -5162,18 +7242,27 @@ def retrieve_knowledge_bundle(
                 "rows": [],
                 "matchedTerms": set(),
                 "canonicalKinds": set(),
+                "folderCategories": set(),
             },
         )
         bucket["rows"].append(doc_payload)
         bucket["bestScore"] = max(float(bucket["bestScore"]), float(score))
         bucket["matchedTerms"].update(matched)
         bucket["canonicalKinds"].add(canonical_kind)
+        bucket["folderCategories"].add(_retrieval_category_for_row(row))
         bucket["isPriorityWorkingDocument"] = bool(bucket.get("isPriorityWorkingDocument")) or is_priority_document
 
     families = list(family_pool.values())
     families.sort(key=lambda item: (1 if item.get("isPriorityWorkingDocument") else 0, float(item["bestScore"])), reverse=True)
     if not families:
-        empty_atomic = _retrieve_atomic_facts_for_prompt(db, client_id, prompt, query_terms)
+        empty_atomic = _retrieve_atomic_facts_for_prompt(
+            db,
+            client_id,
+            prompt,
+            query_terms,
+            allowed_document_ids=allowed_ids,
+            access_context=access_context,
+        )
         return RetrievalBundle(
             citations=[],
             coverage=0.0,
@@ -5183,6 +7272,12 @@ def retrieve_knowledge_bundle(
                 "rawChunkHitCount": 0,
                 "masterHitCount": 0,
                 "surrogateHitCount": 0,
+                "semanticHitCount": 0,
+                "authorizedDocumentCandidateCount": len(rows),
+                "semanticAuthorizedCandidateCount": 0,
+                "sqlCandidateQueryElapsedMs": sql_candidate_query_elapsed_ms,
+                "semanticQueryElapsedMs": semantic_query_elapsed_ms,
+                "retrievalElapsedMs": round((perf_counter() - retrieval_started_at) * 1000, 2),
                 "readingPassCount": 0,
                 "selectedDocumentFamilyCount": 0,
                 "selectedCanonicalKinds": [],
@@ -5190,7 +7285,12 @@ def retrieve_knowledge_bundle(
                 "backgroundTrail": [],
                 "workingDocumentIds": sorted(priority_ids),
                 "workingDocumentHitCount": 0,
+                "allowedDocumentIds": sorted(allowed_ids or []),
+                "allowedDocumentHitCount": 0,
                 "atomicFactHitCount": empty_atomic["count"],
+                "strategicMode": strategic_mode,
+                "categoryCoverage": [],
+                "preferredCategories": preferred_categories,
             },
             context_text=empty_atomic["text"],
             matched_terms=[],
@@ -5204,6 +7304,25 @@ def retrieve_knowledge_bundle(
         selected_ids.add(str(family["familyId"]))
         if len(selected_pass1) >= 8:
             break
+    if strategic_mode:
+        # 战略问题不能只让总分最高的一类资料垄断上下文。先从每个相关类别
+        # 选一个代表家族，再进入常规排序；这恢复旧检索器已有的跨类别调度意图。
+        for category in preferred_categories:
+            family = next(
+                (
+                    item
+                    for item in families
+                    if category in item.get("folderCategories", set())
+                    and str(item["familyId"]) not in selected_ids
+                ),
+                None,
+            )
+            if family is None:
+                continue
+            selected_pass1.append(family)
+            selected_ids.add(str(family["familyId"]))
+            if len(selected_pass1) >= 8:
+                break
     if query_style == "intro":
         raw_families = [item for item in families if "raw_file" in item["canonicalKinds"]]
         preferred_raw_families = [item for item in raw_families if _is_intro_primary_family(item)]
@@ -5317,6 +7436,22 @@ def retrieve_knowledge_bundle(
     sections_by_doc: dict[str, list[Any]] = defaultdict(list)
     for row in section_rows:
         sections_by_doc[str(row["v2_document_id"])].append(row)
+    chunk_rows = db.fetchall(
+        f"""
+        SELECT id, v2_document_id, v2_section_id, section_label, content, searchable_text
+        FROM v2_chunks
+        WHERE v2_document_id IN ({','.join('?' for _ in v2_doc_ids)})
+        ORDER BY v2_document_id ASC, chunk_index ASC
+        """,
+        tuple(v2_doc_ids),
+    ) if v2_doc_ids else []
+    chunks_by_doc: dict[str, list[Any]] = defaultdict(list)
+    chunks_by_section: dict[str, list[Any]] = defaultdict(list)
+    for row in chunk_rows:
+        chunks_by_doc[str(row["v2_document_id"])].append(row)
+        section_id = str(row["v2_section_id"] or "").strip()
+        if section_id:
+            chunks_by_section[section_id].append(row)
 
     citations: list[CitationMatch] = []
     matched_terms: set[str] = set()
@@ -5324,7 +7459,23 @@ def retrieve_knowledge_bundle(
     for doc in representative_docs:
         row = doc["row"]
         doc_sections = sections_by_doc.get(str(row["id"]), [])
-        scored_segments: list[tuple[float, str, str | None, list[str]]] = []
+        scored_segments: list[tuple[float, str, str | None, list[str], str | None]] = []
+        for chunk in chunks_by_doc.get(str(row["id"]), []):
+            chunk_score = float(semantic_chunk_scores.get(str(chunk["id"]), 0.0))
+            if chunk_score <= 0:
+                continue
+            chunk_content = str(chunk["content"] or chunk["searchable_text"] or "").strip()
+            if not chunk_content:
+                continue
+            scored_segments.append(
+                (
+                    float(doc["score"]) * 0.35 + chunk_score * 1.1,
+                    chunk_content,
+                    str(chunk["section_label"] or "正文"),
+                    list(dict.fromkeys([*doc["matchedTerms"], "semantic_vector_chunk"])),
+                    str(chunk["id"]),
+                )
+            )
         for section in doc_sections:
             section_title = str(section["title"] or "正文")
             section_content = str(section["content"] or "")
@@ -5341,25 +7492,49 @@ def retrieve_knowledge_bundle(
                     continue
                 segment_score, segment_matched = _score_by_terms(query_terms, segment.lower(), title_weight=1.2)
                 merged_terms = sorted(set([*doc["matchedTerms"], *section_matched, *segment_matched]))
-                scored_segments.append((section_score + segment_score, segment, section_title, merged_terms))
+                # Section text is a retrieval aid, not an evidence identity.
+                # Bind it only when it is covered by an exact persisted chunk
+                # in the same v2 section; otherwise it remains non-openable.
+                normalized_segment = normalize_text(segment)
+                matching_chunk_ids = [
+                    str(chunk["id"])
+                    for chunk in chunks_by_section.get(str(section["id"]), [])
+                    if normalized_segment
+                    and (
+                        normalized_segment in normalize_text(str(chunk["content"] or ""))
+                        or normalize_text(str(chunk["content"] or "")) in normalized_segment
+                    )
+                ]
+                exact_chunk_id = matching_chunk_ids[0] if len(matching_chunk_ids) == 1 else None
+                scored_segments.append(
+                    (section_score + segment_score, segment, section_title, merged_terms, exact_chunk_id)
+                )
         if not scored_segments:
             fallback_excerpt = str(row["preview_text"] or "")
             canonical_kind = _canonical_kind_for_row(row)
             if fallback_excerpt and not _is_low_information_system_segment(canonical_kind, "文档摘要", fallback_excerpt):
-                scored_segments.append((float(doc["score"]), fallback_excerpt[:2200], "文档摘要", list(doc["matchedTerms"])))
+                scored_segments.append(
+                    (
+                        float(doc["score"]),
+                        fallback_excerpt[:2200],
+                        "文档摘要",
+                        list(doc["matchedTerms"]),
+                        None,
+                    )
+                )
         scored_segments.sort(key=lambda item: item[0], reverse=True)
-        for score, segment, section_title, segment_terms in scored_segments[:2]:
+        for score, segment, section_title, segment_terms, matched_chunk_id in scored_segments[:2]:
             matched_terms.update(segment_terms)
             citations.append(
                 CitationMatch(
                     knowledge_document_id=str(row["document_id"] or row["id"]),
-                    chunk_id=None,
+                    chunk_id=matched_chunk_id,
                     title=str(doc["title"]),
                     excerpt=str(segment)[:2200],
                     score=round(float(score), 4),
                     coverage=0.0,
                     section_label=section_title,
-                    source_stage="raw_chunk",
+                    source_stage="vector_chunk" if matched_chunk_id else "raw_chunk",
                     drillthrough_used=True,
                     matched_terms=segment_terms,
                     path=str(doc["path"]),
@@ -5423,6 +7598,14 @@ def retrieve_knowledge_bundle(
     citations = citations[:24]
     selected_document_families = list(dict.fromkeys([item.document_family_id or item.knowledge_document_id for item in citations]))
     selected_canonical_kinds = list(dict.fromkeys([item.canonical_kind or "raw_file" for item in citations]))
+    selected_document_ids = {str(item.knowledge_document_id or "") for item in citations}
+    category_coverage = list(
+        dict.fromkeys(
+            str(doc.get("folderCategory") or "其他资料")
+            for doc in representative_docs
+            if str(doc["row"]["document_id"] or doc["row"]["id"]) in selected_document_ids
+        )
+    )
     coverage = round(len(matched_terms) / len(query_terms), 2) if query_terms and citations else 0.0
     if citations:
         coverage = max(0.55, coverage)
@@ -5495,6 +7678,23 @@ def retrieve_knowledge_bundle(
         "rawChunkHitCount": len(citations),
         "masterHitCount": len(families),
         "surrogateHitCount": 0,
+        "semanticHitCount": len({
+            item.knowledge_document_id
+            for item in citations
+            if "semantic_vector" in item.matched_terms
+        }),
+        "semanticChunkHitCount": sum(1 for item in citations if item.chunk_id),
+        "authorizedDocumentCandidateCount": len(rows),
+        "semanticAuthorizedCandidateCount": sum(
+            1
+            for item in scored_docs
+            if float(item.get("semanticScore") or 0.0) >= semantic_candidate_threshold
+        ),
+        "sqlCandidateQueryElapsedMs": sql_candidate_query_elapsed_ms,
+        "semanticQueryElapsedMs": semantic_query_elapsed_ms,
+        "semanticProjectionStatus": semantic_projection_status,
+        "semanticProjectionReason": semantic_projection_reason,
+        "retrievalElapsedMs": round((perf_counter() - retrieval_started_at) * 1000, 2),
         "readingPassCount": 2,
         "selectedDocumentFamilyCount": len(selected_document_families),
         "selectedCanonicalKinds": selected_canonical_kinds,
@@ -5502,8 +7702,24 @@ def retrieve_knowledge_bundle(
         "backgroundTrail": background_trail[:12],
         "workingDocumentIds": sorted(priority_ids),
         "workingDocumentHitCount": sum(1 for item in citations if str(item.knowledge_document_id or "").strip() in priority_ids),
+        "allowedDocumentIds": sorted(allowed_ids or []),
+        "allowedDocumentHitCount": len({
+            str(item.knowledge_document_id or "").strip()
+            for item in citations
+            if allowed_ids is not None and str(item.knowledge_document_id or "").strip() in allowed_ids
+        }),
+        "strategicMode": strategic_mode,
+        "categoryCoverage": category_coverage,
+        "preferredCategories": preferred_categories,
     }
-    atomic_block = _retrieve_atomic_facts_for_prompt(db, client_id, prompt, query_terms)
+    atomic_block = _retrieve_atomic_facts_for_prompt(
+        db,
+        client_id,
+        prompt,
+        query_terms,
+        allowed_document_ids=allowed_ids,
+        access_context=access_context,
+    )
     retrieval_summary["atomicFactHitCount"] = atomic_block["count"]
     if atomic_block["text"]:
         context_lines.append(atomic_block["text"])

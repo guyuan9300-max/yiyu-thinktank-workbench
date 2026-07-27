@@ -173,6 +173,20 @@ def test_all_retries_fail() -> None:
 
 
 @pytest.mark.unit
+def test_mock_mode_uses_local_blueprint_without_http_call() -> None:
+    ai = MagicMock()
+    ai.get_health.return_value.provider = "mock"
+    ctx = _make_ctx(event_line_name="数据库重构验收")
+
+    blueprint = draft_report_blueprint(ai, context=ctx)
+
+    assert blueprint.title == "数据库重构验收 · 本地联调报告"
+    assert len(blueprint.sections) == 3
+    assert "Mock" in blueprint.open_questions_for_human[0]
+    ai._qwen_generate.assert_not_called()
+
+
+@pytest.mark.unit
 def test_normalize_clamps_confidence_above_1() -> None:
     ctx = _make_ctx()
     payload = _valid_llm_payload(confidence=1.7)

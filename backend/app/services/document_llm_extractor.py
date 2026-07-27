@@ -26,9 +26,15 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
+from app.services.doubao_stage_receipts import (
+    content_hash as receipt_content_hash,
+    record_doubao_stage_run,
+    try_record_doubao_stage_run,
+)
 from app.services.ingest_pipeline import (
     IngestMetadata,
     IngestPipeline,
@@ -40,6 +46,13 @@ from app.services.reasoning_trace_store import ReasoningTraceStore
 
 
 logger = logging.getLogger(__name__)
+
+
+DOUBAO_STAGE_ID = "DOU-03-factual-extraction"
+DOUBAO_PROMPT_VERSION = "document-fact-extraction-v2.3-scope-gated"
+DOUBAO_TEMPLATE_VERSION = "atomic-fact-candidate-v2"
+_TIME_REQUIRED_ROLES = {"decision", "progress", "plan", "commitment"}
+_PERSON_REQUIRED_ROLES = {"quote", "commitment"}
 
 
 # ─── Prompt 模板 (顾源源 5/22 信息商 + 通识规则) ────────────────
@@ -141,6 +154,8 @@ SYSTEM_INSTRUCTION = """你是一个为益语智库数据中心抽取客户事�
       "evidence_text": "<原文摘录 ≤200 字, 不允许改写>",
       "time_anchor": "<事件发生时间 YYYY-MM-DD 或 null>",
       "speaker_person_id": "<人名 (后续会映射 entity_id) 或 null>",
+      "project_reference": "<原文中的项目名称；不是项目事实则为 null>",
+      "project_scope_required": true|false,
       "confidence": 0.0-1.0,
       "reasoning_steps": [
         "段落 X 说 Y",
@@ -158,6 +173,8 @@ SYSTEM_INSTRUCTION = """你是一个为益语智库数据中心抽取客户事�
 - ❌ 不要在 JSON 外加解释
 - ❌ 不要抽通用陈述 ("公益事业很重要" / "我们要做更好的事")
 - ❌ 不要瞎填 time_anchor (没有就 null)
+- 计划 / 进展 / 决策 / 承诺没有业务发生时间时仍返回 null；服务器会将其转为待澄清，绝不猜时间
+- 原话 / 承诺必须带 speaker_person_id；项目事实必须带 project_reference
 - ❌ 不要超过 evidence_text 200 字 (截断 + ... 即可)
 """
 
@@ -179,6 +196,8 @@ EXTRACTION_RESPONSE_SCHEMA: dict[str, object] = {
                     "evidence_text": {"type": "string"},
                     "time_anchor": {"type": ["string", "null"]},
                     "speaker_person_id": {"type": ["string", "null"]},
+                    "project_reference": {"type": ["string", "null"]},
+                    "project_scope_required": {"type": "boolean"},
                     "confidence": {"type": "number"},
                     "reasoning_steps": {
                         "type": "array",
@@ -214,6 +233,9 @@ class ExtractionResult:
     extraction_summary: str
     errors: list[str] = field(default_factory=list)
     trace_ids: list[str] = field(default_factory=list)
+    fact_ids: list[str] = field(default_factory=list)
+    facts_deferred_clarification: int = 0
+    scope_quality: dict[str, Any] = field(default_factory=dict)
 
 
 # ─── DB / AI service 协议 ─────────────────────────────────────
@@ -252,10 +274,25 @@ class DocumentLLMExtractor:
         ai_service: object | None,
         ingest_pipeline: IngestPipeline | None = None,
         reasoning_trace_store: ReasoningTraceStore | None = None,
+        background_work_dispatcher: object | None = None,
     ):
         self._db = db
         self._ai_service = ai_service
-        self._pipeline = ingest_pipeline or IngestPipeline(db)
+        if ingest_pipeline is not None:
+            self._pipeline = ingest_pipeline
+        elif ai_service is None:
+            self._pipeline = IngestPipeline(db)
+        elif background_work_dispatcher is None:
+            raise RuntimeError(
+                "DocumentLLMExtractor with AI requires an app-owned "
+                "background work dispatcher"
+            )
+        else:
+            self._pipeline = IngestPipeline(
+                db,
+                ai_service,
+                background_work_dispatcher=background_work_dispatcher,
+            )
         self._trace_store = reasoning_trace_store or ReasoningTraceStore(db)
 
     def extract_from_document(
@@ -265,17 +302,36 @@ class DocumentLLMExtractor:
         ai_session_id: str,
         actor_id: str = "system_extractor",
         client_id_override: str | None = None,
+        authoritative_source_registry_id: str | None = None,
+        authoritative_source_lifecycle_version: int | None = None,
+        authoritative_source_content_hash: str | None = None,
+        authority_write_guard: Callable[[], None] | None = None,
     ) -> ExtractionResult:
         """从指定 v2_document 抽取事实, 全程走数据中心统一通道"""
+        started_monotonic = time.perf_counter()
         doc_row = self._db.fetchone(
             """
-            SELECT id, client_id, file_name, kind, markdown_content,
-                   imported_at, content_domain
+            SELECT id, client_id, document_id, file_name, kind, markdown_content,
+                   imported_at, content_domain, content_hash
             FROM v2_documents WHERE id = ?
             """,
             (v2_document_id,),
         )
         if not doc_row:
+            try_record_doubao_stage_run(
+                self._db,
+                stage_id=DOUBAO_STAGE_ID,
+                prompt_version=DOUBAO_PROMPT_VERSION,
+                template_version=DOUBAO_TEMPLATE_VERSION,
+                ai_service=self._ai_service,
+                input_sources=[{"source_type": "v2_document", "source_id": v2_document_id}],
+                quality_gate_status="refused",
+                quality_gate={"document_found": False},
+                status="refused",
+                error_code="document_not_found",
+                error_message="v2 document not found",
+                started_monotonic=started_monotonic,
+            )
             return ExtractionResult(
                 v2_document_id=v2_document_id, facts_written=0,
                 facts_skipped_duplicate=0, facts_skipped_general=0,
@@ -284,13 +340,71 @@ class DocumentLLMExtractor:
                 errors=[f"v2_document {v2_document_id} not found"],
             )
 
-        client_id = client_id_override or str(doc_row["client_id"])
+        document_client_id = str(doc_row["client_id"] or "")
+        if client_id_override and str(client_id_override) != document_client_id:
+            try_record_doubao_stage_run(
+                self._db,
+                stage_id=DOUBAO_STAGE_ID,
+                prompt_version=DOUBAO_PROMPT_VERSION,
+                template_version=DOUBAO_TEMPLATE_VERSION,
+                ai_service=self._ai_service,
+                client_id=document_client_id,
+                input_sources=[{"source_type": "v2_document", "source_id": v2_document_id}],
+                quality_gate_status="refused",
+                quality_gate={"client_scope_match": False},
+                status="refused",
+                error_code="client_scope_mismatch",
+                error_message="document does not belong to requested client",
+                started_monotonic=started_monotonic,
+            )
+            return ExtractionResult(
+                v2_document_id=v2_document_id, facts_written=0,
+                facts_skipped_duplicate=0, facts_skipped_general=0,
+                facts_failed=0, update_relations={}, layer_coverage={},
+                extraction_summary="client scope mismatch",
+                errors=["v2_document does not belong to the requested client"],
+            )
+        client_id = document_client_id
         file_name = str(doc_row["file_name"] or "")
         doc_kind = str(doc_row["kind"] or "")
         markdown = str(doc_row["markdown_content"] or "")
         imported_at = str(doc_row["imported_at"] or "")
+        document_id = str(doc_row["document_id"] or "")
+        document_content_hash = str(doc_row["content_hash"] or "")
+        source_content_hash = str(
+            authoritative_source_content_hash or document_content_hash
+        ).strip()
+        source_version = str(
+            authoritative_source_lifecycle_version or source_content_hash
+        ).strip()
+        input_sources = [
+            {
+                "source_type": "authoritative_document",
+                "source_id": str(
+                    authoritative_source_registry_id or document_id or v2_document_id
+                ),
+                "source_version": source_version,
+                "lifecycle_version": authoritative_source_lifecycle_version,
+                "content_hash": source_content_hash,
+            }
+        ]
 
         if not markdown.strip():
+            try_record_doubao_stage_run(
+                self._db,
+                stage_id=DOUBAO_STAGE_ID,
+                prompt_version=DOUBAO_PROMPT_VERSION,
+                template_version=DOUBAO_TEMPLATE_VERSION,
+                ai_service=self._ai_service,
+                client_id=client_id,
+                input_sources=input_sources,
+                quality_gate_status="refused",
+                quality_gate={"markdown_present": False, "source_version_present": bool(source_version)},
+                status="refused",
+                error_code="empty_markdown",
+                error_message="markdown content is empty",
+                started_monotonic=started_monotonic,
+            )
             return ExtractionResult(
                 v2_document_id=v2_document_id, facts_written=0,
                 facts_skipped_duplicate=0, facts_skipped_general=0,
@@ -326,6 +440,12 @@ class DocumentLLMExtractor:
         errors: list[str] = []
 
         for batch_idx, batch_text in enumerate(batches):
+            # The model call below is deliberately outside a write transaction.
+            # Re-check the frozen source/lease at every network boundary so a
+            # long document cannot continue spending time after its authority
+            # was revoked or its worker claim was replaced.
+            if authority_write_guard is not None:
+                authority_write_guard()
             trace_id = self._trace_store.start(
                 ai_session_id=ai_session_id,
                 output_entity_type="atomic_fact",
@@ -342,6 +462,8 @@ class DocumentLLMExtractor:
                     imported_at=imported_at,
                     roster_hint=roster_hint,
                 )
+                if authority_write_guard is not None:
+                    authority_write_guard()
                 if not payload:
                     self._trace_store.fail(trace_id, error_message="LLM returned empty payload")
                     errors.append(f"batch {batch_idx + 1}: LLM empty payload")
@@ -378,18 +500,121 @@ class DocumentLLMExtractor:
         update_relations: dict[str, int] = {"none": 0, "conflict": 0, "supersedes": 0, "complement": 0}
         layer_coverage: dict[str, int] = {}
         trace_ids: list[str] = []
+        fact_ids: list[str] = []
+        facts_deferred_clarification = 0
+        clarification_counts: dict[str, int] = {
+            "missing_evidence": 0,
+            "missing_person": 0,
+            "missing_project": 0,
+            "ambiguous_project": 0,
+            "missing_time": 0,
+        }
+        project_ids: set[str] = set()
+        person_ids: set[str] = set()
+        time_anchors: set[str] = set()
+        candidate_commitment_count = 0
+
+        # A frozen batch source is one publication unit.  Hold only the short
+        # database-write phase (never the model calls above) in one transaction
+        # so a lease/authority loss cannot leave half of a document's facts
+        # visible. Nested IngestPipeline transactions join this outer one.
+        begin_transaction = getattr(self._db, "begin_transaction", None)
+        commit_transaction = getattr(self._db, "commit_transaction", None)
+        rollback_transaction = getattr(self._db, "rollback_transaction", None)
+        transaction_open = bool(
+            callable(begin_transaction)
+            and callable(commit_transaction)
+            and callable(rollback_transaction)
+        )
+        if transaction_open:
+            begin_transaction("IMMEDIATE")
+            try:
+                if authority_write_guard is not None:
+                    authority_write_guard()
+            except BaseException:
+                rollback_transaction()
+                transaction_open = False
+                raise
 
         for fact in all_facts:
             try:
-                content_role = str(fact.get("content_role") or default_role_for_source(source_type))
+                content_role = str(
+                    fact.get("content_role") or default_role_for_source(source_type)
+                ).strip().lower()
+                layer = str(fact.get("layer") or "").strip().upper()
+                evidence_text = str(fact.get("evidence_text") or "").strip()[:500]
+                speaker_name = str(fact.get("speaker_person_id") or "").strip()
+                person_reference = speaker_name or (
+                    str(fact.get("subject_text") or "").strip()
+                    if layer == "L2"
+                    else ""
+                )
+                time_anchor = str(fact.get("time_anchor") or "").strip()
+                project_reference = str(fact.get("project_reference") or "").strip()
+                project_required = bool(fact.get("project_scope_required")) or bool(
+                    project_reference
+                ) or layer == "L3"
+                person_required = content_role in _PERSON_REQUIRED_ROLES or layer == "L2"
+                time_required = content_role in _TIME_REQUIRED_ROLES or layer == "L4"
+
+                clarification_reason = ""
+                resolved_project_id = _resolve_project_reference(
+                    self._db,
+                    client_id=client_id,
+                    reference=project_reference,
+                )
+                if not project_reference:
+                    inferred_project_id = _resolve_project_reference(
+                        self._db,
+                        client_id=client_id,
+                        reference=str(fact.get("subject_text") or ""),
+                    )
+                    if inferred_project_id:
+                        resolved_project_id = inferred_project_id
+                        project_required = True
+                if not evidence_text:
+                    clarification_reason = "missing_evidence"
+                elif person_required and not person_reference:
+                    clarification_reason = "missing_person"
+                elif time_required and not time_anchor:
+                    clarification_reason = "missing_time"
+                elif project_required and resolved_project_id is None:
+                    clarification_reason = "missing_project"
+                elif resolved_project_id == "__ambiguous__":
+                    clarification_reason = "ambiguous_project"
+
+                if clarification_reason:
+                    facts_deferred_clarification += 1
+                    clarification_counts[clarification_reason] += 1
+                    continue
+
+                if resolved_project_id:
+                    project_ids.add(resolved_project_id)
+                if time_anchor:
+                    time_anchors.add(time_anchor)
+                if content_role == "commitment":
+                    candidate_commitment_count += 1
+
+                if person_reference:
+                    resolved_person_id = _resolve_person_scope(
+                        self._db,
+                        client_id=client_id,
+                        name=person_reference,
+                    )
+                    if person_required and not resolved_person_id:
+                        facts_deferred_clarification += 1
+                        clarification_counts["missing_person"] += 1
+                        continue
+                    if resolved_person_id:
+                        person_ids.add(resolved_person_id)
                 # 通过 IngestPipeline 写入 (含信息商判断 + event_log + ai_episode_log)
                 metadata = IngestMetadata(
                     source_type=source_type,
                     content_role=content_role,
                     actor_type="ai_agent",  # F2.1 是 AI 抽的
                     actor_id=ai_session_id,
-                    speaker_person_id=fact.get("speaker_person_id"),
-                    time_anchor=fact.get("time_anchor"),
+                    speaker_person_id=speaker_name or None,
+                    time_anchor=time_anchor or None,
                     verification_status="unverified",  # AI 抽的默认未验证
                     confidence_source="llm",
                     confidence_score=float(fact.get("confidence") or 0.5),
@@ -402,8 +627,12 @@ class DocumentLLMExtractor:
                     value_text=str(fact.get("value_text") or "").strip()[:1000],
                     metadata=metadata,
                     source_v2_document_id=v2_document_id,
-                    evidence_text=str(fact.get("evidence_text") or "").strip()[:500],
+                    evidence_text=evidence_text,
                     ai_session_id=ai_session_id,
+                    authoritative_source_registry_id=authoritative_source_registry_id,
+                    authoritative_source_lifecycle_version=authoritative_source_lifecycle_version,
+                    authoritative_source_content_hash=authoritative_source_content_hash,
+                    authority_write_guard=authority_write_guard,
                 )
                 if not req.subject_text or not req.attribute or not req.value_text:
                     facts_failed += 1
@@ -411,6 +640,8 @@ class DocumentLLMExtractor:
                     continue
 
                 result = self._pipeline.ingest(req)
+                if result.fact_id:
+                    fact_ids.append(result.fact_id)
                 if result.written:
                     facts_written += 1
                 else:
@@ -418,14 +649,125 @@ class DocumentLLMExtractor:
                 update_relations[result.update_relation] = update_relations.get(result.update_relation, 0) + 1
 
                 # 层覆盖度
-                layer = str(fact.get("layer") or "?")
-                if layer != "?":
+                if layer:
                     layer_coverage[layer] = layer_coverage.get(layer, 0) + 1
 
             except Exception as exc:
                 logger.warning("F2.1 ingest fact failed: %s | fact=%s", exc, fact)
                 facts_failed += 1
                 errors.append(f"ingest failed: {exc}")
+            except BaseException:
+                if transaction_open:
+                    rollback_transaction()
+                    transaction_open = False
+                raise
+
+        quality_gate = {
+            "candidate_count": len(all_facts),
+            "accepted_unverified_count": facts_written + facts_skipped_duplicate,
+            "clarification_needed_count": facts_deferred_clarification,
+            "clarification_counts": clarification_counts,
+            "source_version_present": bool(source_version),
+            "project_scope_count": len(project_ids),
+            "person_scope_count": len(person_ids),
+            "time_scope_count": len(time_anchors),
+            "verification_status": "unverified",
+            "confirmed_fact_count": 0,
+            "candidate_commitment_count": candidate_commitment_count,
+            "business_commitment_write_count": 0,
+            "transactional_receipt": transaction_open,
+        }
+        quality_gate_status = (
+            "failed"
+            if errors or facts_failed or not source_version
+            else "clarification_needed"
+            if facts_deferred_clarification
+            else "passed"
+        )
+        run_status = (
+            "failed"
+            if quality_gate_status == "failed"
+            else "partial"
+            if quality_gate_status == "clarification_needed"
+            else "completed"
+        )
+
+        receipt_kwargs = {
+            "stage_id": DOUBAO_STAGE_ID,
+            "prompt_version": DOUBAO_PROMPT_VERSION,
+            "template_version": DOUBAO_TEMPLATE_VERSION,
+            "ai_service": self._ai_service,
+            "client_id": client_id,
+            "project_ids": project_ids,
+            "person_ids": person_ids,
+            "time_scope": {"anchors": sorted(time_anchors)},
+            "input_sources": input_sources,
+            "output_hash": receipt_content_hash(
+                {
+                    "fact_ids": sorted(fact_ids),
+                    "facts_written": facts_written,
+                    "facts_skipped_duplicate": facts_skipped_duplicate,
+                    "facts_deferred_clarification": facts_deferred_clarification,
+                }
+            ),
+            "quality_gate_status": quality_gate_status,
+            "quality_gate": quality_gate,
+            "write_action": "atomic_fact_candidates",
+            "write_status": (
+                "committed"
+                if not errors and not facts_failed and source_version
+                else "rolled_back"
+            ),
+            "write_receipt": {
+                "fact_ids": sorted(fact_ids),
+                "facts_written": facts_written,
+                "facts_skipped_duplicate": facts_skipped_duplicate,
+                "verification_status": "unverified",
+            },
+            "status": run_status,
+            "error_code": "fact_extraction_failed" if errors or facts_failed else "",
+            "error_message": "; ".join(errors)[:1000],
+            "started_monotonic": started_monotonic,
+        }
+
+        if transaction_open:
+            try:
+                if authority_write_guard is not None:
+                    authority_write_guard()
+                if facts_failed or errors or not source_version:
+                    rollback_transaction()
+                    transaction_open = False
+                    facts_written = 0
+                    facts_skipped_duplicate = 0
+                    fact_ids = []
+                    quality_gate["accepted_unverified_count"] = 0
+                    quality_gate["business_write_rolled_back"] = True
+                    receipt_kwargs["output_hash"] = receipt_content_hash({"fact_ids": []})
+                    receipt_kwargs["write_receipt"] = {
+                        "fact_ids": [],
+                        "facts_written": 0,
+                        "facts_skipped_duplicate": 0,
+                        "verification_status": "unverified",
+                    }
+                    try_record_doubao_stage_run(self._db, **receipt_kwargs)
+                else:
+                    # The candidate facts and their control-plane receipt become
+                    # visible in the same commit.  AI output is still explicitly
+                    # unverified and never published as a confirmed fact or a
+                    # business commitment.
+                    record_doubao_stage_run(self._db, **receipt_kwargs)
+                    commit_transaction()
+                    transaction_open = False
+            except BaseException:
+                if transaction_open:
+                    rollback_transaction()
+                    transaction_open = False
+                raise
+        else:
+            # Non-Database adapters cannot offer the atomic publication contract.
+            # Keep an observational receipt, but quality evidence marks this path
+            # non-transactional so architecture acceptance remains NO-GO.
+            try_record_doubao_stage_run(self._db, **receipt_kwargs)
 
         return ExtractionResult(
             v2_document_id=v2_document_id,
@@ -438,6 +780,9 @@ class DocumentLLMExtractor:
             extraction_summary=" | ".join(summaries),
             errors=errors,
             trace_ids=trace_ids,
+            fact_ids=fact_ids,
+            facts_deferred_clarification=facts_deferred_clarification,
+            scope_quality=quality_gate,
         )
 
     def _call_llm(
@@ -489,6 +834,67 @@ class DocumentLLMExtractor:
 
 
 # ─── 工具函数 ─────────────────────────────────────────────────
+
+
+def _normalise_scope_name(value: Any) -> str:
+    return "".join(str(value or "").split()).casefold()
+
+
+def _resolve_project_reference(
+    db: _DbLike,
+    *,
+    client_id: str,
+    reference: str,
+) -> str | None:
+    """Resolve an exact project name/alias to one stable project_modules.id.
+
+    Fuzzy model guesses are intentionally rejected: cross-project pollution is
+    costlier than deferring one candidate for clarification.
+    """
+
+    wanted = _normalise_scope_name(reference)
+    if not wanted:
+        return None
+    try:
+        rows = db.fetchall(
+            "SELECT id, name, alias FROM project_modules WHERE client_id = ?",
+            (client_id,),
+        )
+    except Exception:
+        return None
+    matched = {
+        str(row["id"])
+        for row in rows
+        if wanted
+        in {
+            _normalise_scope_name(row["name"]),
+            _normalise_scope_name(row["alias"]),
+        }
+    }
+    if len(matched) == 1:
+        return next(iter(matched))
+    if len(matched) > 1:
+        return "__ambiguous__"
+    return None
+
+
+def _resolve_person_scope(
+    db: _DbLike,
+    *,
+    client_id: str,
+    name: str,
+) -> str | None:
+    """Resolve/create the existing canonical person entity inside publication tx."""
+
+    conn = getattr(db, "conn", None)
+    if conn is None or not str(name or "").strip():
+        return None
+    try:
+        from app.services.person_resolver import resolve_person_name
+
+        return resolve_person_name(conn, client_id=client_id, name=name)
+    except Exception:
+        return None
 
 
 def _map_kind_to_source_type(doc_kind: str, file_name: str) -> str:
@@ -546,5 +952,11 @@ def _split_to_batches(text: str, batch_chars: int) -> list[str]:
 def get_document_llm_extractor(
     db: _DbLike,
     ai_service: object | None,
+    *,
+    background_work_dispatcher: object | None = None,
 ) -> DocumentLLMExtractor:
-    return DocumentLLMExtractor(db, ai_service)
+    return DocumentLLMExtractor(
+        db,
+        ai_service,
+        background_work_dispatcher=background_work_dispatcher,
+    )

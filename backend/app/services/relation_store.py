@@ -65,6 +65,30 @@ def insert_triple(
     """插入一条三元组。重复键不抛错——业务上允许同 subject/predicate/object
     多次出现（每次都是新证据）。"""
     timestamp = now or _now_iso()
+    existing = conn.execute(
+        """
+        SELECT id FROM relationship_triples
+         WHERE client_id=? AND subject_entity_id=? AND predicate=?
+           AND COALESCE(object_entity_id, '')=COALESCE(?, '')
+           AND object_text=?
+           AND COALESCE(source_v2_chunk_id, '')=COALESCE(?, '')
+           AND COALESCE(source_v2_document_id, '')=COALESCE(?, '')
+           AND evidence_text=?
+         LIMIT 1
+        """,
+        (
+            client_id,
+            subject_entity_id,
+            predicate,
+            object_entity_id,
+            object_text,
+            source_v2_chunk_id,
+            source_v2_document_id,
+            evidence_text,
+        ),
+    ).fetchone()
+    if existing is not None:
+        return str(existing["id"])
     triple_id = str(uuid.uuid4())
     conn.execute(
         """
@@ -152,7 +176,25 @@ def list_triples(
 ) -> tuple[list[dict[str, object]], int]:
     """按 client + 可选 subject / object / predicate 查三元组。"""
     # 注：JOIN 后 client_id 在 entities 表里也有，必须用 rt. 前缀显式定位
-    where = ["rt.client_id = ?"]
+    where = [
+        "rt.client_id = ?",
+        """EXISTS (
+            SELECT 1
+              FROM v2_documents vd
+              JOIN documents d
+                ON d.id=vd.document_id AND d.client_id=vd.client_id
+              JOIN knowledge_documents kd
+                ON kd.document_id=d.id AND kd.client_id=d.client_id
+             WHERE vd.id=rt.source_v2_document_id
+               AND vd.client_id=rt.client_id
+               AND d.lifecycle_status='active' AND d.is_searchable=1
+               AND COALESCE(d.content_search_eligible, 0)=1
+               AND vd.lifecycle_status='active' AND vd.is_searchable=1
+               AND COALESCE(vd.content_search_eligible, 0)=1
+               AND vd.parse_status IN ('ready','partial_ready')
+               AND kd.lifecycle_status='current'
+        )""",
+    ]
     params: list[object] = [client_id]
     if subject_entity_id:
         where.append("rt.subject_entity_id = ?")

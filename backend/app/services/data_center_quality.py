@@ -4,6 +4,11 @@ import re
 from typing import Iterable
 
 from app.models import AnswerMaterialRecord, AnswerPlanRecord, AnswerQualityReportRecord, EvidenceItem
+from app.services.grounded_answer_truth import (
+    is_strict_source_grounding_prompt,
+    unsupported_explicit_years,
+)
+from app.services.workspace_chat_multipass import enforce_incomplete_coverage_answer
 
 _INTERNAL_MARKERS = (
     "RouteDecision",
@@ -87,6 +92,7 @@ def validate_answer_quality(
     answer_plan: AnswerPlanRecord,
     evidence: list[EvidenceItem],
     answer_material: AnswerMaterialRecord,
+    incomplete_coverage: bool = False,
 ) -> dict[str, object]:
     cleaned = str(content or "").strip()
     normalized = re.sub(r"\s+", "", cleaned)
@@ -114,6 +120,15 @@ def validate_answer_quality(
             and "未形成" not in normalized
         )
     )
+    unsupported_source_assertions = (
+        unsupported_explicit_years(answer=cleaned, evidence=evidence)
+        if is_strict_source_grounding_prompt(prompt)
+        else []
+    )
+    _, false_complete_coverage_claim = enforce_incomplete_coverage_answer(
+        cleaned,
+        incomplete_coverage=incomplete_coverage,
+    )
     missing_raw_evidence = False
     off_topic = False
     fact_slot_hit = True
@@ -121,9 +136,15 @@ def validate_answer_quality(
 
     grade = "pass"
     reason = "quality_pass"
-    if leaked or candidate_as_official or official_boundary_violation:
+    if false_complete_coverage_claim:
+        grade = "fail"
+        reason = "false_complete_coverage_claim"
+    elif leaked or candidate_as_official or official_boundary_violation:
         grade = "fail"
         reason = "official_boundary_violation" if official_boundary_violation else "leak_or_boundary_violation"
+    elif unsupported_source_assertions:
+        grade = "fail"
+        reason = "unsupported_source_assertion"
 
     report = AnswerQualityReportRecord(
         hasDirectAnswer=has_direct_answer,
@@ -139,4 +160,13 @@ def validate_answer_quality(
         grade=grade,  # type: ignore[arg-type]
         reason=reason,
     )
-    return report.model_dump(mode="json")
+    payload = report.model_dump(mode="json")
+    payload.update(
+        {
+            "sourceGroundingChecked": is_strict_source_grounding_prompt(prompt),
+            "unsupportedSourceAssertions": unsupported_source_assertions,
+            "incompleteCoverage": incomplete_coverage,
+            "falseCompleteCoverageClaim": false_complete_coverage_claim,
+        }
+    )
+    return payload

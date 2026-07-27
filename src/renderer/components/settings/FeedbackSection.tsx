@@ -11,6 +11,7 @@ import {
 import type { DesktopAppInfo } from '../../../shared/types';
 import {
   listSoftwareFeedback,
+  retrySoftwareFeedback,
   submitSoftwareFeedback,
   type SoftwareFeedbackItem,
   type SoftwareFeedbackSeverity,
@@ -90,6 +91,7 @@ export function FeedbackSection({ desktopAppInfo }: FeedbackSectionProps): React
   const [feedbackLoading, setFeedbackLoading] = useState(false);
   const [feedbackError, setFeedbackError] = useState('');
   const [centralError, setCentralError] = useState('');
+  const [retryingOutboxId, setRetryingOutboxId] = useState('');
 
   const versionLabel = desktopAppInfo?.appVersion ?? '未知';
   const platformLabel = desktopAppInfo ? `${desktopAppInfo.platform} · ${desktopAppInfo.arch}` : '未知';
@@ -149,6 +151,25 @@ export function FeedbackSection({ desktopAppInfo }: FeedbackSectionProps): React
     setScreenshot(file);
   };
 
+  const handleRetry = async (item: SoftwareFeedbackItem) => {
+    const localOutboxId = item.localOutboxId || '';
+    if (!localOutboxId || retryingOutboxId) return;
+    setRetryingOutboxId(localOutboxId);
+    setFeedbackError('');
+    try {
+      const response = await retrySoftwareFeedback(localOutboxId);
+      setFeedbackItems((previous) => previous.map((candidate) => (
+        (candidate.localOutboxId || candidate.id) === localOutboxId
+          ? response.record
+          : candidate
+      )));
+    } catch (error) {
+      setFeedbackError(error instanceof Error ? error.message : '反馈重试失败');
+    } finally {
+      setRetryingOutboxId('');
+    }
+  };
+
   const handleSubmit = async () => {
     const cleanTitle = title.trim();
     if (!cleanTitle || submitState === 'submitting') return;
@@ -167,8 +188,18 @@ export function FeedbackSection({ desktopAppInfo }: FeedbackSectionProps): React
         screenshot,
       });
       setSubmitState(response.queued ? 'queued' : 'submitted');
+      setFeedbackItems((previous) => {
+        const recordKey = response.record.localFeedbackId
+          || response.record.localOutboxId
+          || response.record.id;
+        return [
+          response.record,
+          ...previous.filter((item) => (
+            (item.localFeedbackId || item.localOutboxId || item.id) !== recordKey
+          )),
+        ];
+      });
       setListOpen(true);
-      await loadFeedback();
     } catch (error) {
       const message = error instanceof Error ? error.message : '反馈提交失败';
       setSubmitError(message);
@@ -379,7 +410,19 @@ export function FeedbackSection({ desktopAppInfo }: FeedbackSectionProps): React
                       </p>
                     ) : null}
                     {item.queued && item.lastError ? (
-                      <p className="mt-2 text-[11px] text-amber-600">上次提交未成功，联网后会自动重试。</p>
+                      <div className="mt-2 flex items-center justify-between gap-3">
+                        <p className="text-[11px] text-amber-600">上次提交未成功，联网后会自动重试。</p>
+                        {item.localOutboxId ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetry(item)}
+                            disabled={Boolean(retryingOutboxId)}
+                            className="shrink-0 rounded-md border border-amber-200 px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+                          >
+                            {retryingOutboxId === item.localOutboxId ? '重试中…' : '立即重试'}
+                          </button>
+                        ) : null}
+                      </div>
                     ) : null}
                   </li>
                 );

@@ -1,3 +1,25 @@
+"""业务数据进入“数据高速公路”的统一写入口。
+
+架构定位：这里承接任务、会议、周复盘、事件线和受控外部信源，把一次业务变化
+同时登记为可追溯的进入事件、规范文档和记忆事实。它不是另一套业务真值：任务、
+会议等原业务表仍负责自身状态；本模块负责把已成立的业务事实送入可检索、可引用、
+可撤销的公共主线。
+
+维护时必须守住四条边界：
+1. 人物、项目、时间、组织和沙箱来自原业务对象或冻结版本，不能用名称猜测；
+2. 私人内容不能因为生成了文档或记忆投影而自动变成组织共享内容；
+3. 同一来源版本允许幂等重放，但不同业务来源即使正文相同也不能合并身份；
+4. 本模块返回的 ``ready`` 只表示本地文档、事实和快照已经写入，不代表向量、远端同步
+   或服务器 ``active/queryable`` 结算已经完成。前台只有拿到结算 ``completed`` 回执并经
+   统一权威重新签发可查询凭证后，才可以宣称“资料已可检索、可引用”。
+
+遗留边界：同步队列入队失败目前只写日志，不会把本地 ``ready`` 改成失败；部分旧调用
+还可能带入 ``unknown`` 来源编号。这两种情况都不能被新功能当作全链成功，退出条件是
+所有生成型写入迁入持久结算回执，并拒绝没有稳定来源编号的新命令。
+
+长期导航见 ``docs/益语智库数据库高速公路-中文维护导航.md``。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +34,7 @@ from uuid import uuid4
 
 from app.db import Database, from_json, to_json
 from app.services.data_center_access import normalize_department_ids
+from app.services.data_center_schema import require_data_center_foundation_schema
 from app.services.knowledge_v2 import upsert_canonical_text_document
 from app.services.memory_foundation import (
     record_meeting_publish_writeback,
@@ -31,6 +54,7 @@ SUPPORTED_SOURCE_TYPES = {
     "task_note",
     "task_attachment",
     "meeting",
+    "mobile_recording_text",
     "weekly_review",
     "weekly_review_entry",
     "event_line_manual_update",
@@ -73,6 +97,12 @@ TEXT_DOC_CONFIG: dict[str, dict[str, str]] = {
         "origin_type": "meeting",
         "visible_category": "会议纪要",
         "secondary_category": "用户会议输入",
+    },
+    "mobile_recording_text": {
+        "canonical_kind": "mobile_recording_doc",
+        "origin_type": "mobile_recording_text",
+        "visible_category": "录音文字资料",
+        "secondary_category": "用户移动端输入",
     },
     "weekly_review": {
         "canonical_kind": "review_doc",
@@ -639,7 +669,7 @@ def _upsert_ingest_event(
     document_id: str | None,
     error_message: str = "",
 ) -> str:
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     now = _now_iso()
     event_id = _new_id("dcing")
     sandbox_id = _resolve_payload_sandbox_id(db, payload, document_id=document_id)
@@ -748,6 +778,18 @@ def _write_memory_facts(
             scopes.append(("client", payload.clientId))
         if payload.eventLineId:
             scopes.append(("event_line", payload.eventLineId))
+        if payload.sourceType == "weekly_review" and payload.sourceId:
+            # A weekly review may span several clients.  Keep its shared
+            # organization/sandbox projection on the review authority itself;
+            # never invent or choose an arbitrary client merely to get a
+            # document receipt.
+            resolved_sandbox_id = _resolve_payload_sandbox_id(
+                db,
+                payload,
+                document_id=document_id,
+            )
+            organization_scope_id = payload.organizationId or f"sandbox:{resolved_sandbox_id}"
+            scopes.append(("organization", organization_scope_id))
 
     written = 0
     seen: set[tuple[str, str]] = set()
@@ -950,7 +992,7 @@ def _mark_documents_for_source_entity(
         """,
         (lifecycle_status, now, superseded_by_event_id, source_entity_type, source_entity_id),
     )
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     db.execute(
         """
         UPDATE data_center_ingest_events
@@ -989,7 +1031,7 @@ def mark_ingested_source_inactive(
     task_id: str | None = None,
     lifecycle_status: str = "inactive",
 ) -> None:
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     lifecycle_status = _text(lifecycle_status) or "inactive"
     now = _now_iso()
     event_filters: list[str] = []
@@ -1165,7 +1207,7 @@ def _result_is_orphan_client_skip(result: dict[str, Any] | None) -> bool:
 
 
 def _orphan_ingest_event_rows(db: Database, *, limit: int | None = None) -> list[Any]:
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     limit_clause = ""
     params: tuple[Any, ...] = ()
     if limit is not None:
@@ -1246,7 +1288,7 @@ def build_orphan_client_ingest_repair_report(
     apply: bool = False,
     sample_limit: int = 20,
 ) -> dict[str, Any]:
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     sample_limit = max(1, min(int(sample_limit or 20), 200))
     orphan_task_rows = db.fetchall(
         """
@@ -1352,7 +1394,7 @@ def ingest_user_input(
             or "unknown"
         )
 
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     if _task_id_is_private(db, _payload_private_task_id(loaded)):
         return {
             "ingestEventId": None,
@@ -1575,7 +1617,7 @@ def ingest_external_observation(
 
 
 def purge_private_task_ingest_events(db: Database) -> int:
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     task_rows = db.fetchall(
         """
         SELECT id
@@ -1855,16 +1897,33 @@ def _render_meeting_body(db: Database, meeting_id: str, row: Any) -> str:
     return "\n".join(part for part in parts if _normalize_body(part).split("：", 1)[-1])
 
 
-def ingest_meeting_by_id(db: Database, data_dir: Path | str, meeting_id: str) -> dict[str, Any] | None:
+def ingest_meeting_by_id(
+    db: Database,
+    data_dir: Path | str,
+    meeting_id: str,
+    *,
+    strict_writeback: bool = False,
+) -> dict[str, Any] | None:
     row = db.fetchone("SELECT * FROM meetings WHERE id = ?", (meeting_id,))
     if not row:
         return None
+    workspace_scope = db.fetchone(
+        """
+        SELECT c.sandbox_id, COALESCE(s.organization_id, '') AS organization_id
+        FROM clients c
+        LEFT JOIN sandboxes s ON s.id = c.sandbox_id
+        WHERE c.id = ?
+        """,
+        (_text(_row_get(row, "client_id")),),
+    )
+    sandbox_id = _text(_row_get(workspace_scope, "sandbox_id"))
+    organization_id = _text(_row_get(workspace_scope, "organization_id"))
     payload = {
         "sourceType": "meeting",
         "sourceId": meeting_id,
         "title": _text(_row_get(row, "title")) or "会议记录",
         "bodyText": _render_meeting_body(db, meeting_id, row),
-        "organizationId": _text(_row_get(row, "organization_id")) or None,
+        "organizationId": organization_id or None,
         "ownerUserId": _text(_row_get(row, "owner_id") or _row_get(row, "created_by")) or None,
         "sourceEntityType": "meeting",
         "sourceEntityId": meeting_id,
@@ -1894,12 +1953,16 @@ def ingest_meeting_by_id(db: Database, data_dir: Path | str, meeting_id: str) ->
         if payload["clientId"]:
             record_meeting_publish_writeback(
                 db,
+                sandbox_id=sandbox_id,
+                organization_id=organization_id,
                 client_id=_text(payload["clientId"]),
                 meeting_id=meeting_id,
                 meeting_title=_text(payload["title"]),
                 event_line_ids=event_line_ids,
             )
-    except Exception as exc:  # pragma: no cover - compatibility writeback should not block ingest
+    except Exception as exc:
+        if strict_writeback:
+            raise
         logger.warning("legacy meeting writeback failed after DataCenterIngest: %s", exc)
     return result
 
@@ -1954,12 +2017,48 @@ def _ingest_weekly_review_entry(db: Database, data_dir: Path | str, row: Any) ->
     department_id = _text(snapshot.get("departmentId")) or _text(_row_get(task, "primary_department_id") if task else "") or _text(_row_get(task, "resolved_department_id") if task else "")
     owner_user_id = _text(snapshot.get("ownerId")) or _text(_row_get(task, "owner_id") if task else "") or _text(_row_get(row, "user_id"))
     title = _text(snapshot.get("title")) or _text(_row_get(task, "title") if task else "") or f"任务 {task_id} 复盘"
+    review_scope = db.fetchone(
+        """
+        SELECT COALESCE(sandbox_id, '') AS sandbox_id,
+               COALESCE(organization_id, '') AS organization_id
+          FROM weekly_reviews
+         WHERE id=?
+         LIMIT 1
+        """,
+        (_text(_row_get(row, "review_id")),),
+    )
+    if review_scope is None or task is None or not task_id:
+        raise RuntimeError("weekly_review_entry_authority_missing")
+    sandbox_id = _text(_row_get(review_scope, "sandbox_id"))
+    organization_id = _text(_row_get(review_scope, "organization_id"))
+    if not sandbox_id:
+        raise RuntimeError("weekly_review_entry_sandbox_missing")
+    if _text(_row_get(task, "sandbox_id")) != sandbox_id:
+        raise RuntimeError("weekly_review_entry_task_sandbox_mismatch")
+    if _text(_row_get(task, "organization_id")) != organization_id:
+        raise RuntimeError("weekly_review_entry_task_organization_mismatch")
+    entry_organization_id = _text(_row_get(row, "organization_id"))
+    if entry_organization_id != organization_id:
+        raise RuntimeError("weekly_review_entry_scope_mismatch")
+
+    # Snapshot identities were frozen when the review version was created.
+    # They may be absent for old rows, but when present they cannot disagree
+    # with the authoritative task links at settlement time.
+    authoritative_client_id = _text(_row_get(task, "resolved_client_id"))
+    authoritative_event_line_id = _text(_row_get(task, "event_line_id"))
+    snapshot_client_id = _text(snapshot.get("clientId"))
+    snapshot_event_line_id = _text(snapshot.get("eventLineId"))
+    if snapshot_client_id and snapshot_client_id != authoritative_client_id:
+        raise RuntimeError("weekly_review_entry_client_snapshot_mismatch")
+    if snapshot_event_line_id and snapshot_event_line_id != authoritative_event_line_id:
+        raise RuntimeError("weekly_review_entry_event_line_snapshot_mismatch")
     payload = {
         "sourceType": "weekly_review_entry",
         "sourceId": _text(_row_get(row, "id")) or f"{_text(_row_get(row, 'review_id'))}:{task_id}",
         "title": f"{title} 复盘",
         "bodyText": _render_weekly_entry_body(row, snapshot),
-        "organizationId": _text(_row_get(row, "organization_id")) or _text(_row_get(task, "organization_id") if task else "") or None,
+        "sandboxId": sandbox_id,
+        "organizationId": organization_id or None,
         "departmentId": department_id or None,
         "departmentIds": [department_id] if department_id else [],
         "ownerUserId": owner_user_id or None,
@@ -1983,81 +2082,270 @@ def _ingest_weekly_review_entry(db: Database, data_dir: Path | str, row: Any) ->
     return ingest_user_input(db, data_dir, payload)
 
 
+def _ingest_frozen_weekly_review_entry(
+    db: Database,
+    data_dir: Path | str,
+    *,
+    review_id: str,
+    review_version_id: str,
+    sandbox_id: str,
+    organization_id: str,
+    review_owner_user_id: str,
+    entry: dict[str, Any],
+) -> dict[str, Any] | None:
+    task_id = _text(entry.get("taskId"))
+    snapshot = entry.get("taskSnapshot")
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    if not task_id:
+        raise RuntimeError("weekly_review_entry_task_missing")
+    task = _task_row(db, task_id)
+    if task is None:
+        raise RuntimeError("weekly_review_entry_task_authority_missing")
+    if _text(_row_get(task, "sandbox_id")) != sandbox_id:
+        raise RuntimeError("weekly_review_entry_task_sandbox_mismatch")
+    if _text(_row_get(task, "organization_id")) != organization_id:
+        raise RuntimeError("weekly_review_entry_task_organization_mismatch")
+    frozen_task_sandbox = _text(entry.get("taskSandboxId"))
+    frozen_task_org = _text(entry.get("taskOrganizationId"))
+    if "taskSandboxId" in entry and frozen_task_sandbox != sandbox_id:
+        raise RuntimeError("weekly_review_entry_frozen_sandbox_mismatch")
+    if "taskOrganizationId" in entry and frozen_task_org != organization_id:
+        raise RuntimeError("weekly_review_entry_frozen_organization_mismatch")
+
+    content_domain = _text(entry.get("contentDomain")) or "work"
+    if content_domain.lower() in PRIVATE_CONTENT_DOMAINS or _task_row_is_private(task):
+        return None
+    client_id = _text(snapshot.get("clientId")) or _text(_row_get(task, "resolved_client_id"))
+    event_line_id = _text(snapshot.get("eventLineId")) or _text(_row_get(task, "event_line_id"))
+    if client_id:
+        # clients 的现行权威边界只有 sandbox_id；组织归属由已在上方核验过的
+        # task.organization_id 提供。不要在未冻结 Task Domain Contract 前偷偷给
+        # clients 增列，也不要把一个合法客户随意复制成组织专属副本。
+        client_scope = db.fetchone(
+            "SELECT COALESCE(sandbox_id, '') AS sandbox_id FROM clients WHERE id=?",
+            (client_id,),
+        )
+        if (
+            client_scope is None
+            or _text(_row_get(client_scope, "sandbox_id")) != sandbox_id
+        ):
+            raise RuntimeError("weekly_review_entry_client_scope_mismatch")
+    if event_line_id:
+        event_scope = db.fetchone(
+            "SELECT COALESCE(sandbox_id, '') AS sandbox_id, COALESCE(organization_id, '') AS organization_id FROM event_lines WHERE id=?",
+            (event_line_id,),
+        )
+        if (
+            event_scope is None
+            or _text(_row_get(event_scope, "sandbox_id")) != sandbox_id
+            or _text(_row_get(event_scope, "organization_id")) != organization_id
+        ):
+            raise RuntimeError("weekly_review_entry_event_line_scope_mismatch")
+
+    entry_id = _text(entry.get("entryId"))
+    if not entry_id:
+        current_entry = db.fetchone(
+            "SELECT id FROM weekly_review_task_entries WHERE review_id=? AND task_id=?",
+            (review_id, task_id),
+        )
+        entry_id = _text(_row_get(current_entry, "id")) or f"{review_id}:{task_id}"
+    structured_note = entry.get("structuredNote")
+    if not isinstance(structured_note, dict):
+        structured_note = {}
+    body_row = {
+        "note": _text(entry.get("note")),
+        "structured_note_json": json.dumps(structured_note, ensure_ascii=False),
+    }
+    department_id = _text(snapshot.get("departmentId")) or _text(
+        _row_get(task, "primary_department_id") or _row_get(task, "resolved_department_id")
+    )
+    # 条目正文最终属于任务，但本次发布动作属于正式提交周复盘的人。
+    # 旧数据可能没有任务 owner；此时必须回退到不可变版本上的提交者，不能
+    # 留空后再让读取层猜测 actor，也不能伪造一个通用 system 用户。
+    owner_user_id = (
+        _text(snapshot.get("ownerId"))
+        or _text(_row_get(task, "owner_id"))
+        or _text(entry.get("userId"))
+        or review_owner_user_id
+    )
+    title = _text(snapshot.get("title")) or _text(_row_get(task, "title")) or f"任务 {task_id} 复盘"
+    return ingest_user_input(
+        db,
+        data_dir,
+        {
+            "sourceType": "weekly_review_entry",
+            "sourceId": entry_id,
+            "title": f"{title} 复盘",
+            "bodyText": _render_weekly_entry_body(body_row, snapshot),
+            "sandboxId": sandbox_id,
+            "organizationId": organization_id or None,
+            "departmentId": department_id or None,
+            "departmentIds": [department_id] if department_id else [],
+            "ownerUserId": owner_user_id or None,
+            "sourceEntityType": "weekly_review_entry",
+            "sourceEntityId": entry_id,
+            "clientId": client_id or None,
+            "eventLineId": event_line_id or None,
+            "taskId": task_id,
+            "weekLabel": _text(entry.get("weekLabel")) or None,
+            "contentDomain": "work",
+            "visibilityScope": "project_public",
+            "sourceVersion": review_version_id,
+            "metadata": {
+                "reviewId": review_id,
+                "reviewVersionId": review_version_id,
+                "userId": _text(entry.get("userId")),
+                "organizationId": organization_id,
+                "departmentIds": [department_id] if department_id else [],
+                "taskSnapshot": snapshot,
+            },
+        },
+    )
+
+
 def ingest_weekly_review_by_id(
     db: Database,
     data_dir: Path | str,
     review_id: str,
     *,
     include_entries: bool = True,
+    include_legacy_writeback: bool = True,
+    review_version_id: str | None = None,
 ) -> dict[str, Any] | None:
     row = db.fetchone("SELECT * FROM weekly_reviews WHERE id = ?", (review_id,))
     if not row:
         return None
+    requested_version_id = _text(review_version_id)
+    if requested_version_id:
+        version_row = db.fetchone(
+            "SELECT * FROM weekly_review_versions WHERE id=? AND review_id=?",
+            (requested_version_id, review_id),
+        )
+    else:
+        version_row = db.fetchone(
+            """
+            SELECT *
+              FROM weekly_review_versions
+             WHERE review_id=?
+             ORDER BY revision DESC
+             LIMIT 1
+            """,
+            (review_id,),
+        )
+    if version_row is None:
+        raise RuntimeError("weekly_review_version_authority_missing")
+    source_version_id = _text(_row_get(version_row, "id"))
+    sandbox_id = _text(_row_get(version_row, "sandbox_id"))
+    organization_id = _text(_row_get(version_row, "organization_id"))
+    if (
+        sandbox_id != _text(_row_get(row, "sandbox_id"))
+        or organization_id != _text(_row_get(row, "organization_id"))
+    ):
+        raise RuntimeError("weekly_review_version_scope_mismatch")
+    source_snapshot = from_json(_text(_row_get(version_row, "source_snapshot_json")), {})
+    if not isinstance(source_snapshot, dict):
+        raise RuntimeError("weekly_review_version_snapshot_invalid")
+    review_snapshot = source_snapshot.get("review")
+    if not isinstance(review_snapshot, dict):
+        raise RuntimeError("weekly_review_version_snapshot_invalid")
+    version_entries = source_snapshot.get("taskEntries")
+    if not isinstance(version_entries, list):
+        version_entries = []
+    week_label = _text(review_snapshot.get("weekLabel")) or _text(_row_get(version_row, "week_label"))
+    owner_user_id = _text(_row_get(version_row, "user_id"))
+    frozen_review_row = {
+        "summary": _text(review_snapshot.get("summary")),
+        "work_progress": "",
+        "work_blocker": "",
+        "work_direction": "",
+        "next_week_focus": "",
+        "support_needed": "",
+        "work_free_note": _text(review_snapshot.get("workFreeNote")),
+        "personal_growth_note": _text(review_snapshot.get("personalGrowthNote")),
+        "personal_private_note": _text(review_snapshot.get("personalPrivateNote")),
+    }
     result = ingest_user_input(
         db,
         data_dir,
         {
             "sourceType": "weekly_review",
             "sourceId": review_id,
-            "title": f"{_text(_row_get(row, 'week_label'))} 周复盘",
-            "bodyText": _render_weekly_review_body(row),
-            "sandboxId": _text(_row_get(row, "sandbox_id")) or None,
-            "organizationId": _text(_row_get(row, "organization_id")) or None,
-            "ownerUserId": _text(_row_get(row, "user_id") or _row_get(row, "operator_id")) or None,
+            "title": f"{week_label} 周复盘",
+            "bodyText": _render_weekly_review_body(frozen_review_row),
+            "sandboxId": sandbox_id or None,
+            "organizationId": organization_id or None,
+            "ownerUserId": owner_user_id or None,
             "sourceEntityType": "weekly_review",
             "sourceEntityId": review_id,
-            "weekLabel": _text(_row_get(row, "week_label")) or None,
+            "weekLabel": week_label or None,
             "contentDomain": "work",
             "visibilityScope": "company",
-            "sourceVersion": _text(_row_get(row, "updated_at")),
+            "sourceVersion": source_version_id,
             "metadata": {
-                "organizationId": _text(_row_get(row, "organization_id")),
-                "sandboxId": _text(_row_get(row, "sandbox_id")),
-                "operatorId": _text(_row_get(row, "operator_id")),
-                "userId": _text(_row_get(row, "user_id")),
+                "organizationId": organization_id,
+                "sandboxId": sandbox_id,
+                "userId": owner_user_id,
+                "reviewVersionId": source_version_id,
             },
         },
     )
-    private_body = _render_private_weekly_review_body(row)
+    private_result: dict[str, Any] | None = None
+    private_body = _render_private_weekly_review_body(frozen_review_row)
     if private_body:
-        ingest_user_input(
+        private_result = ingest_user_input(
             db,
             data_dir,
             {
                 "sourceType": "weekly_review",
                 "sourceId": f"{review_id}:personal_private",
-                "title": f"{_text(_row_get(row, 'week_label'))} 个人复盘",
+                "title": f"{week_label} 个人复盘",
                 "bodyText": private_body,
-                "sandboxId": _text(_row_get(row, "sandbox_id")) or None,
-                "organizationId": _text(_row_get(row, "organization_id")) or None,
-                "ownerUserId": _text(_row_get(row, "user_id") or _row_get(row, "operator_id")) or None,
+                "sandboxId": sandbox_id or None,
+                "organizationId": organization_id or None,
+                "ownerUserId": owner_user_id or None,
                 "sourceEntityType": "weekly_review",
                 "sourceEntityId": f"{review_id}:personal_private",
-                "weekLabel": _text(_row_get(row, "week_label")) or None,
+                "weekLabel": week_label or None,
                 "contentDomain": "personal",
                 "visibilityScope": "self",
-                "sourceVersion": _text(_row_get(row, "updated_at")),
+                "sourceVersion": source_version_id,
                 "metadata": {
-                    "organizationId": _text(_row_get(row, "organization_id")),
-                    "sandboxId": _text(_row_get(row, "sandbox_id")),
-                    "operatorId": _text(_row_get(row, "operator_id")),
-                    "userId": _text(_row_get(row, "user_id")),
-                    "personalPrivateNote": bool(_text(_row_get(row, "personal_private_note"))),
+                    "organizationId": organization_id,
+                    "sandboxId": sandbox_id,
+                    "userId": owner_user_id,
+                    "reviewVersionId": source_version_id,
+                    "personalPrivateNote": bool(_text(review_snapshot.get("personalPrivateNote"))),
                 },
             },
         )
+    entry_results: list[dict[str, Any]] = []
     if include_entries:
-        rows = db.fetchall(
-            "SELECT * FROM weekly_review_task_entries WHERE review_id = ? ORDER BY updated_at ASC",
-            (review_id,),
-        )
-        for entry in rows:
-            _ingest_weekly_review_entry(db, data_dir, entry)
-    try:
-        record_weekly_review_writeback(db, review_id=review_id)
-    except Exception as exc:  # pragma: no cover - compatibility writeback should not block ingest
-        logger.warning("legacy weekly review writeback failed after DataCenterIngest: %s", exc)
-    return result
+        for entry in version_entries:
+            if not isinstance(entry, dict):
+                raise RuntimeError("weekly_review_version_entry_invalid")
+            entry_result = _ingest_frozen_weekly_review_entry(
+                db,
+                data_dir,
+                review_id=review_id,
+                review_version_id=source_version_id,
+                sandbox_id=sandbox_id,
+                organization_id=organization_id,
+                review_owner_user_id=owner_user_id,
+                entry=entry,
+            )
+            if isinstance(entry_result, dict):
+                entry_results.append(entry_result)
+    if include_legacy_writeback:
+        try:
+            record_weekly_review_writeback(db, review_id=review_id)
+        except Exception as exc:  # pragma: no cover - compatibility writeback should not block ingest
+            logger.warning("legacy weekly review writeback failed after DataCenterIngest: %s", exc)
+    return {
+        **result,
+        "privateResult": private_result,
+        "entryResults": entry_results,
+    }
 
 
 def backfill_weekly_review_ingest(
@@ -2154,7 +2442,7 @@ def backfill_data_center_ingest(
     source_types: list[str] | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
-    ensure_data_center_ingest_schema(db)
+    require_data_center_foundation_schema(db)
     selected = source_types or [
         "task",
         "task_note",

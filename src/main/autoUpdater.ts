@@ -439,6 +439,10 @@ function broadcast(payload: UpdateEventPayload): void {
 }
 
 function shouldEnable(): boolean {
+  if (process.env.YIYU_LAB_MODE === '1') {
+    console.log('[autoUpdater] skipped: isolated lifecycle lab mode');
+    return false;
+  }
   if (!app.isPackaged) {
     console.log('[autoUpdater] skipped: not packaged (dev mode)');
     return false;
@@ -489,17 +493,18 @@ export function setupAutoUpdater(mainWindow: BrowserWindow): void {
   if (setupDone) return;
   setupDone = true;
 
-  if (!shouldEnable()) return;
-
-  loadUpdateCheckState();
-  mainWindow.on('focus', () => {
-    if (!automaticUpdateCheckDue()) return;
-    void runAutomaticUpdateCheck().catch((err) => console.warn('[autoUpdater] focus check failed:', err));
-  });
+  const updaterEnabled = shouldEnable();
+  if (updaterEnabled) {
+    loadUpdateCheckState();
+    mainWindow.on('focus', () => {
+      if (!automaticUpdateCheckDue()) return;
+      void runAutomaticUpdateCheck().catch((err) => console.warn('[autoUpdater] focus check failed:', err));
+    });
+  }
 
   ipcMain.handle('yiyu-workbench:update.check', async () => {
-    if (!shouldEnable()) {
-      return { ok: false, reason: 'updater disabled in this environment' };
+    if (!updaterEnabled) {
+      return { ok: false, reason: '当前为开发或隔离实验环境，已停用自动更新。' };
     }
     try {
       broadcast({ kind: 'checking' });
@@ -514,6 +519,7 @@ export function setupAutoUpdater(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle('yiyu-workbench:update.currentReleaseMetadata', async () => {
+    if (!updaterEnabled) return null;
     try {
       return await fetchCurrentReleaseMetadata();
     } catch (err) {
@@ -523,8 +529,8 @@ export function setupAutoUpdater(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle('yiyu-workbench:update.installOfficialPush', async () => {
-    if (!shouldEnable()) {
-      return { ok: false, reason: 'updater disabled in this environment' };
+    if (!updaterEnabled) {
+      return { ok: false, reason: '当前为开发或隔离实验环境，已停用自动更新。' };
     }
     try {
       const officialPush = await checkOfficialPush({ broadcastResult: true, throwOnError: true }) || lastOfficialPush;
@@ -550,6 +556,8 @@ export function setupAutoUpdater(mainWindow: BrowserWindow): void {
       return { ok: false, reason: message };
     }
   });
+
+  if (!updaterEnabled) return;
 
   setTimeout(() => {
     void runAutomaticUpdateCheck().catch((err) => console.warn('[autoUpdater] initial website check failed:', err));

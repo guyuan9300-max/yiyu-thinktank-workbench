@@ -15,6 +15,7 @@ from .types import Commitment
 
 
 _OPEN_STATUSES = ("pending", "in_progress", "blocked")
+_UNCONFIRMED_PORTRAIT_SOURCE = "ai_inferred"
 
 
 # ── DB 协议 + Adapter ─────────────────────────────────────────────
@@ -82,7 +83,10 @@ class CommitmentRepository:
         if not commitment_id:
             return None
         row = self._db.fetchone(
-            "SELECT * FROM commitments WHERE id = ?", (commitment_id,)
+            "SELECT * FROM commitments WHERE id = ? "
+            "AND status != 'candidate' "
+            "AND LOWER(TRIM(COALESCE(source_type, ''))) != ?",
+            (commitment_id, _UNCONFIRMED_PORTRAIT_SOURCE),
         )
         return _row_to_commitment(row) if row else None
 
@@ -92,14 +96,17 @@ class CommitmentRepository:
         if only_open:
             rows = self._db.fetchall(
                 "SELECT * FROM commitments WHERE client_id = ? AND status IN (?, ?, ?) "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ? "
                 "ORDER BY deadline ASC NULLS LAST, created_at DESC",
-                (client_id, *_OPEN_STATUSES),
+                (client_id, *_OPEN_STATUSES, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
         else:
             rows = self._db.fetchall(
                 "SELECT * FROM commitments WHERE client_id = ? "
+                "AND status != 'candidate' "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ? "
                 "ORDER BY deadline ASC NULLS LAST, created_at DESC",
-                (client_id,),
+                (client_id, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
         return [_row_to_commitment(r) for r in rows]
 
@@ -110,16 +117,18 @@ class CommitmentRepository:
                 "SELECT * FROM commitments "
                 "WHERE deadline IS NOT NULL AND deadline < ? "
                 "AND status IN (?, ?, ?) AND client_id = ? "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ? "
                 "ORDER BY deadline ASC",
-                (now_iso, *_OPEN_STATUSES, client_id),
+                (now_iso, *_OPEN_STATUSES, client_id, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
         else:
             rows = self._db.fetchall(
                 "SELECT * FROM commitments "
                 "WHERE deadline IS NOT NULL AND deadline < ? "
                 "AND status IN (?, ?, ?) "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ? "
                 "ORDER BY deadline ASC",
-                (now_iso, *_OPEN_STATUSES),
+                (now_iso, *_OPEN_STATUSES, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
         return [_row_to_commitment(r) for r in rows]
 
@@ -130,14 +139,17 @@ class CommitmentRepository:
         if only_open:
             rows = self._db.fetchall(
                 "SELECT * FROM commitments WHERE committer = ? AND status IN (?, ?, ?) "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ? "
                 "ORDER BY deadline ASC NULLS LAST",
-                (committer, *_OPEN_STATUSES),
+                (committer, *_OPEN_STATUSES, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
         else:
             rows = self._db.fetchall(
                 "SELECT * FROM commitments WHERE committer = ? "
+                "AND status != 'candidate' "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ? "
                 "ORDER BY deadline ASC NULLS LAST",
-                (committer,),
+                (committer, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
         return [_row_to_commitment(r) for r in rows]
 
@@ -153,8 +165,9 @@ class CommitmentRepository:
         if not client_id:
             return []
         rows = self._db.fetchall(
-            "SELECT * FROM commitments WHERE client_id = ? AND status = 'pending'",
-            (client_id,),
+            "SELECT * FROM commitments WHERE client_id = ? AND status = 'pending' "
+            "AND LOWER(TRIM(COALESCE(source_type, ''))) != ?",
+            (client_id, _UNCONFIRMED_PORTRAIT_SOURCE),
         )
         return [_row_to_commitment(r) for r in rows]
 
@@ -167,13 +180,14 @@ class CommitmentRepository:
         rows = self._db.fetchall(
             """
             SELECT * FROM commitments
-            WHERE client_id = ?
+            WHERE client_id = ? AND status != 'candidate'
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != ?
             ORDER BY
                 CASE status WHEN 'pending' THEN 0 WHEN 'fulfilled' THEN 1 ELSE 2 END,
                 COALESCE(deadline, '9999') ASC,
                 updated_at DESC
             """,
-            (client_id,),
+            (client_id, _UNCONFIRMED_PORTRAIT_SOURCE),
         )
         return [_row_to_commitment(r) for r in rows]
 
@@ -186,12 +200,13 @@ class CommitmentRepository:
         rows = self._db.fetchall(
             """
             SELECT * FROM commitments
-            WHERE client_id = ? AND status != 'cancelled'
+            WHERE client_id = ? AND status NOT IN ('cancelled', 'candidate')
+              AND LOWER(TRIM(COALESCE(source_type, ''))) != ?
             ORDER BY
                 CASE status WHEN 'overdue' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
                 deadline
             """,
-            (client_id,),
+            (client_id, _UNCONFIRMED_PORTRAIT_SOURCE),
         )
         return [_row_to_commitment(r) for r in rows]
 
@@ -201,13 +216,16 @@ class CommitmentRepository:
         self, commitment_id: str, *, fulfilled_at: str, updated_at: str,
     ) -> bool:
         """标记承诺已完成"""
-        if not commitment_id:
+        # 先经与普通读取相同的资格门；否则 SQL 虽然没有更新候选记录，
+        # Database.execute 仍不会返回受影响行数，调用方会误以为操作成功。
+        if not commitment_id or self.get_by_id(commitment_id) is None:
             return False
         try:
             self._db.execute(
                 "UPDATE commitments SET status = 'fulfilled', fulfilled_at = ?, updated_at = ? "
-                "WHERE id = ? AND status NOT IN ('fulfilled', 'cancelled')",
-                (fulfilled_at, updated_at, commitment_id),
+                "WHERE id = ? AND status NOT IN ('fulfilled', 'cancelled', 'candidate') "
+                "AND LOWER(TRIM(COALESCE(source_type, ''))) != ?",
+                (fulfilled_at, updated_at, commitment_id, _UNCONFIRMED_PORTRAIT_SOURCE),
             )
             return True
         except Exception:

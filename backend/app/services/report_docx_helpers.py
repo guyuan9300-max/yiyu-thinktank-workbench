@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import platform
 
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
@@ -15,7 +16,25 @@ from docx.shared import Cm, Pt, RGBColor
 from docx.oxml import OxmlElement
 
 # ============ 设计 token ============
-FONT_CN = "微软雅黑"
+
+
+def preferred_docx_cjk_font(system_name: str | None = None) -> str:
+    """Return a CJK font that is present on the target desktop platform.
+
+    Reports are rendered on the user's machine before they are exported.
+    Hard-coding ``微软雅黑`` made macOS/LibreOffice replace every Chinese
+    glyph with tofu boxes.  Use the platform's standard CJK sans font while
+    keeping the rest of the document portable through Word's normal fallback.
+    """
+    normalized = (system_name or platform.system()).strip().lower()
+    if normalized == "darwin":
+        return "Hiragino Sans GB"
+    if normalized == "windows":
+        return "Microsoft YaHei"
+    return "Noto Sans CJK SC"
+
+
+FONT_CN = preferred_docx_cjk_font()
 FONT_EN = "Arial"
 COLOR_BRAND = RGBColor(0x2E, 0x75, 0xB6)  # 益语蓝
 COLOR_TEXT = RGBColor(0x33, 0x33, 0x33)
@@ -28,7 +47,7 @@ COLOR_BORDER = "CCCCCC"
 # ============ 工具函数 ============
 
 def set_run_font(run, size=11, bold=False, color=COLOR_TEXT, italic=False):
-    """设置 Run 的字体属性，中英文都用微软雅黑/Arial。"""
+    """设置 Run 的字体属性；中文使用当前平台可渲染的 CJK 字体。"""
     run.font.size = Pt(size)
     run.font.bold = bold
     run.font.italic = italic

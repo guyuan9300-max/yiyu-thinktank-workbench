@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from app.main import create_app, now_iso
+from tests.verified_workspace import bind_verified_organization_identity
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -24,7 +25,15 @@ def _create_workspace(client: TestClient, name: str) -> str:
         },
     )
     assert response.status_code == 200, response.text
-    return str(response.json()["activeSandboxId"])
+    sandbox_id = str(response.json()["activeSandboxId"])
+    bind_verified_organization_identity(
+        client,
+        sandbox_id,
+        organization_id=f"org_{name}",
+        user_id=f"user_{name}",
+        online=False,
+    )
+    return sandbox_id
 
 
 def _activate_workspace(client: TestClient, sandbox_id: str) -> None:
@@ -198,6 +207,98 @@ def test_smart_import_direct_ids_fail_closed_after_workspace_switch(
             "documents": db.scalar("SELECT COUNT(*) FROM documents"),
             "entities": db.scalar("SELECT COUNT(*) FROM entities"),
         }
+
+
+def test_smart_import_direct_ids_fail_closed_after_same_sandbox_identity_switch(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    with _make_client(tmp_path) as client:
+        workspace_name = "smart-import-same-sandbox-owner"
+        sandbox_id = _create_workspace(client, workspace_name)
+        client_id = _create_client_record(client, "智能导入同沙箱客户")
+        session_id = _create_session(client, client_id)
+        staged_file = _upload_file(client, session_id)
+        file_id = str(staged_file["id"])
+        chunk_id = _add_chunk(client, session_id, [file_id])
+        state = client.app.state.app_state
+        before = {
+            "session": dict(state.db.fetchone(
+                "SELECT * FROM import_story_sessions WHERE id=?", (session_id,)
+            )),
+            "file": dict(state.db.fetchone(
+                "SELECT * FROM import_staged_files WHERE id=?", (file_id,)
+            )),
+            "chunk": dict(state.db.fetchone(
+                "SELECT * FROM import_story_chunks WHERE id=?", (chunk_id,)
+            )),
+        }
+        downstream_calls: list[str] = []
+
+        def _unexpected(name: str):
+            def _raise(*_args, **_kwargs):
+                downstream_calls.append(name)
+                raise AssertionError(f"unauthorized downstream call: {name}")
+
+            return _raise
+
+        monkeypatch.setattr(state.ai, "_qwen_generate", _unexpected("ai"))
+        monkeypatch.setattr("app.services.smart_file_import.commit_session", _unexpected("commit"))
+        monkeypatch.setattr("app.services.smart_file_import.upload_staged_file", _unexpected("upload"))
+        monkeypatch.setattr("app.services.agent_governance.check_idempotency", _unexpected("idempotency"))
+        monkeypatch.setattr("app.services.agent_governance.log_agent_run_start", _unexpected("audit"))
+
+        bind_verified_organization_identity(
+            client,
+            sandbox_id,
+            organization_id=f"org_{workspace_name}",
+            user_id="user_smart_import_intruder",
+            online=False,
+        )
+        requests = (
+            client.get(f"/api/v1/smart-import/sessions/{session_id}"),
+            client.patch(f"/api/v1/smart-import/sessions/{session_id}", json={"title": "intruder"}),
+            client.delete(f"/api/v1/smart-import/sessions/{session_id}"),
+            client.post(
+                f"/api/v1/smart-import/sessions/{session_id}/files",
+                files={"file": ("intruder.txt", b"intruder", "text/plain")},
+            ),
+            client.delete(f"/api/v1/smart-import/files/{file_id}"),
+            client.patch(
+                f"/api/v1/smart-import/files/{file_id}/assign",
+                json={"chunkId": chunk_id},
+            ),
+            client.post(
+                f"/api/v1/smart-import/sessions/{session_id}/chunks",
+                json={"rawText": "intruder", "fileIds": [file_id], "autoParse": False},
+            ),
+            client.patch(
+                f"/api/v1/smart-import/chunks/{chunk_id}",
+                json={"rawText": "intruder", "autoParse": True},
+            ),
+            client.delete(f"/api/v1/smart-import/chunks/{chunk_id}"),
+            client.post(f"/api/v1/smart-import/chunks/{chunk_id}/parse"),
+            client.patch(
+                f"/api/v1/smart-import/chunks/{chunk_id}/parsed",
+                json={"parsed": {"entities": [{"name": "intruder"}]}},
+            ),
+            client.get(f"/api/v1/smart-import/sessions/{session_id}/preview"),
+            client.post(
+                f"/api/v1/smart-import/sessions/{session_id}/commit",
+                headers={"Idempotency-Key": "same-sandbox-intruder"},
+            ),
+        )
+        assert all(response.status_code == 404 for response in requests)
+        assert downstream_calls == []
+        assert before["session"] == dict(state.db.fetchone(
+            "SELECT * FROM import_story_sessions WHERE id=?", (session_id,)
+        ))
+        assert before["file"] == dict(state.db.fetchone(
+            "SELECT * FROM import_staged_files WHERE id=?", (file_id,)
+        ))
+        assert before["chunk"] == dict(state.db.fetchone(
+            "SELECT * FROM import_story_chunks WHERE id=?", (chunk_id,)
+        ))
 
 
 def test_smart_import_same_scope_routes_remain_usable(tmp_path: Path, monkeypatch) -> None:
@@ -399,7 +500,9 @@ def test_legacy_smart_import_scope_backfills_only_from_valid_parent_client(tmp_p
         assert bound is not None and bound["sandbox_id"] == sandbox_id
         assert unbound is not None and unbound["sandbox_id"] == ""
         assert invalid_parent is not None and invalid_parent["sandbox_id"] == ""
-        assert client.get("/api/v1/smart-import/sessions/legacy_bound_session").status_code == 200
+        # Legacy rows with no verified narrator remain quarantined even when a
+        # parent client supplied enough evidence to recover the sandbox.
+        assert client.get("/api/v1/smart-import/sessions/legacy_bound_session").status_code == 404
         assert client.get("/api/v1/smart-import/sessions/legacy_unbound_session").status_code == 404
         assert (
             client.get("/api/v1/smart-import/sessions/legacy_invalid_parent_session").status_code

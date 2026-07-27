@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # Retrieval stages used by knowledge search / evidence pipelines.
@@ -76,7 +76,14 @@ LearningRecommendationStatus = Literal["active", "accepted", "dismissed"]
 GrowthContributionTag = Literal["knowledge_asset", "critical_resolution", "collaboration_enablement", "risk_alignment", "mechanism_building"]
 GrowthValidationState = Literal["candidate", "observed", "validated", "institutionalized"]
 BadgeState = Literal["locked", "progress", "ready", "lit", "mastered"]
-MemoryScopeType = Literal["client", "person", "product", "event_line", "task"]
+MemoryScopeType = Literal[
+    "client",
+    "person",
+    "product",
+    "event_line",
+    "task",
+    "organization",
+]
 ClarificationStatus = Literal["pending", "answered", "dismissed"]
 AnalysisScopeType = Literal["client", "event_line", "meeting", "task", "module", "flow"]
 AnalysisJobType = Literal["asset_ingest", "evidence_extract", "customer_compare", "meeting_enhance", "dna_refresh", "strategy_pack"]
@@ -87,7 +94,17 @@ AnalysisLane = Literal["light_extractor", "local_deep", "cloud_final"]
 AnalysisOriginType = Literal["projection", "analysis", "human_override"]
 AnalysisAuthorityLevel = Literal["fallback", "candidate", "approved"]
 AnalysisQualityTier = Literal["legacy", "normalized", "reviewed"]
-AnalysisIntentProfile = Literal["task_ai", "weekly_review", "meeting_enhance", "client_overview", "strategic_cockpit", "dna_summary"]
+AnalysisIntentProfile = Literal[
+    "task_ai",
+    "weekly_review",
+    "meeting_enhance",
+    "client_overview",
+    "strategic_cockpit",
+    "dna_summary",
+    "event_line_progress",
+    "module_focus",
+    "flow_execution",
+]
 AnalysisStaleReason = Literal[
     "superseded_by_newer_judgment",
     "source_snapshot_changed",
@@ -284,6 +301,19 @@ class HealthResponse(BaseModel):
     startedAt: str
     featureFlags: list[str] = Field(default_factory=list)
     dataDir: str
+    # Lab-only server identity.  These values come from the immutable binding
+    # re-verified by the backend; a listening port or caller-provided header is
+    # never authority.  Production health responses keep them null.
+    labExperimentId: str | None = None
+    labRunNamespace: str | None = None
+    labRuntimeRunId: str | None = None
+    labRuntimeBindingSha256: str | None = None
+    labServerPid: int | None = None
+    labSpawnGenerationId: str | None = None
+    labProofChallenge: str | None = None
+    labProcessProof: str | None = None
+    labBackendPort: int | None = None
+    labFeatureSetSha256: str | None = None
     stats: dict[str, int]
     ai: HealthAiState
     aiProfiles: dict[str, HealthAiState] = Field(default_factory=dict)
@@ -1152,6 +1182,8 @@ class ImportRecord(BaseModel):
     mode: Literal["folder", "file"]
     status: Literal["queued", "processing", "completed", "failed", "scanned"]
     importedCount: int
+    # 排队只是一次尝试，不能冒充已经提交、有效且可查询的成功入库。
+    queuedCount: int = 0
     skippedCount: int
     # 迭代 2 F1+F2：拆分跳过原因
     duplicateCount: int = 0   # 内容重复（同 path 同 hash）
@@ -1217,7 +1249,17 @@ class KnowledgeStatusRecord(BaseModel):
     embeddingDimension: int | None = None
     embeddingSignature: str | None = None
     activeVectorCollection: str | None = None
-    vectorIndexStatus: Literal["ready", "stale", "building", "failed"] | None = None
+    vectorIndexStatus: Literal[
+        "queued",
+        "building",
+        "switching",
+        "ready",
+        "ready_empty",
+        "degraded",
+        "stale",
+        "failed_retryable",
+        "failed",
+    ] | None = None
     routerEnabled: bool | None = None
     routerModel: str | None = None
     rerankEnabled: bool | None = None
@@ -1304,6 +1346,15 @@ class EvidenceItem(BaseModel):
     excerpt: str
     sourceType: str
     documentId: str | None = None
+    # 下列三个编号是不同实体，禁止用历史字段名或编号前缀相互猜测。
+    knowledgeDocumentId: str | None = None
+    v2DocumentId: str | None = None
+    # 精确绑定 v2_chunks.id；展示编号和摘录文本都不能替代这个稳定编号。
+    chunkId: str | None = None
+    # 非文档证据使用独立的业务实体身份槽。它们不能复用 documentId，也不能由
+    # 前端按名称或编号前缀推断；只有服务端权威适配器可以填充这两个字段。
+    sourceEntityType: Literal["meeting", "task", "event_line", "judgment_version"] | None = None
+    sourceEntityId: str | None = None
     documentFamilyId: str | None = None
     canonicalKind: str | None = None
     originType: str | None = None
@@ -1500,7 +1551,10 @@ class ChatMessageRecord(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     createdAt: str
-    status: Literal["success", "loading"]
+    status: Literal["success", "loading", "failed"]
+    # 工作台合包可以只返回会话导航所需摘要；前端据此不得用空默认值
+    # 覆盖已经从线程详情接口加载的完整证据。
+    payloadProjection: Literal["full", "summary"] = "full"
     modelRoute: str | None = None
     llmInvoked: bool = False
     providerUsed: str | None = None
@@ -1533,6 +1587,7 @@ class ChatMessageRecord(BaseModel):
     singleFileOnly: bool = False
     uncertaintyItems: list[dict] = Field(default_factory=list)
     proposedClarifications: list[dict] = Field(default_factory=list)
+    companyBrainProjectionStatus: Literal["available", "unavailable", "none"] = "none"
 
 
 class ChatThread(BaseModel):
@@ -1554,6 +1609,32 @@ class ChatRequest(BaseModel):
     deepThinking: bool = False
     activeSkillId: str | None = None
     creativityMode: CreativityMode = "balanced"
+
+
+class WorkingDocumentRejectedItem(BaseModel):
+    requestedId: str
+    reasonCode: str
+    messageZh: str
+
+
+class WorkingDocumentReceipt(BaseModel):
+    contractVersion: Literal["working-document-receipt-v1"] = "working-document-receipt-v1"
+    decision: Literal["accepted", "rejected"]
+    executionAllowed: bool
+    requestedIds: list[str] = Field(default_factory=list)
+    acceptedIds: list[str] = Field(default_factory=list)
+    rejectedItems: list[WorkingDocumentRejectedItem] = Field(default_factory=list)
+    scopeHash: str = ""
+    authorityHash: str = ""
+    lifecycleVersions: dict[str, int] = Field(default_factory=dict)
+
+
+class WorkingDocumentAuthorizeRequest(BaseModel):
+    """工作资料进入编辑器前的只读服务器重新授权请求。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workingDocumentIds: list[str]
 
 
 class WritingSkillRecord(BaseModel):
@@ -1599,6 +1680,7 @@ class ChatStartResponse(BaseModel):
     analysisRun: "ClientAnalysisRunRecord"
     reusedActiveRun: bool = False
     dedupeReason: Literal["client_active_run"] | None = None
+    workingDocumentReceipt: WorkingDocumentReceipt | None = None
 
 
 class ChatThreadDetailResponse(BaseModel):
@@ -1681,6 +1763,8 @@ class MemoryFact(BaseModel):
 
 class ClarificationRecord(BaseModel):
     id: str
+    sandboxId: str = ""
+    organizationId: str = ""
     scopeType: MemoryScopeType
     scopeId: str
     slotKey: str
@@ -1689,6 +1773,11 @@ class ClarificationRecord(BaseModel):
     answerText: str | None = None
     writeScope: list[str] = Field(default_factory=list)
     resolvedFactIds: list[str] = Field(default_factory=list)
+    producerContext: dict[str, object] = Field(default_factory=dict)
+    writeTargetSchemaVersion: int = 1
+    recordVersion: int = 1
+    createdByUserId: str = ""
+    answeredByUserId: str = ""
     reusable: bool = True
     createdAt: str
     answeredAt: str | None = None
@@ -1757,6 +1846,22 @@ class TaskRecord(BaseModel):
     collaborators: list["TaskCollaboratorRecord"] = Field(default_factory=list)
     collaborationSummary: dict[str, int] = Field(default_factory=dict)
     viewerInboxStatus: CollaboratorInboxStatus | None = None
+    viewerRoles: list[Literal["initiator", "owner", "collaborator", "self_owner"]] = Field(default_factory=list)
+    viewerAssignmentState: Literal["pending", "accepted", "returned", "legacy_unconfirmed"] | None = None
+    viewerSurfaces: "TaskViewerSurfacesRecord" = Field(default_factory=lambda: TaskViewerSurfacesRecord())
+    viewerCapabilities: list[
+        Literal[
+            "readDetail",
+            "accept",
+            "return",
+            "edit",
+            "reassign",
+            "updateProgress",
+            "uploadArtifact",
+            "cancel",
+            "delete",
+        ]
+    ] = Field(default_factory=list)
     orgContext: "TaskOrgContextRecord | None" = None
     projectContext: "TaskProjectContextRecord | None" = None
     memoryHints: list[str] = Field(default_factory=list)
@@ -2009,6 +2114,15 @@ class TaskBoardResponse(BaseModel):
     lists: list[TaskListRecord]
     tags: list[TaskTagRecord]
     commonTags: list[str] = Field(default_factory=list)
+    taskProjectionPolicyVersion: int = 1
+
+
+class TaskViewerSurfacesRecord(BaseModel):
+    inboxInbound: bool = False
+    inboxOutbound: bool = False
+    delegationHistory: bool = False
+    taskList: bool = False
+    calendar: bool = False
 
 
 class TaskCollaboratorRecord(BaseModel):
@@ -2237,6 +2351,8 @@ class ClientDnaModuleRecord(BaseModel):
     updatedAt: str | None = None
     updatedBy: str | None = None
     hasDocument: bool = False
+    authorityStatus: Literal["user_confirmed", "ai_candidate", "empty"] = "empty"
+    consumerWarning: str = ""
 
 
 class ClientDnaGeneratePayload(BaseModel):
@@ -2673,6 +2789,8 @@ class OrgFeishuIntegrationRecord(BaseModel):
     updatedAt: str
     lastValidationStatus: Literal["idle", "success", "failed"] = "idle"
     lastValidationMessage: str | None = None
+    authorizationReady: bool = False
+    authorizationBlockedReason: str | None = None
     recentAudits: list[OrgFeishuIntegrationAuditRecord] = Field(default_factory=list)
 
 
@@ -2854,6 +2972,7 @@ class WeeklyReviewRecord(BaseModel):
 
 class WeeklyReviewTaskSnapshotRecord(BaseModel):
     title: str
+    desc: str = ""
     status: TaskStatus
     startDate: str | None = None
     dueDate: str | None = None
@@ -2947,7 +3066,7 @@ class EventLineRecord(BaseModel):
 class EventLineActivityRecord(BaseModel):
     id: str
     eventLineId: str
-    sourceType: Literal["task_activity", "meeting", "support_request", "review", "attachment", "manual_note", "merge", "document_ingest", "atomic_fact"]
+    sourceType: Literal["task_activity", "meeting", "support_request", "review", "attachment", "manual_note", "merge", "document_ingest", "atomic_fact", "export"]
     sourceId: str
     happenedAt: str
     actorId: str | None = None
@@ -3033,6 +3152,28 @@ class EventLineUpdatePayload(BaseModel):
 
 class EventLineMergePayload(BaseModel):
     sourceIds: list[str] = Field(min_length=1)
+
+
+class EventLineTaskCandidateRecord(BaseModel):
+    id: str
+    title: str
+    description: str = ""
+    clientId: str | None = None
+    clientName: str | None = None
+    eventLineId: str | None = None
+    eventLineName: str | None = None
+    progressStatus: str = "todo"
+    updatedAt: str = ""
+
+
+class EventLineTaskLinkPayload(BaseModel):
+    expectedUpdatedAt: str = Field(min_length=1)
+    allowReassign: bool = False
+
+
+class EventLineMilestoneMutationPayload(BaseModel):
+    isMilestone: bool
+    expectedUpdatedAt: str = Field(min_length=1)
 
 
 class EventLineMergePreviewItemRecord(BaseModel):
@@ -3660,6 +3801,8 @@ class RetrievalTraceRecord(BaseModel):
     softwareMaterialIncluded: bool = False
     workingDocumentIds: list[str] = Field(default_factory=list)
     workingDocumentHitCount: int = 0
+    identityExcludedCount: int = 0
+    identityExclusionReasons: list[str] = Field(default_factory=list)
     fallbackUsed: bool = False
     latencyMs: dict[str, float] = Field(default_factory=dict)
 
@@ -3799,6 +3942,7 @@ class DataCenterRequestRecord(BaseModel):
     shadow: bool = True
     persistDrafts: bool = False
     persistQuality: bool = False
+    sourceScopeMode: Literal["auto", "strict", "augment"] = "auto"
     workingDocumentIds: list[str] = Field(default_factory=list)
 
 
@@ -4336,6 +4480,11 @@ class DataCenterSearchHitRecord(BaseModel):
     excerpt: str
     sourceType: str
     documentId: str | None = None
+    # These are separate authority identities.  The UI must never derive one
+    # from another or treat a search-hit id as a document id.
+    knowledgeDocumentId: str | None = None
+    v2DocumentId: str | None = None
+    chunkId: str | None = None
     path: str | None = None
     originalPath: str | None = None
     managedPath: str | None = None
@@ -4441,6 +4590,7 @@ class DataCenterProposalDraftRecord(BaseModel):
     promotedProposalId: str | None = None
     createdAt: str | None = None
     updatedAt: str | None = None
+    revision: str | None = None
 
 
 class ExternalEvidenceLiteRecord(BaseModel):
@@ -4814,6 +4964,11 @@ class WorkspaceAnswerEvidenceChipRecord(BaseModel):
     excerpt: str = ""
     qualityLabel: Literal["high", "medium", "low", "noise"] = "medium"
     documentId: str | None = None
+    knowledgeDocumentId: str | None = None
+    v2DocumentId: str | None = None
+    chunkId: str | None = None
+    sourceEntityType: Literal["meeting", "task", "event_line", "judgment_version"] | None = None
+    sourceEntityId: str | None = None
     path: str | None = None
 
 
@@ -5038,6 +5193,7 @@ class DataCenterCandidateChainRecord(BaseModel):
     evidenceDecisionTrace: list[EvidenceDecisionTraceRecord] = Field(default_factory=list)
     selectedEvidenceRoles: list[SemanticSourceRole] = Field(default_factory=list)
     unselectedHighPrioritySources: list[dict[str, object]] = Field(default_factory=list)
+    identityConflictDocumentIds: list[str] = Field(default_factory=list)
     sourceReachability: dict[str, object] = Field(default_factory=dict)
     failed: bool = False
     failureReason: str | None = None
@@ -6094,6 +6250,7 @@ class StrategicThoughtReviewRecord(BaseModel):
     judgmentId: str | None = None
     reviewedAt: str | None = None
     reviewedBy: str | None = None
+    revision: str | None = None
 
 
 class StrategicThoughtRecord(BaseModel):
@@ -6156,6 +6313,7 @@ class StrategicThoughtReviewPayload(BaseModel):
     note: str = ""
     taskId: str | None = None
     createJudgment: bool = True
+    revision: str | int | None = None
 
 
 class ManagementSignalCardRecord(BaseModel):
@@ -7556,6 +7714,7 @@ class GrowthExperienceWallItemRecord(BaseModel):
     likeCount: int = 0
     saveCount: int = 0
     currentUserLiked: bool = False
+    currentUserOwned: bool = False
     linkedContexts: list[GrowthContextLinkRecord] = Field(default_factory=list)
     createdAt: str
 
@@ -7601,6 +7760,15 @@ class KnowledgeJobEventRecord(BaseModel):
     message: str
     processedItems: int | None = None
     itemLabel: str | None = None
+    moduleKey: str | None = None
+    moduleTitle: str | None = None
+    outcome: Literal["published", "failed"] | None = None
+    priorVersionRetained: bool | None = None
+    publishedContentHash: str | None = None
+    generationJobId: str | None = None
+    evidenceSnapshotHash: str | None = None
+    errorKind: str | None = None
+    reason: str | None = None
     createdAt: str
 
 
@@ -7609,7 +7777,7 @@ class KnowledgeJobRecord(BaseModel):
     clientId: str
     sandboxId: str | None = None
     jobType: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "canceled"]
     totalItems: int
     processedItems: int
     lastError: str | None = None
@@ -7629,11 +7797,30 @@ class KnowledgeProgressRecord(BaseModel):
 
 
 class KnowledgeSearchHitRecord(BaseModel):
+    documentId: str | None = None
+    knowledgeDocumentId: str | None = None
+    v2DocumentId: str | None = None
+    chunkId: str | None = None
+    documentFamilyId: str | None = None
+    canonicalKind: str | None = None
+    originType: str | None = None
+    originId: str | None = None
+    isSearchable: bool | None = None
     title: str
     excerpt: str
     score: float
+    coverage: float | None = None
     stage: Literal["master_index", "surrogate", "raw_chunk", "state_pool"]
+    drillthroughUsed: bool | None = None
     path: str | None = None
+    originalPath: str | None = None
+    managedPath: str | None = None
+    markdownPath: str | None = None
+    openableKind: Literal["original_file", "machine_markdown", "system_card", "unknown"] | None = None
+    sourceAvailability: Literal["original_available", "machine_readable_only", "invalid_source", "unknown"] | None = None
+    originalAvailable: bool | None = None
+    machineReadableAvailable: bool | None = None
+    openOriginalDisabledReason: str | None = None
     sectionLabel: str | None = None
     matchedTerms: list[str] = Field(default_factory=list)
 
@@ -7680,7 +7867,85 @@ class DocumentReadingPreviewRecord(BaseModel):
     readSummary: str = ""
     keyHeadings: list[str] = Field(default_factory=list)
     availableForChat: bool = False
+    activationState: Literal["committed", "pending", "rejected"] = "pending"
+    activationReason: str | None = None
     failureReason: str | None = None
+
+
+class DocumentAuthorityReceiptRecord(BaseModel):
+    """前台只读功能共同消费的服务器权威回执。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contract: Literal["DQA-AUTHORITY-RECEIPT-v1.1"]
+    receiptId: str
+    generatedAt: str
+    knowledgeCutoff: str
+    purpose: Literal[
+        "original_open",
+        "document_edit",
+        "document_qa",
+        "citation",
+        "candidate_generation",
+        "semantic_search",
+        "external_sync",
+    ]
+    decision: Literal["allow"]
+    reasonCode: Literal["ACTIVE_QUERYABLE"]
+    scopeKind: Literal["organization", "local_isolated"]
+    organizationId: str | None = None
+    sandboxId: str
+    actorId: str
+    clientId: str
+    documentId: str
+    evidenceId: str | None = None
+    answerMessageId: str | None = None
+    citationId: str | None = None
+    v2DocumentId: str
+    knowledgeDocumentId: str
+    versionFamilyId: str
+    versionNumber: int
+    predecessorDocumentId: str | None = None
+    predecessorSourceId: str | None = None
+    sourceId: str
+    lifecycle: Literal["ACTIVE"]
+    lifecycleVersion: int
+    versionState: Literal["CURRENT"]
+    queryable: Literal[True]
+    representation: Literal["original_bytes", "machine_text", "evidence_chunk"]
+    sourceContentSha256: str
+    representationSha256: str
+    sectionCount: int
+    chunkCount: int
+    activationAttemptId: str
+    activationGeneration: int
+    materializationReceiptId: str
+    materializationKind: Literal["canonical", "direct"]
+    semanticReady: bool
+    semanticGeneration: int
+
+
+class AuthorizedContentBodyRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    representation: Literal["original_bytes", "machine_text", "evidence_chunk"]
+    encoding: Literal["base64", "utf8"]
+    mediaType: str
+    fileName: str
+    title: str
+    kind: str
+    revision: str
+    byteLength: int
+    sha256: str
+    body: str
+
+
+class AuthorizedDocumentContentResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    contract: Literal["DQA-AUTHORIZED-CONTENT-v1"]
+    receipt: DocumentAuthorityReceiptRecord
+    content: AuthorizedContentBodyRecord
 
 
 class ClientAnalysisEvidenceSummaryRecord(BaseModel):
@@ -8247,6 +8512,8 @@ class ClarificationCreatePayload(BaseModel):
 
 class ClarificationAnswerPayload(BaseModel):
     answer: str = ""
+    decision: Literal["confirm", "dismiss"] = "confirm"
+    expectedVersion: int | None = Field(default=None, ge=1)
 
 
 class VectorizeAnswerPayload(BaseModel):
@@ -8263,7 +8530,9 @@ class ClientTemplateFillPayload(BaseModel):
 
 
 class ClientTextDocumentPayload(BaseModel):
-    title: str = ""
+    # The inline editor explicitly allows an untitled draft and asks the
+    # backend to derive a stable title from the first meaningful line.
+    title: str | None = None
     content: str
 
 
@@ -8273,6 +8542,7 @@ class ClientTextDocumentResponse(BaseModel):
     title: str
     fileName: str
     path: str
+    revision: str | None = None
 
 
 # P9 / P11：客户工作台 inline 编辑器 AI 助手 action
@@ -8315,6 +8585,7 @@ class DocumentAiActionPayload(BaseModel):
         "extract",
         "translate",
         "style_distilled",
+        "task_format",
         # B 类 · 资料增强（P13b/c 接入）
         "insert_from_materials",
         "rewrite_by_strategy",
@@ -8424,6 +8695,7 @@ class ClientTemplateFillRunRecord(BaseModel):
 class KnowledgeMemoryRecord(BaseModel):
     id: str
     clientId: str
+    documentId: str | None = None
     sourceType: str
     title: str
     folderCategory: str
@@ -8776,6 +9048,7 @@ class ObjectStorageSettingsPayload(BaseModel):
     credentials: dict[str, str] = Field(default_factory=dict)
     extraConfig: dict[str, str] = Field(default_factory=dict)
     enabled: bool = False
+    clearCredentials: bool = False
 
 
 class ObjectStorageTestResult(BaseModel):
@@ -8796,6 +9069,9 @@ class LocalAsrModelStatusResponse(BaseModel):
     downloadBytesDownloaded: int = 0
     downloadBytesTotal: int = 0
     downloadCurrentFile: str = ""
+    downloadCurrentModel: str = ""
+    downloadPendingModels: list[str] = Field(default_factory=list)
+    downloadCompletedModels: list[str] = Field(default_factory=list)
     downloadCompleted: bool = False
     downloadError: str | None = None
     downloadElapsedSeconds: float = 0.0
@@ -8903,6 +9179,47 @@ class RecordingSummarizeMeetingMinutesResponse(BaseModel):
     title: str = ""
     minutesMd: str = ""
     errorMessage: str | None = None
+
+
+class MobileRecordingSegmentPayload(BaseModel):
+    segmentIndex: int = 0
+    startMs: int = 0
+    endMs: int = 0
+    text: str = ""
+    confidence: float | None = None
+    isFinal: bool = True
+
+
+class MobileRecordingTextIngestPayload(BaseModel):
+    """Text-only mobile recording handoff.
+
+    The mobile client has already persisted/transcribed the audio.  The desktop
+    data highway receives only scoped text and derived metadata; no audio path
+    is trusted or copied through this contract.
+    """
+
+    recordingId: str
+    clientId: str | None = None
+    eventLineId: str | None = None
+    taskId: str | None = None
+    meetingId: str | None = None
+    targetType: str | None = None
+    rawTranscript: str = ""
+    cleanTranscript: str = ""
+    summary: dict[str, Any] | None = None
+    segments: list[MobileRecordingSegmentPayload] = Field(default_factory=list)
+    recordedAt: str = ""
+    durationSeconds: float | None = None
+
+
+class MobileRecordingTextIngestResponse(BaseModel):
+    recordingId: str
+    documentId: str | None = None
+    evidenceRefId: str | None = None
+    taskIds: list[str] = Field(default_factory=list)
+    meetingId: str | None = None
+    eventLineActivityId: str | None = None
+    syncStatus: str = "synced"
 
 
 # === P0-②：Ollama 本地 LLM 管理 ===
@@ -9142,6 +9459,14 @@ class IntelligenceItemsResponse(BaseModel):
     total: int = 0
     page: int = 1
     pageSize: int = 10
+    stats: dict[str, int] = Field(
+        default_factory=lambda: {
+            "todayNew": 0,
+            "pending": 0,
+            "following": 0,
+            "converted": 0,
+        }
+    )
 
 
 class IntelligenceRefreshPayload(BaseModel):
@@ -9153,11 +9478,40 @@ class IntelligenceRefreshPayload(BaseModel):
 
 
 class IntelligenceAutoRefreshDuePayload(BaseModel):
-    contentKinds: list[Literal["profile_completion", "timely_intelligence"]] = Field(
-        default_factory=lambda: ["profile_completion", "timely_intelligence"]
+    contentKinds: list[Literal["timely_intelligence"]] = Field(
+        default_factory=lambda: ["timely_intelligence"]
     )
     scopeType: Literal["all", "client"] = "all"
     scopeId: str | None = None
+
+
+class IntelligenceAutoRefreshDueResultItem(BaseModel):
+    scopeType: Literal["client"] = "client"
+    scopeId: str
+    clientId: str
+    name: str
+    contentKind: Literal["timely_intelligence"] = "timely_intelligence"
+    queued: bool
+    receiptStatus: Literal["queued", "running"] | None = None
+    reusedReceipt: bool = False
+    redispatchedReceipt: bool = False
+    queuedJobId: str | None = None
+    requestGeneration: str
+    scopeReceiptHash: str | None = None
+    lastRunAt: str | None = None
+    skippedReason: str | None = None
+    autoDueReason: str | None = None
+
+
+class IntelligenceAutoRefreshDueResult(BaseModel):
+    checkedAt: str
+    workspaceSandboxId: str
+    workspaceOrganizationId: str = ""
+    requestGeneration: str
+    queuedCount: int = 0
+    skippedCount: int = 0
+    results: list[IntelligenceAutoRefreshDueResultItem] = Field(default_factory=list)
+    message: str = ""
 
 
 class IntelligenceRefreshObjectResult(BaseModel):
@@ -9167,7 +9521,7 @@ class IntelligenceRefreshObjectResult(BaseModel):
     projectModuleId: str | None = None
     name: str
     contentKind: IntelligenceContentKind
-    status: Literal["completed", "no_results", "failed"] = "completed"
+    status: Literal["queued", "completed", "no_results", "failed"] = "completed"
     intentCount: int = 0
     diagnosticRunCount: int = 0
     diagnosticSuccessCount: int = 0
@@ -9192,6 +9546,7 @@ class IntelligenceRefreshObjectResult(BaseModel):
 
 class IntelligenceRefreshTotals(BaseModel):
     objectCount: int = 0
+    queuedCount: int = 0
     completedCount: int = 0
     noResultCount: int = 0
     failedCount: int = 0
@@ -9207,7 +9562,7 @@ class IntelligenceRefreshTotals(BaseModel):
 
 
 class IntelligenceRefreshResult(BaseModel):
-    status: Literal["completed", "no_results", "failed", "partial_failed"] = "completed"
+    status: Literal["queued", "completed", "no_results", "failed", "partial_failed"] = "completed"
     contentKind: IntelligenceContentKind
     scopeType: Literal["all", "client", "project_module"] = "all"
     scopeId: str | None = None
@@ -9238,6 +9593,7 @@ class IntelligenceRefreshRunRecord(BaseModel):
 
 class IntelligenceDismissPayload(BaseModel):
     reasonCode: Literal["irrelevant", "inaccurate", "duplicate", "outdated", "low_value"] = "irrelevant"
+    reasonCodes: list[Literal["irrelevant", "inaccurate", "duplicate", "outdated", "low_value"]] = Field(default_factory=list)
     note: str = ""
 
 
@@ -9304,12 +9660,6 @@ class IntelligenceTaskCreateResponse(BaseModel):
     task: TaskRecord
 
 
-class TopicCandidateChatMessageRecord(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str
-    createdAt: str
-
-
 class IntelligenceItemChatResponse(BaseModel):
     itemId: str
     question: str
@@ -9351,11 +9701,6 @@ class IntelligenceFeedbackDiagnosticsResponse(BaseModel):
     events: list[IntelligenceFeedbackEventRecord] = Field(default_factory=list)
 
 
-class TopicCandidateChatPayload(BaseModel):
-    question: str
-    history: list[TopicCandidateChatMessageRecord] = Field(default_factory=list)
-
-
 class TaskAiParsePayload(BaseModel):
     """智能新建任务 — 用户粘贴自然语言文本,由 LLM 抽成结构化任务字段。
 
@@ -9386,6 +9731,7 @@ class TaskAiParseResult(BaseModel):
     desc: str = ""
     dueDate: str | None = None
     dueTime: str | None = None
+    durationMinutes: int | None = None
     priority: Literal["low", "normal", "high"] = "normal"
     clientId: str | None = None
     clientName: str | None = None

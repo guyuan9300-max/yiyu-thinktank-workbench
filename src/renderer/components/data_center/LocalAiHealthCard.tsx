@@ -84,7 +84,7 @@ export function LocalAiHealthCard({
       const detail = result.governor_reason
         ? `${result.status} — ${result.governor_reason}`
         : `${result.status}: 处理 ${result.processed} 成功 / ${result.failed} 失败`;
-      window.setTimeout(() => alert(`本地推理触发：${detail}`), 0);
+      window.setTimeout(() => alert(`后台解析触发：${detail}`), 0);
       await refresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -98,7 +98,7 @@ export function LocalAiHealthCard({
   if (error) {
     return (
       <div className="mt-3 rounded-2xl border border-rose-200 bg-rose-50/70 px-3 py-3">
-        <p className="text-[11px] font-black text-rose-900">本地 AI 加速</p>
+        <p className="text-[11px] font-black text-rose-900">后台解析运行条件</p>
         <p className="mt-1 text-[11px] font-semibold leading-5 text-rose-700">
           状态获取失败：{error}
         </p>
@@ -109,7 +109,7 @@ export function LocalAiHealthCard({
   if (!health) {
     return (
       <div className="mt-3 rounded-2xl border border-slate-200 bg-slate-50/70 px-3 py-3">
-        <p className="text-[11px] font-semibold text-slate-600">加载本地 AI 状态…</p>
+        <p className="text-[11px] font-semibold text-slate-600">加载后台解析状态…</p>
       </div>
     );
   }
@@ -131,7 +131,9 @@ export function LocalAiHealthCard({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="flex items-center gap-2">
-            <p className="text-[11px] font-black text-sky-900">本地 AI 加速</p>
+            <p className="text-[11px] font-black text-sky-900">
+              {health.parse_model_mode === 'local' ? '本地 AI 加速' : '线上解析运行条件'}
+            </p>
             <span
               className={`rounded-full border px-2 py-0.5 text-[10px] font-black ${badge.className}`}
             >
@@ -165,7 +167,11 @@ export function LocalAiHealthCard({
             <span>空闲 {aboutToBeIdle}</span>
             <span>电池 {battery}</span>
             <span>内存 {memoryPressureLabel(health.memory_pressure)}</span>
-            <span>Ollama {health.ollama_reachable ? '✓' : '✗'}</span>
+            <span>
+              Ollama {health.ollama_required
+                ? (health.ollama_reachable ? '✓' : '✗')
+                : '线上模式不需要'}
+            </span>
           </p>
           <p className="mt-1 text-[11px] font-medium leading-5 text-sky-700">
             队列：等待 {queuedCount} · 执行中 {runningCount} · 已完成 {completedCount}

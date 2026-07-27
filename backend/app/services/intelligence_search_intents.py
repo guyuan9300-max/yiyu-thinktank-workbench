@@ -1482,7 +1482,23 @@ def generate_intelligence_search_intents(
     if scope.client_id:
         try:
             from app.services.brand_strategy_extractor import get_brand_strategy_extract
-            extract = get_brand_strategy_extract(db, client_id=scope.client_id)
+            client_scope = db.fetchone(
+                """SELECT c.sandbox_id, COALESCE(s.organization_id, '') AS organization_id
+                     FROM clients c
+                     JOIN sandboxes s ON s.id = c.sandbox_id
+                    WHERE c.id = ?""",
+                (scope.client_id,),
+            )
+            extract = (
+                get_brand_strategy_extract(
+                    db,
+                    client_id=scope.client_id,
+                    sandbox_id=str(client_scope["sandbox_id"] or ""),
+                    organization_id=str(client_scope["organization_id"] or ""),
+                )
+                if client_scope is not None
+                else None
+            )
             if extract and (
                 (extract.get("strategicObjective") or "").strip()
                 or (extract.get("methodology") or "").strip()

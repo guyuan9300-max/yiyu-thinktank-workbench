@@ -123,7 +123,8 @@ def score_action_dependency(db: _DbLike, fact_id: str, client_id: str,
 
     active_commit_rows = db.fetchone(
         """SELECT COUNT(*) c FROM commitments
-           WHERE client_id = ? AND status NOT IN ('done','cancelled')
+           WHERE client_id = ? AND status NOT IN ('done','cancelled','candidate')
+             AND LOWER(TRIM(COALESCE(source_type, ''))) != 'ai_inferred'
              AND content LIKE ?""",
         (client_id, f"%{subject_text}%"),
     )

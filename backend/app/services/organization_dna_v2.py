@@ -31,7 +31,11 @@ _STATUS_ORDER: dict[str, int] = {
     "deprecated": 3,
 }
 _PURPOSE_KIND_MAP: dict[str, list[str]] = {
-    "intro": ["stable_dna", "risk_dna"],
+    # Identity/name extraction must only see durable identity facts.  Risk prose
+    # often contains people or organizations as examples and must not be parsed
+    # as an asserted identity. Public/risk-specific generation keeps its own
+    # explicit risk slice below.
+    "intro": ["stable_dna"],
     "strategy": ["stable_dna", "evolving_dna", "risk_dna"],
     "task_next_action": ["evolving_dna", "gap_dna", "risk_dna"],
     "asset_gap": ["gap_dna", "evolving_dna", "risk_dna"],
@@ -50,6 +54,13 @@ def _future_iso(days: int) -> str:
 
 def _stable_id(module_kind: str, source_type: str, source_id: str, title: str) -> str:
     digest = hashlib.sha1(f"{module_kind}|{source_type}|{source_id}|{title}".encode("utf-8")).hexdigest()[:16]
+    return f"orgdna_{digest}"
+
+
+def _scoped_item_id(sandbox_id: str, organization_id: str, item_id: str) -> str:
+    digest = hashlib.sha1(
+        f"{sandbox_id}|{organization_id}|{item_id}".encode("utf-8")
+    ).hexdigest()[:20]
     return f"orgdna_{digest}"
 
 
@@ -170,16 +181,23 @@ def _row_to_event(row: Any) -> OrganizationDnaRefreshEventRecord:
     )
 
 
-def _row_to_run(db: Database, row: Any, *, include_events: bool = False) -> OrganizationDnaRefreshRunRecord:
+def _row_to_run(
+    db: Database,
+    row: Any,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+    include_events: bool = False,
+) -> OrganizationDnaRefreshRunRecord:
     events: list[OrganizationDnaRefreshEventRecord] = []
     if include_events:
         event_rows = db.fetchall(
             """
             SELECT * FROM organization_dna_refresh_events
-            WHERE run_id = ?
+            WHERE run_id = ? AND sandbox_id = ? AND organization_id = ?
             ORDER BY created_at ASC
             """,
-            (str(row["id"]),),
+            (str(row["id"]), sandbox_id, organization_id),
         )
         events = [_row_to_event(event) for event in event_rows]
     return OrganizationDnaRefreshRunRecord(
@@ -198,15 +216,23 @@ def _row_to_run(db: Database, row: Any, *, include_events: bool = False) -> Orga
     )
 
 
-def _upsert_item(db: Database, item: OrganizationDnaV2ItemRecord) -> None:
+def _upsert_item(
+    db: Database,
+    item: OrganizationDnaV2ItemRecord,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> None:
     db.execute(
         """
         INSERT INTO organization_dna_v2_items(
-            id, module_kind, title, content_markdown, summary, status, evidence_level,
+            id, sandbox_id, organization_id, module_kind, title, content_markdown, summary, status, evidence_level,
             source_type, source_id, source_label, observed_at, source_created_at,
             last_seen_at, valid_until, confidence_score, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+            sandbox_id = excluded.sandbox_id,
+            organization_id = excluded.organization_id,
             module_kind = excluded.module_kind,
             title = excluded.title,
             content_markdown = excluded.content_markdown,
@@ -225,6 +251,8 @@ def _upsert_item(db: Database, item: OrganizationDnaV2ItemRecord) -> None:
         """,
         (
             item.id,
+            sandbox_id,
+            organization_id,
             item.moduleKind,
             item.title,
             item.contentMarkdown,
@@ -245,24 +273,33 @@ def _upsert_item(db: Database, item: OrganizationDnaV2ItemRecord) -> None:
     )
 
 
-def _mark_stale_missing_items(db: Database, seen_ids: set[str], now: str) -> int:
+def _mark_stale_missing_items(
+    db: Database,
+    seen_ids: set[str],
+    now: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> int:
     if not seen_ids:
         db.execute(
             """
             UPDATE organization_dna_v2_items
             SET status = 'stale', updated_at = ?
-            WHERE status NOT IN ('stale', 'deprecated')
+            WHERE sandbox_id = ? AND organization_id = ?
+              AND status NOT IN ('stale', 'deprecated')
             """,
-            (now,),
+            (now, sandbox_id, organization_id),
         )
         return int(db.scalar("SELECT changes() AS count"))
     placeholders = ",".join("?" for _ in seen_ids)
-    params: tuple[Any, ...] = (now, *sorted(seen_ids))
+    params: tuple[Any, ...] = (now, sandbox_id, organization_id, *sorted(seen_ids))
     db.execute(
         f"""
         UPDATE organization_dna_v2_items
         SET status = 'stale', updated_at = ?
-        WHERE status NOT IN ('stale', 'deprecated')
+        WHERE sandbox_id = ? AND organization_id = ?
+          AND status NOT IN ('stale', 'deprecated')
           AND id NOT IN ({placeholders})
         """,
         params,
@@ -436,7 +473,13 @@ def _collect_org_model_items(org_model: Any, now: str) -> list[OrganizationDnaV2
     return items
 
 
-def _collect_task_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRecord]:
+def _collect_task_items(
+    db: Database,
+    now: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> list[OrganizationDnaV2ItemRecord]:
     # 「近期变化」语义边界：只取 30 天内**新创建**的 task。
     # 之前用 OR updated_at >= 7 天 的折中条件，但 task.updated_at 在数据库里
     # 会被任何字段更新触发（包括事件线自动关联、ingest pipeline 等系统性 touch），
@@ -450,10 +493,12 @@ def _collect_task_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRec
                event_line_id, created_at, updated_at,
                '' AS related_client_name
         FROM tasks
-        WHERE created_at >= datetime('now', '-30 days')
+        WHERE sandbox_id = ? AND organization_id = ?
+          AND created_at >= datetime('now', '-30 days')
         ORDER BY updated_at DESC
         LIMIT 40
-        """
+        """,
+        (sandbox_id, organization_id),
     )
     client_signal_rows = db.fetchall(
         """
@@ -466,34 +511,50 @@ def _collect_task_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRec
                    (
                        SELECT c.name
                        FROM clients c
-                       WHERE t.title LIKE '%' || c.name || '%'
+                       WHERE c.sandbox_id = ?
+                         AND (t.title LIKE '%' || c.name || '%'
                           OR t.description LIKE '%' || c.name || '%'
                           OR (c.alias != '' AND t.title LIKE '%' || c.alias || '%')
-                          OR (c.alias != '' AND t.description LIKE '%' || c.alias || '%')
+                          OR (c.alias != '' AND t.description LIKE '%' || c.alias || '%'))
                        LIMIT 1
                    ),
                    ''
                ) AS related_client_name
         FROM tasks t
         LEFT JOIN event_lines e ON e.id = t.event_line_id
+                               AND e.sandbox_id = ? AND e.organization_id = ?
         LEFT JOIN clients source_client ON source_client.id = t.source_id
+                                       AND source_client.sandbox_id = ?
         LEFT JOIN clients event_client ON event_client.id = e.primary_client_id
-        WHERE t.created_at >= datetime('now', '-30 days')
+                                      AND event_client.sandbox_id = ?
+        WHERE t.sandbox_id = ? AND t.organization_id = ?
+          AND t.created_at >= datetime('now', '-30 days')
           AND (
                source_client.id IS NOT NULL
             OR event_client.id IS NOT NULL
             OR EXISTS (
                 SELECT 1
                 FROM clients c
-                WHERE t.title LIKE '%' || c.name || '%'
+                WHERE c.sandbox_id = ?
+                  AND (t.title LIKE '%' || c.name || '%'
                    OR t.description LIKE '%' || c.name || '%'
                    OR (c.alias != '' AND t.title LIKE '%' || c.alias || '%')
-                   OR (c.alias != '' AND t.description LIKE '%' || c.alias || '%')
+                   OR (c.alias != '' AND t.description LIKE '%' || c.alias || '%'))
             )
           )
         ORDER BY t.updated_at DESC
         LIMIT 80
-        """
+        """,
+        (
+            sandbox_id,
+            sandbox_id,
+            organization_id,
+            sandbox_id,
+            sandbox_id,
+            sandbox_id,
+            organization_id,
+            sandbox_id,
+        ),
     )
     rows_by_id: dict[str, Any] = {}
     for row in list(recent_rows) + list(client_signal_rows):
@@ -545,7 +606,13 @@ def _collect_task_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRec
     return items
 
 
-def _collect_review_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRecord]:
+def _collect_review_items(
+    db: Database,
+    now: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> list[OrganizationDnaV2ItemRecord]:
     # 同 _collect_task_items：「近期变化」只要 30 天内创建的复盘。
     # 旧复盘哪怕在系统里被 touch 也不再算「近期」。
     rows = db.fetchall(
@@ -554,10 +621,12 @@ def _collect_review_items(db: Database, now: str) -> list[OrganizationDnaV2ItemR
                next_week_focus, support_needed, summary, work_free_note,
                submitted_at, created_at, updated_at
         FROM weekly_reviews
-        WHERE created_at >= datetime('now', '-30 days')
+        WHERE sandbox_id = ? AND organization_id = ?
+          AND created_at >= datetime('now', '-30 days')
         ORDER BY COALESCE(NULLIF(submitted_at, ''), updated_at, created_at) DESC
         LIMIT 16
-        """
+        """,
+        (sandbox_id, organization_id),
     )
     items: list[OrganizationDnaV2ItemRecord] = []
     for row in rows:
@@ -604,7 +673,13 @@ def _collect_review_items(db: Database, now: str) -> list[OrganizationDnaV2ItemR
     return items
 
 
-def _collect_event_line_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRecord]:
+def _collect_event_line_items(
+    db: Database,
+    now: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> list[OrganizationDnaV2ItemRecord]:
     # 同 _collect_task_items：「近期变化」只要 30 天内创建的事件线。
     # 老事件线被系统流程 touch 不再反复进入「近期变化」面板。
     rows = db.fetchall(
@@ -613,10 +688,12 @@ def _collect_event_line_items(db: Database, now: str) -> list[OrganizationDnaV2I
                current_blocker, recent_decision, next_step, primary_client_name,
                created_at, updated_at
         FROM event_lines
-        WHERE created_at >= datetime('now', '-30 days')
+        WHERE sandbox_id = ? AND organization_id = ?
+          AND created_at >= datetime('now', '-30 days')
         ORDER BY updated_at DESC
         LIMIT 80
-        """
+        """,
+        (sandbox_id, organization_id),
     )
     items: list[OrganizationDnaV2ItemRecord] = []
     for row in rows:
@@ -664,7 +741,13 @@ def _collect_event_line_items(db: Database, now: str) -> list[OrganizationDnaV2I
     return items
 
 
-def _collect_document_items(db: Database, now: str) -> list[OrganizationDnaV2ItemRecord]:
+def _collect_document_items(
+    db: Database,
+    now: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> list[OrganizationDnaV2ItemRecord]:
     """Stage B 扇出 #1：最近 30 天新上传的资料 → evolving_dna 候选。
 
     保守策略：
@@ -682,7 +765,7 @@ def _collect_document_items(db: Database, now: str) -> list[OrganizationDnaV2Ite
                d.created_at AS imported_at, c.name AS client_name
         FROM v2_documents v
         LEFT JOIN documents d ON d.id = v.document_id
-        LEFT JOIN clients c ON c.id = v.client_id
+        JOIN clients c ON c.id = v.client_id AND c.sandbox_id = ?
         WHERE v.parse_status IN ('ready', 'partial_ready')
           AND COALESCE(v.chunk_count, 0) >= 3
           AND COALESCE(d.created_at, '') >= datetime('now', '-30 days')
@@ -700,7 +783,8 @@ def _collect_document_items(db: Database, now: str) -> list[OrganizationDnaV2Ite
           )
         ORDER BY COALESCE(d.created_at, '') DESC
         LIMIT 30
-        """
+        """,
+        (sandbox_id,),
     )
     items: list[OrganizationDnaV2ItemRecord] = []
     for row in rows:
@@ -738,7 +822,14 @@ def _collect_document_items(db: Database, now: str) -> list[OrganizationDnaV2Ite
     return items
 
 
-def _collect_gap_items(db: Database, org_model: Any, now: str) -> list[OrganizationDnaV2ItemRecord]:
+def _collect_gap_items(
+    db: Database,
+    org_model: Any,
+    now: str,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> list[OrganizationDnaV2ItemRecord]:
     items: list[OrganizationDnaV2ItemRecord] = []
     organization = _get(org_model, "organization")
     org_name = _text(_get(organization, "name")) or "当前组织"
@@ -774,9 +865,11 @@ def _collect_gap_items(db: Database, org_model: Any, now: str) -> list[Organizat
             """
             SELECT COUNT(1) AS count
             FROM tasks
-            WHERE length(trim(COALESCE(description, ''))) < 40
-               OR length(trim(COALESCE(next_action, ''))) = 0
-            """
+            WHERE sandbox_id = ? AND organization_id = ?
+              AND (length(trim(COALESCE(description, ''))) < 40
+               OR length(trim(COALESCE(next_action, ''))) = 0)
+            """,
+            (sandbox_id, organization_id),
         )
     )
     if thin_task_count:
@@ -807,9 +900,11 @@ def _collect_gap_items(db: Database, org_model: Any, now: str) -> list[Organizat
             """
             SELECT COUNT(1) AS count
             FROM event_lines
-            WHERE length(trim(COALESCE(next_step, ''))) = 0
-               OR length(trim(COALESCE(summary, ''))) = 0
-            """
+            WHERE sandbox_id = ? AND organization_id = ?
+              AND (length(trim(COALESCE(next_step, ''))) = 0
+               OR length(trim(COALESCE(summary, ''))) = 0)
+            """,
+            (sandbox_id, organization_id),
         )
     )
     if event_line_gap_count:
@@ -835,7 +930,15 @@ def _collect_gap_items(db: Database, org_model: Any, now: str) -> list[Organizat
             )
         )
 
-    review_count = int(db.scalar("SELECT COUNT(1) AS count FROM weekly_reviews"))
+    review_count = int(
+        db.scalar(
+            """
+            SELECT COUNT(1) AS count FROM weekly_reviews
+            WHERE sandbox_id = ? AND organization_id = ?
+            """,
+            (sandbox_id, organization_id),
+        )
+    )
     if review_count == 0:
         items.append(
             _item(
@@ -906,6 +1009,8 @@ def refresh_organization_dna_v2(
     db: Database,
     org_model: Any,
     *,
+    sandbox_id: str,
+    organization_id: str,
     run_id: str = "",
     trigger_source: str = "manual",
     event_callback: EventCallback | None = None,
@@ -915,11 +1020,40 @@ def refresh_organization_dna_v2(
     candidate_items: list[OrganizationDnaV2ItemRecord] = []
     collectors = [
         ("stable", lambda: _collect_org_model_items(org_model, now)),
-        ("tasks", lambda: _collect_task_items(db, now)),
-        ("reviews", lambda: _collect_review_items(db, now)),
-        ("event_lines", lambda: _collect_event_line_items(db, now)),
-        ("documents", lambda: _collect_document_items(db, now)),  # Stage B 扇出 #1
-        ("gaps", lambda: _collect_gap_items(db, org_model, now)),
+        (
+            "tasks",
+            lambda: _collect_task_items(
+                db, now, sandbox_id=sandbox_id, organization_id=organization_id
+            ),
+        ),
+        (
+            "reviews",
+            lambda: _collect_review_items(
+                db, now, sandbox_id=sandbox_id, organization_id=organization_id
+            ),
+        ),
+        (
+            "event_lines",
+            lambda: _collect_event_line_items(
+                db, now, sandbox_id=sandbox_id, organization_id=organization_id
+            ),
+        ),
+        (
+            "documents",
+            lambda: _collect_document_items(
+                db, now, sandbox_id=sandbox_id, organization_id=organization_id
+            ),
+        ),  # Stage B 扇出 #1
+        (
+            "gaps",
+            lambda: _collect_gap_items(
+                db,
+                org_model,
+                now,
+                sandbox_id=sandbox_id,
+                organization_id=organization_id,
+            ),
+        ),
         ("risks", lambda: _default_risk_items(now)),
     ]
     for name, collector in collectors:
@@ -932,25 +1066,48 @@ def refresh_organization_dna_v2(
 
     seen_ids: set[str] = set()
     for item in candidate_items:
-        _upsert_item(db, item)
-        seen_ids.add(item.id)
-    stale_count = _mark_stale_missing_items(db, seen_ids, now)
+        scoped_item = item.model_copy(
+            update={"id": _scoped_item_id(sandbox_id, organization_id, item.id)}
+        )
+        _upsert_item(
+            db,
+            scoped_item,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+        )
+        seen_ids.add(scoped_item.id)
+    stale_count = _mark_stale_missing_items(
+        db,
+        seen_ids,
+        now,
+        sandbox_id=sandbox_id,
+        organization_id=organization_id,
+    )
     _emit(
         event_callback,
         "info",
         "组织 DNA v2 写入完成",
         {"processedItems": len(candidate_items), "staleItems": stale_count},
     )
-    return get_organization_dna_snapshot(db)
+    return get_organization_dna_snapshot(
+        db, sandbox_id=sandbox_id, organization_id=organization_id
+    )
 
 
-def get_organization_dna_snapshot(db: Database) -> OrganizationDnaV2SnapshotRecord:
+def get_organization_dna_snapshot(
+    db: Database,
+    *,
+    sandbox_id: str,
+    organization_id: str,
+) -> OrganizationDnaV2SnapshotRecord:
     rows = db.fetchall(
         """
         SELECT * FROM organization_dna_v2_items
-        WHERE status != 'deprecated'
+        WHERE sandbox_id = ? AND organization_id = ?
+          AND status != 'deprecated'
         ORDER BY updated_at DESC
-        """
+        """,
+        (sandbox_id, organization_id),
     )
     items = [_row_to_item(row) for row in rows]
     items.sort(key=lambda item: (_KIND_ORDER.get(item.moduleKind, 99), _STATUS_ORDER.get(item.status, 99), -item.confidenceScore, item.title))
@@ -973,11 +1130,23 @@ def get_organization_dna_snapshot(db: Database) -> OrganizationDnaV2SnapshotReco
     latest_run_row = db.fetchone(
         """
         SELECT * FROM organization_dna_refresh_runs
+        WHERE sandbox_id = ? AND organization_id = ?
         ORDER BY created_at DESC
         LIMIT 1
-        """
+        """,
+        (sandbox_id, organization_id),
     )
-    latest_run = _row_to_run(db, latest_run_row, include_events=True) if latest_run_row else None
+    latest_run = (
+        _row_to_run(
+            db,
+            latest_run_row,
+            sandbox_id=sandbox_id,
+            organization_id=organization_id,
+            include_events=True,
+        )
+        if latest_run_row
+        else None
+    )
     return OrganizationDnaV2SnapshotRecord(
         generatedAt=_now_iso(),
         stableItems=grouped.get("stable_dna", []),
@@ -996,6 +1165,8 @@ def get_organization_dna_snapshot(db: Database) -> OrganizationDnaV2SnapshotReco
 def build_organization_dna_tool_context(
     db: Database,
     *,
+    sandbox_id: str,
+    organization_id: str,
     purpose: DnaToolPurpose,
     max_chars: int = 12000,
 ) -> OrganizationDnaToolContextRecord:
@@ -1004,11 +1175,19 @@ def build_organization_dna_tool_context(
     rows = db.fetchall(
         f"""
         SELECT * FROM organization_dna_v2_items
-        WHERE module_kind IN ({placeholders})
+        WHERE sandbox_id = ? AND organization_id = ?
+          AND module_kind IN ({placeholders})
           AND status IN ('confirmed', 'candidate', 'stale')
+          AND (
+                valid_until IS NULL
+                OR (
+                    datetime(valid_until) IS NOT NULL
+                    AND datetime(valid_until) > datetime(?)
+                )
+          )
         ORDER BY module_kind ASC, status ASC, confidence_score DESC, updated_at DESC
         """,
-        tuple(kinds),
+        (sandbox_id, organization_id, *kinds, _now_iso()),
     )
     items = [_row_to_item(row) for row in rows]
     items.sort(key=lambda item: (kinds.index(item.moduleKind) if item.moduleKind in kinds else 99, _STATUS_ORDER.get(item.status, 99), -item.confidenceScore))

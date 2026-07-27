@@ -139,6 +139,7 @@ def upsert_table_from_parsed_sheet(
     knowledge_document_id: str | None,
     sheet_index: int,
     parsed: ParsedSheet,
+    activation_state: str = "active",
     now: str | None = None,
 ) -> str:
     """从 ParsedSheet 写入一行 structured_tables。
@@ -146,6 +147,8 @@ def upsert_table_from_parsed_sheet(
     UNIQUE(v2_document_id, sheet_name) 保证幂等——重导同一文件不会产生
     两份记录，会 REPLACE 旧的。
     """
+    if activation_state not in {"active", "preparing"}:
+        raise ValueError("invalid_structured_table_activation_state")
     timestamp = now or _now_iso()
     role, confidence = detect_semantic_role(parsed.headers)
     json_rows = [
@@ -159,8 +162,8 @@ def upsert_table_from_parsed_sheet(
             id, client_id, v2_document_id, knowledge_document_id,
             sheet_name, sheet_index, headers_json, column_types_json,
             rows_json, row_count, column_count, semantic_role,
-            semantic_confidence, parse_notes_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            semantic_confidence, parse_notes_json, activation_state, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(v2_document_id, sheet_name) DO UPDATE SET
             headers_json = excluded.headers_json,
             column_types_json = excluded.column_types_json,
@@ -170,6 +173,7 @@ def upsert_table_from_parsed_sheet(
             semantic_role = excluded.semantic_role,
             semantic_confidence = excluded.semantic_confidence,
             parse_notes_json = excluded.parse_notes_json,
+            activation_state = excluded.activation_state,
             updated_at = excluded.updated_at
         """,
         (
@@ -187,6 +191,7 @@ def upsert_table_from_parsed_sheet(
             role,
             confidence,
             json.dumps(parsed.notes, ensure_ascii=False),
+            activation_state,
             timestamp,
             timestamp,
         ),
@@ -210,29 +215,66 @@ def list_tables(
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[StructuredTableRow], int]:
-    where = ["client_id = ?"]
+    where = [
+        "st.client_id = ?",
+        "st.activation_state = 'active'",
+        """EXISTS (
+            SELECT 1
+              FROM v2_documents vd
+              JOIN documents d
+                ON d.id=vd.document_id AND d.client_id=vd.client_id
+              JOIN knowledge_documents kd
+                ON kd.document_id=d.id AND kd.client_id=d.client_id
+             WHERE vd.id=st.v2_document_id AND vd.client_id=st.client_id
+               AND d.lifecycle_status='active' AND d.is_searchable=1
+               AND COALESCE(d.content_search_eligible, 0)=1
+               AND vd.lifecycle_status='active' AND vd.is_searchable=1
+               AND COALESCE(vd.content_search_eligible, 0)=1
+               AND vd.parse_status IN ('ready','partial_ready')
+               AND kd.lifecycle_status='current'
+        )""",
+    ]
     params: list[object] = [client_id]
     if semantic_role:
-        where.append("semantic_role = ?")
+        where.append("st.semantic_role = ?")
         params.append(semantic_role)
     where_clause = " AND ".join(where)
 
     count_row = conn.execute(
-        f"SELECT COUNT(*) AS n FROM structured_tables WHERE {where_clause}",
+        f"SELECT COUNT(*) AS n FROM structured_tables st WHERE {where_clause}",
         tuple(params),
     ).fetchone()
     total = int(count_row["n"] or 0) if count_row else 0
 
     rows = conn.execute(
-        f"SELECT * FROM structured_tables WHERE {where_clause} "
-        "ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+        f"SELECT st.* FROM structured_tables st WHERE {where_clause} "
+        "ORDER BY st.updated_at DESC LIMIT ? OFFSET ?",
         (*params, limit, offset),
     ).fetchall()
     return [_row_to_record(r) for r in rows], total
 
 
 def get_table(conn: sqlite3.Connection, *, table_id: str) -> StructuredTableRow | None:
-    row = conn.execute("SELECT * FROM structured_tables WHERE id = ?", (table_id,)).fetchone()
+    row = conn.execute(
+        """SELECT st.* FROM structured_tables st
+             WHERE st.id=? AND st.activation_state='active'
+               AND EXISTS (
+                   SELECT 1
+                     FROM v2_documents vd
+                     JOIN documents d
+                       ON d.id=vd.document_id AND d.client_id=vd.client_id
+                     JOIN knowledge_documents kd
+                       ON kd.document_id=d.id AND kd.client_id=d.client_id
+                    WHERE vd.id=st.v2_document_id AND vd.client_id=st.client_id
+                      AND d.lifecycle_status='active' AND d.is_searchable=1
+                      AND COALESCE(d.content_search_eligible, 0)=1
+                      AND vd.lifecycle_status='active' AND vd.is_searchable=1
+                      AND COALESCE(vd.content_search_eligible, 0)=1
+                      AND vd.parse_status IN ('ready','partial_ready')
+                      AND kd.lifecycle_status='current'
+               )""",
+        (table_id,),
+    ).fetchone()
     return _row_to_record(row) if row else None
 
 
@@ -247,9 +289,21 @@ def find_tables_by_role(
         return []
     placeholders = ",".join("?" * len(roles))
     rows = conn.execute(
-        f"SELECT * FROM structured_tables "
-        f"WHERE client_id = ? AND semantic_role IN ({placeholders}) "
-        "ORDER BY updated_at DESC",
+        f"SELECT st.* FROM structured_tables st "
+        f"WHERE st.client_id = ? AND st.activation_state = 'active' "
+        f"AND st.semantic_role IN ({placeholders}) "
+        "AND EXISTS ("
+        " SELECT 1 FROM v2_documents vd"
+        " JOIN documents d ON d.id=vd.document_id AND d.client_id=vd.client_id"
+        " JOIN knowledge_documents kd ON kd.document_id=d.id AND kd.client_id=d.client_id"
+        " WHERE vd.id=st.v2_document_id AND vd.client_id=st.client_id"
+        " AND d.lifecycle_status='active' AND d.is_searchable=1"
+        " AND COALESCE(d.content_search_eligible,0)=1"
+        " AND vd.lifecycle_status='active' AND vd.is_searchable=1"
+        " AND COALESCE(vd.content_search_eligible,0)=1"
+        " AND vd.parse_status IN ('ready','partial_ready')"
+        " AND kd.lifecycle_status='current') "
+        "ORDER BY st.updated_at DESC",
         (client_id, *roles),
     ).fetchall()
     return [_row_to_record(r) for r in rows]

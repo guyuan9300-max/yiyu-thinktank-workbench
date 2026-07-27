@@ -38,6 +38,7 @@ export function LocalAsrModelPanel({ canEdit }: LocalAsrModelPanelProps) {
 
 function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
   const [status, setStatus] = useState<LocalAsrModelStatus | null>(null);
+  const [statusError, setStatusError] = useState('');
   const [loading, setLoading] = useState(false);
   const [actionMessage, setActionMessage] = useState<string>('');
   const [actionError, setActionError] = useState<string>('');
@@ -50,7 +51,8 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
     try {
       const next = await getLocalAsrModelStatus();
       setStatus(next);
-      if (next.downloadInProgress) {
+      setStatusError('');
+      if (next.downloadInProgress && next.downloadCurrentModel === next.modelName) {
         const now = Date.now();
         const elapsedMs = now - lastBytesTimeRef.current;
         if (elapsedMs > 0 && lastBytesRef.current > 0) {
@@ -65,7 +67,7 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
         setInstantSpeed(0);
       }
     } catch (error) {
-      console.warn('[local-asr] status fetch failed', error);
+      setStatusError(error instanceof Error ? error.message : '本地 ASR 模型状态读取失败');
     }
   }, []);
 
@@ -101,7 +103,8 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
       lastBytesRef.current = 0;
       lastBytesTimeRef.current = Date.now();
       const result = await startLocalAsrModelDownload(true);
-      setActionMessage(result.message || '已开始下载');
+      if (result.started) setActionMessage(result.message || '已开始下载');
+      else setActionError(result.message || '下载任务未启动');
       void refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '启动下载失败');
@@ -112,9 +115,12 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
 
   const handleCancel = async () => {
     setLoading(true);
+    setActionError('');
+    setActionMessage('');
     try {
       const result = await cancelLocalAsrModelDownload();
-      setActionMessage(result.cancelled ? '已请求取消，即将停止下载' : '当前无下载任务可取消');
+      if (result.cancelled) setActionMessage('已请求取消，即将停止下载');
+      else setActionError('当前下载已经结束，没有可取消的任务。');
       void refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '取消失败');
@@ -125,8 +131,15 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
 
   if (!status) {
     return (
-      <div className="rounded-2xl border border-gray-200 bg-gray-50 px-4 py-3 text-[12px] text-gray-500">
-        正在读取本地 ASR 模型状态…
+      <div className={`rounded-2xl border px-4 py-3 text-[12px] ${
+        statusError ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-gray-200 bg-gray-50 text-gray-500'
+      }`}>
+        <p>{statusError || '正在读取本地 ASR 模型状态…'}</p>
+        {statusError && (
+          <button type="button" onClick={() => void refresh()} className="mt-2 font-bold underline underline-offset-2">
+            重新读取
+          </button>
+        )}
       </div>
     );
   }
@@ -134,6 +147,8 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
   const downloadPercent = status.downloadBytesTotal > 0
     ? Math.min(100, (status.downloadBytesDownloaded / status.downloadBytesTotal) * 100)
     : 0;
+  const isSenseVoiceDownload = status.downloadInProgress && status.downloadCurrentModel === status.modelName;
+  const isOtherAsrDownload = status.downloadInProgress && !isSenseVoiceDownload;
 
   return (
     <div className="space-y-3 rounded-2xl border border-blue-100 bg-blue-50/60 px-4 py-3">
@@ -148,7 +163,7 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-100 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
             <CheckCircle2 size={12} /> 已就绪 · {formatBytes(status.sizeBytes)}
           </span>
-        ) : status.downloadInProgress ? (
+        ) : isSenseVoiceDownload ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 border border-blue-100 px-2.5 py-1 text-[11px] font-bold text-blue-700">
             <Loader2 size={12} className="animate-spin" /> 下载中
           </span>
@@ -159,7 +174,13 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
         )}
       </div>
 
-      {status.downloadInProgress && (
+      {isOtherAsrDownload && (
+        <p className="rounded-xl border border-amber-100 bg-amber-50 px-3 py-2 text-[11px] text-amber-700">
+          另一个语音模型正在下载：{status.downloadCurrentModel || '未知模型'}，完成后可继续下载 SenseVoice。
+        </p>
+      )}
+
+      {isSenseVoiceDownload && (
         <div className="space-y-1.5">
           <div className="h-2 rounded-full bg-blue-100 overflow-hidden">
             <div
@@ -180,7 +201,7 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
         </div>
       )}
 
-      {status.downloadError && !status.downloadInProgress && (
+      {status.downloadError && !status.downloadInProgress && status.downloadCurrentModel === status.modelName && (
         <div className="flex items-start gap-2 rounded-xl border border-rose-100 bg-rose-50 px-3 py-2 text-[11px] text-rose-700">
           <AlertCircle size={12} className="mt-0.5 shrink-0" />
           <span>{status.downloadError}</span>
@@ -203,7 +224,7 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
             <Download size={13} /> 立即下载模型（约 240MB）
           </button>
         )}
-        {status.downloadInProgress && (
+        {isSenseVoiceDownload && (
           <button
             type="button"
             onClick={() => void handleCancel()}
@@ -225,6 +246,7 @@ function SenseVoiceCard({ canEdit }: LocalAsrModelPanelProps) {
 
 function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
   const [status, setStatus] = useState<DiarizationModelStatus | null>(null);
+  const [statusError, setStatusError] = useState('');
   const [loading, setLoading] = useState(false);
   const [actionMessage, setActionMessage] = useState<string>('');
   const [actionError, setActionError] = useState<string>('');
@@ -237,6 +259,7 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
     try {
       const next = await getDiarizationModelStatus();
       setStatus(next);
+      setStatusError('');
       if (next.downloadInProgress) {
         const now = Date.now();
         const elapsedMs = now - lastBytesTimeRef.current;
@@ -252,7 +275,7 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
         setInstantSpeed(0);
       }
     } catch (error) {
-      console.warn('[diarization] status fetch failed', error);
+      setStatusError(error instanceof Error ? error.message : '说话人分离模型状态读取失败');
     }
   }, []);
 
@@ -288,7 +311,8 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
       lastBytesRef.current = 0;
       lastBytesTimeRef.current = Date.now();
       const result = await startDiarizationModelDownload(true);
-      setActionMessage(result.message || '已开始下载');
+      if (result.started) setActionMessage(result.message || '已开始下载');
+      else setActionError(result.message || '下载任务未启动');
       void refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '启动下载失败');
@@ -299,9 +323,12 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
 
   const handleCancel = async () => {
     setLoading(true);
+    setActionError('');
+    setActionMessage('');
     try {
       const result = await cancelLocalAsrModelDownload();
-      setActionMessage(result.cancelled ? '已请求取消' : '当前无下载任务可取消');
+      if (result.cancelled) setActionMessage('已请求取消');
+      else setActionError('当前下载已经结束，没有可取消的任务。');
       void refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '取消失败');
@@ -312,8 +339,15 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
 
   if (!status) {
     return (
-      <div className="rounded-2xl border border-gray-200 bg-gray-50 px-4 py-3 text-[12px] text-gray-500">
-        正在读取说话人分离模型状态…
+      <div className={`rounded-2xl border px-4 py-3 text-[12px] ${
+        statusError ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-gray-200 bg-gray-50 text-gray-500'
+      }`}>
+        <p>{statusError || '正在读取说话人分离模型状态…'}</p>
+        {statusError && (
+          <button type="button" onClick={() => void refresh()} className="mt-2 font-bold underline underline-offset-2">
+            重新读取
+          </button>
+        )}
       </div>
     );
   }
@@ -324,6 +358,10 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
 
   const seg = status.segmentationInstalled;
   const emb = status.embeddingInstalled;
+  const diarizationModelNames = [status.segmentationModelName, status.embeddingModelName];
+  const isDiarizationDownload = status.downloadInProgress
+    && diarizationModelNames.includes(status.downloadCurrentModel);
+  const isOtherAsrDownload = status.downloadInProgress && !isDiarizationDownload;
 
   return (
     <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 px-4 py-3">
@@ -344,7 +382,7 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-100 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
             <CheckCircle2 size={12} /> 已就绪 · {formatBytes(status.sizeBytes)}
           </span>
-        ) : status.downloadInProgress && (status.downloadCurrentModel === status.segmentationModelName || status.downloadCurrentModel === status.embeddingModelName) ? (
+        ) : isDiarizationDownload ? (
           <span className="inline-flex items-center gap-1 rounded-full bg-slate-50 border border-slate-200 px-2.5 py-1 text-[11px] font-bold text-slate-700">
             <Loader2 size={12} className="animate-spin" /> 下载中
           </span>
@@ -354,6 +392,12 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
           </span>
         )}
       </div>
+
+      {isOtherAsrDownload && (
+        <p className="rounded-xl border border-amber-100 bg-amber-50 px-3 py-2 text-[11px] text-amber-700">
+          另一个语音模型正在下载：{status.downloadCurrentModel || '未知模型'}，完成后可继续下载说话人模型。
+        </p>
+      )}
 
       <div className="grid grid-cols-2 gap-2 text-[11px]">
         <div className={`rounded-xl border px-3 py-1.5 ${seg ? 'border-emerald-100 bg-emerald-50 text-emerald-700' : 'border-gray-200 bg-white text-gray-500'}`}>
@@ -366,7 +410,7 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
         </div>
       </div>
 
-      {status.downloadInProgress && (status.downloadCurrentModel === status.segmentationModelName || status.downloadCurrentModel === status.embeddingModelName) && (
+      {isDiarizationDownload && (
         <div className="space-y-1.5">
           <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
             <div
@@ -387,7 +431,7 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
         </div>
       )}
 
-      {status.downloadError && !status.downloadInProgress && (
+      {status.downloadError && !status.downloadInProgress && diarizationModelNames.includes(status.downloadCurrentModel) && (
         <div className="flex items-start gap-2 rounded-xl border border-rose-100 bg-rose-50 px-3 py-2 text-[11px] text-rose-700">
           <AlertCircle size={12} className="mt-0.5 shrink-0" />
           <span>{status.downloadError}</span>
@@ -411,7 +455,7 @@ function DiarizationCard({ canEdit }: LocalAsrModelPanelProps) {
             下载说话人分离模型（{seg && !emb ? '仅缺 embedding' : !seg && emb ? '仅缺切分' : '约 40MB · 两个模型'}）
           </button>
         )}
-        {status.downloadInProgress && (status.downloadCurrentModel === status.segmentationModelName || status.downloadCurrentModel === status.embeddingModelName) && (
+        {isDiarizationDownload && (
           <button
             type="button"
             onClick={() => void handleCancel()}
