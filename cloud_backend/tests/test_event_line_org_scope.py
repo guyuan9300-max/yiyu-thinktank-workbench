@@ -290,6 +290,11 @@ def test_archived_and_cross_org_event_lines_reject_task_candidates(
 
     closed = client.post(f"/api/v1/event-lines/{event_line_id}/close", headers=headers)
     assert closed.status_code == 200, closed.text
+    notification_count = client.app.state.app_state.db.scalar(
+        "SELECT COUNT(*) FROM tasks WHERE organization_id = ? AND source_type = 'event_line_notification'",
+        (DEFAULT_ORG_ID,),
+    )
+    assert int(notification_count or 0) == 0
     blocked = client.get(f"/api/v1/event-lines/{event_line_id}/task-candidates", headers=headers)
     assert blocked.status_code == 409, blocked.text
 
@@ -301,6 +306,52 @@ def test_archived_and_cross_org_event_lines_reject_task_candidates(
         headers=headers,
     )
     assert foreign.status_code == 404, foreign.text
+
+
+def test_event_line_supplement_evidence_keeps_task_relation_and_purpose(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    seed_scope_relations(client)
+    event_line_id = create_event_line(client)
+    task_id = attach_task(client, event_line_id)
+    headers = auth_headers(client, "admin")
+
+    uploaded = client.post(
+        f"/api/v1/event-lines/{event_line_id}/attachments",
+        headers=headers,
+        data={
+            "title": "里程碑证据",
+            "purpose": "证明该任务已经完成阶段性交付",
+            "relatedTaskId": task_id,
+        },
+        files={"file": ("evidence.txt", b"verified evidence", "text/plain")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["taskId"] == task_id
+    assert uploaded.json()["purpose"] == "证明该任务已经完成阶段性交付"
+
+    snapshot = client.get(
+        f"/api/v1/event-lines/{event_line_id}/report-snapshot",
+        headers=headers,
+    )
+    assert snapshot.status_code == 200, snapshot.text
+    attachment = next(
+        item for item in snapshot.json()["attachments"]
+        if item["id"] == uploaded.json()["id"]
+    )
+    assert attachment["taskId"] == task_id
+    assert attachment["purpose"] == "证明该任务已经完成阶段性交付"
+
+    unrelated_task_id = create_unlinked_task(client, task_id="task_unrelated_evidence")
+    rejected = client.post(
+        f"/api/v1/event-lines/{event_line_id}/attachments",
+        headers=headers,
+        data={"relatedTaskId": unrelated_task_id},
+        files={"file": ("wrong.txt", b"wrong target", "text/plain")},
+    )
+    assert rejected.status_code == 409, rejected.text
 
 
 @pytest.mark.parametrize(
@@ -339,16 +390,25 @@ def test_event_line_create_rejects_cross_org_relations_without_side_effects(
 
 
 @pytest.mark.parametrize(
-    ("payload", "expected_detail"),
+    ("payload", "expected_status", "expected_detail"),
     [
-        ({"ownerId": FOREIGN_USER_ID}, "User not found"),
-        ({"participantIds": [FOREIGN_USER_ID]}, "User not found"),
-        ({"primaryDepartmentId": FOREIGN_DEPARTMENT_ID}, "Department not found"),
-        ({"primaryClientId": FOREIGN_CLIENT_ID, "syncLinkedTaskClientIds": True}, "Client not found"),
+        ({"ownerId": FOREIGN_USER_ID}, 404, "User not found"),
+        ({"participantIds": [FOREIGN_USER_ID]}, 404, "User not found"),
+        (
+            {"primaryDepartmentId": FOREIGN_DEPARTMENT_ID},
+            409,
+            "事件线归属部门在创建时冻结，不能随人员调整而迁移",
+        ),
+        (
+            {"primaryClientId": FOREIGN_CLIENT_ID, "syncLinkedTaskClientIds": True},
+            410,
+            "请使用事件线的“重新挂靠项目”操作",
+        ),
     ],
 )
 def test_event_line_update_rejects_cross_org_relations_without_side_effects(
     payload: dict[str, object],
+    expected_status: int,
     expected_detail: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -365,7 +425,7 @@ def test_event_line_update_rejects_cross_org_relations_without_side_effects(
         json=payload,
     )
 
-    assert response.status_code == 404, response.text
+    assert response.status_code == expected_status, response.text
     assert response.json() == {"detail": expected_detail}
     assert event_line_snapshot(client, event_line_id) == before
 
@@ -385,8 +445,8 @@ def test_same_org_outsider_event_line_update_is_404_with_zero_side_effects(
         json={"summary": "outsider 越权更新"},
     )
 
-    assert response.status_code == 404, response.text
-    assert response.json() == {"detail": "Event line not found"}
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "你可以查看这条事件线，但不能修改其内容"
     assert event_line_snapshot(client, event_line_id) == before
 
 

@@ -76,7 +76,10 @@ def _agent_run_count(db, client_id: str) -> int:
     return int(db.scalar("SELECT COUNT(1) FROM agent_run_log WHERE client_id = ?", (client_id,)) or 0)
 
 
-def test_meeting_minute_creates_scoped_public_main_line(tmp_path: Path, monkeypatch) -> None:
+def test_meeting_minute_without_explicit_relation_does_not_write_event_line(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
     with _make_client(tmp_path) as client:
         _disable_llm(monkeypatch)
         sandbox_id, organization_id = _create_workspace(client, "normal")
@@ -88,15 +91,15 @@ def test_meeting_minute_creates_scoped_public_main_line(tmp_path: Path, monkeypa
         )
 
         assert response.status_code == 200, response.text
-        row = client.app.state.app_state.db.fetchone(
-            "SELECT * FROM event_lines WHERE primary_client_id = ?",
+        db = client.app.state.app_state.db
+        assert db.scalar(
+            "SELECT COUNT(1) FROM event_lines WHERE primary_client_id = ?",
             (client_id,),
-        )
-        assert row is not None
-        assert str(row["sandbox_id"]) == sandbox_id
-        assert str(row["organization_id"]) == organization_id
-        assert str(row["visibility_scope"]) == "project_public"
-        assert response.json()["event_line_activities_added"] >= 1
+        ) == 0
+        assert db.scalar(
+            "SELECT COUNT(1) FROM event_line_activities"
+        ) == 0
+        assert response.json()["event_line_activities_added"] == 0
 
 
 def test_meeting_minute_rejects_cross_sandbox_client_without_writes(tmp_path: Path, monkeypatch) -> None:

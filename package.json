@@ -23,7 +23,7 @@
     "build:packaged-runtime": "node scripts/build-packaged-runtime.mjs",
     "build:mac-icon": "python3 scripts/generate-mac-icon.py",
     "build": "npm run build:main && npm run build:renderer && npm run build:backend-check && npm run build:version-manifest",
-    "test:calendar": "tsc -p tsconfig.calendar-tests.json && node --test tmp/calendar-tests/shared/calendar.test.js tmp/calendar-tests/shared/taskCalendarPresentation.test.js tmp/calendar-tests/shared/taskTime.test.js && node --test src/renderer/components/tasks/TaskCalendarView.navigation-contract.test.mjs",
+    "test:calendar": "tsc -p tsconfig.calendar-tests.json && node --test tmp/calendar-tests/shared/calendar.test.js tmp/calendar-tests/shared/departmentPlanPeriod.test.js tmp/calendar-tests/shared/taskCalendarPresentation.test.js tmp/calendar-tests/shared/taskTime.test.js && node --test src/renderer/components/tasks/TaskCalendarView.navigation-contract.test.mjs src/renderer/App.department-plan-period-wiring.test.mjs",
     "test:month-multiday-completion": "node --test src/renderer/components/tasks/TaskCalendarView.month-multiday-completion.test.mjs",
     "test:task-detail-entry": "node --test src/renderer/components/tasks/TaskCalendarView.task-detail-entry.test.mjs",
     "test:task-detail-wiring": "node --test src/renderer/App.task-detail-drawer-wiring.test.mjs",

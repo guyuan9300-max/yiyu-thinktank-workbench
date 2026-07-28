@@ -80,6 +80,14 @@ function runQuiet(command, args) {
   return spawnSync(command, args, { stdio: 'ignore' });
 }
 
+function readGitValue(args) {
+  const result = spawnSync('git', ['-C', projectRoot, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  return result.status === 0 ? String(result.stdout || '').trim() || null : null;
+}
+
 function stabilizeInstalledApp(targetPath) {
   const scriptPath = path.join(projectRoot, 'scripts', 'stabilize-mac-app.mjs');
   const result = spawnSync(process.execPath, [scriptPath, targetPath], { stdio: 'inherit' });
@@ -224,6 +232,10 @@ function buildReceipt({ failureStep = null, errorMessage = null } = {}) {
   const targetInfo = inspectBundle(targetApp);
   return {
     recordedAt: new Date().toISOString(),
+    sourceRepoPath: projectRoot,
+    sourceRemoteUrl: readGitValue(['remote', 'get-url', 'origin']),
+    sourceCommit: readGitValue(['rev-parse', 'HEAD']),
+    sourceBranch: readGitValue(['branch', '--show-current']),
     sourceApp,
     sourceAppMTime: sourceInfo.modifiedAt,
     sourceRendererEntry: sourceInfo.rendererEntry,

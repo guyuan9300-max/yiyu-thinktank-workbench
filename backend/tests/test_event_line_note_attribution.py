@@ -8,9 +8,25 @@ from app.main import create_app
 def test_manual_event_line_note_persists_canonical_operator_attribution(tmp_path) -> None:
     app = create_app(tmp_path / "data")
     with TestClient(app) as client:
+        project = client.post(
+            "/api/v1/clients",
+            json={
+                "name": "Synthetic attribution project",
+                "alias": "",
+                "domain": "",
+                "type": "internal",
+                "intro": "",
+                "stage": "active",
+                "color": "#5B7BFE",
+            },
+        )
+        assert project.status_code == 200, project.text
         created = client.post(
             "/api/v1/event-lines",
-            json={"name": "Synthetic note attribution line"},
+            json={
+                "name": "Synthetic note attribution line",
+                "primaryClientId": project.json()["id"],
+            },
         )
         assert created.status_code == 200, created.text
         event_line_id = created.json()["id"]

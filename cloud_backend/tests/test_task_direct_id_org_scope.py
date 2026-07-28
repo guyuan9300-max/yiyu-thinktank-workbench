@@ -1014,14 +1014,7 @@ def test_same_org_outsider_cannot_act_on_another_collaborator_item(
     assert task_sensitive_snapshot(client, SAME_ORG_TASK_ID) == before
 
 
-@pytest.mark.parametrize(
-    ("action", "expected_status", "expected_reason"),
-    [("accept", "accepted", None), ("return", "returned", "合法退回")],
-)
-def test_collaborator_can_accept_or_return_own_item(
-    action: str,
-    expected_status: str,
-    expected_reason: str | None,
+def test_collaborator_can_accept_own_item(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1038,13 +1031,10 @@ def test_collaborator_can_accept_or_return_own_item(
     )
     headers = user_auth_headers(client, "collaborator")
     before = task_sensitive_snapshot(client, SAME_ORG_TASK_ID)
-    request_kwargs: dict[str, object] = {"headers": headers}
-    if action == "return":
-        request_kwargs["json"] = {"reason": expected_reason}
 
     response = client.post(
-        f"/api/v1/tasks/{SAME_ORG_TASK_ID}/collaborators/{collaborator_id}/{action}",
-        **request_kwargs,
+        f"/api/v1/tasks/{SAME_ORG_TASK_ID}/collaborators/{collaborator_id}/accept",
+        headers=headers,
     )
 
     assert response.status_code == 200, response.text
@@ -1057,11 +1047,99 @@ def test_collaborator_can_accept_or_return_own_item(
         (SAME_ORG_TASK_ID, collaborator_id),
     )
     assert row is not None
-    assert str(row["inbox_status"]) == expected_status
-    assert row["return_reason"] == expected_reason
+    assert str(row["inbox_status"]) == "accepted"
+    assert row["return_reason"] is None
     assert row["handled_at"] is not None
     after = task_sensitive_snapshot(client, SAME_ORG_TASK_ID)
     assert after["activity_count"] == int(before["activity_count"]) + 1
+
+
+def test_collaborator_cannot_return_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    seed_same_org_task(client)
+    collaborator_id = SAME_ORG_USERS["collaborator"][0]
+    client.app.state.app_state.db.execute(
+        """
+        UPDATE task_collaborators
+        SET inbox_status = 'pending', return_reason = NULL, handled_at = NULL
+        WHERE task_id = ? AND user_id = ?
+        """,
+        (SAME_ORG_TASK_ID, collaborator_id),
+    )
+    response = client.post(
+        f"/api/v1/tasks/{SAME_ORG_TASK_ID}/collaborators/{collaborator_id}/return",
+        json={"reason": "协作者不能退回"},
+        headers=user_auth_headers(client, "collaborator"),
+    )
+    assert response.status_code == 403, response.text
+    assert client.app.state.app_state.db.fetchone(
+        "SELECT 1 FROM tasks WHERE id = ?",
+        (SAME_ORG_TASK_ID,),
+    ) is not None
+
+
+def test_owner_return_deletes_task_and_creates_creator_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(tmp_path, monkeypatch)
+    seed_same_org_task(client)
+    db = client.app.state.app_state.db
+    owner_id = SAME_ORG_USERS["owner"][0]
+    creator_id = SAME_ORG_USERS["creator"][0]
+    timestamp = now_iso()
+    db.execute(
+        """
+        INSERT INTO task_collaborators(
+            task_id, user_id, order_index, is_owner, inbox_status,
+            return_reason, handled_at, created_at, updated_at
+        ) VALUES(?, ?, 0, 1, 'pending', NULL, NULL, ?, ?)
+        """,
+        (SAME_ORG_TASK_ID, owner_id, timestamp, timestamp),
+    )
+    db.execute(
+        """
+        INSERT INTO org_feishu_sync_mappings(
+            id, organization_id, local_type, local_id, remote_type, remote_id,
+            sync_status, created_at, updated_at
+        ) VALUES('mapping_return_test', ?, 'task', ?, 'feishu_task', 'remote_task_return_test',
+                 'synced', ?, ?)
+        """,
+        (DEFAULT_ORG_ID, SAME_ORG_TASK_ID, timestamp, timestamp),
+    )
+
+    response = client.post(
+        f"/api/v1/tasks/{SAME_ORG_TASK_ID}/collaborators/{owner_id}/return",
+        json={"reason": "负责人退回并说明原因"},
+        headers=user_auth_headers(client, "owner"),
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["deletedTaskId"] == SAME_ORG_TASK_ID
+    assert payload["feishuSyncStatus"] == "queued"
+    assert payload["receipt"]["sourceType"] == "task_return_notification"
+    assert "负责人退回并说明原因" in payload["receipt"]["description"]
+    assert db.fetchone("SELECT 1 FROM tasks WHERE id = ?", (SAME_ORG_TASK_ID,)) is None
+    receipt_recipient = db.fetchone(
+        "SELECT inbox_status FROM task_collaborators WHERE task_id = ? AND user_id = ?",
+        (payload["receipt"]["id"], creator_id),
+    )
+    assert receipt_recipient is not None
+    assert str(receipt_recipient["inbox_status"]) == "pending"
+    outbox_row = db.fetchone(
+        """
+        SELECT action, sync_status FROM org_feishu_sync_outbox
+        WHERE organization_id = ? AND local_id = ? AND remote_type = 'feishu_task'
+        """,
+        (DEFAULT_ORG_ID, SAME_ORG_TASK_ID),
+    )
+    assert outbox_row is not None
+    assert str(outbox_row["action"]) == "delete_remote"
+    assert str(outbox_row["sync_status"]) == "queued"
 
 
 def test_same_org_outsider_cannot_read_task_activity(

@@ -84,12 +84,12 @@ export function CollabSyncCard({
           </p>
         </div>
 
-        {/* 状态行:dot + branch + 短文字 */}
+        {/* 状态行:dot + 远端目标 + 短文字 */}
         {status?.isConfigured && status?.isValid && (
           <div className="flex items-center gap-2 text-[11px] text-gray-500">
             <span className={`inline-block h-[6px] w-[6px] rounded-full shrink-0 ${dotCls}`} />
             <span className="truncate">
-              <span className="text-gray-700">{status.branch || 'main'}</span>
+              <span className="text-gray-700">{status.remoteTarget || 'origin/main'}</span>
               <span className="mx-1 text-gray-300">·</span>
               <span>{isSynced ? '同步' : shortStatusText(status)}</span>
             </span>

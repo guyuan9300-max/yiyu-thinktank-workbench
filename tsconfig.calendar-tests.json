@@ -8,6 +8,8 @@
   "include": [
     "src/shared/calendar.ts",
     "src/shared/calendar.test.ts",
+    "src/shared/departmentPlanPeriod.ts",
+    "src/shared/departmentPlanPeriod.test.ts",
     "src/shared/types.ts",
     "src/shared/taskCalendarPresentation.ts",
     "src/shared/taskCalendarPresentation.test.ts",

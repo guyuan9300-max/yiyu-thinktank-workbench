@@ -5,6 +5,7 @@ import {
   getTaskCalendarPlacement,
   getTaskDeadline,
   getTaskDisplayTime,
+  getNextSequentialTaskStartDate,
   getTaskRescheduleDurationMinutes,
   getTaskScheduleRange,
   isTaskInCurrentWeek,
@@ -46,6 +47,22 @@ test('date-only legacy dueDate becomes a deadline-only calendar item', () => {
   assert.equal(deadline?.getDate(), 20);
   assert.equal(getTaskScheduleRange(record), null);
   assert.equal(getTaskCalendarPlacement(record).kind, 'deadlineOnly');
+});
+
+test('sequential template steps start after the previous occupied day', () => {
+  const next = getNextSequentialTaskStartDate(new Date(2026, 6, 28), 1, 0);
+
+  assert.equal(next.getFullYear(), 2026);
+  assert.equal(next.getMonth(), 6);
+  assert.equal(next.getDate(), 29);
+});
+
+test('sequential template delay counts idle days after the previous task ends', () => {
+  const next = getNextSequentialTaskStartDate(new Date(2026, 6, 28), 2, 1);
+
+  assert.equal(next.getFullYear(), 2026);
+  assert.equal(next.getMonth(), 6);
+  assert.equal(next.getDate(), 31);
 });
 
 test('timed legacy dueDate becomes a scheduled calendar block', () => {

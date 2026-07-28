@@ -165,9 +165,8 @@ def process_meeting_minute(
 ) -> MinuteProcessResult:
     """端到端处理一段会议纪要.
 
-    R2 fix-2 (2026-05-23 B sync 后):
-      · idempotency_key 真传给 log_agent_run_start (缺口 1)
-      · 末尾写一条 event_line_activity 不依赖 derive_all (缺口 3)
+    会议分析可以产生候选事实、风险、承诺和任务草稿，但只有显式
+    eventLineId/任务关联命令可以建立正式事件线事实。
     """
     from app.services.agent_governance import (
         log_agent_run_start, log_agent_run_complete,
@@ -404,75 +403,13 @@ def process_meeting_minute(
         except Exception as exc:
             errors.append(f"写 clarification 失败: {exc}")
 
-    # 9. 跑派生器 (补 V2.5 P0-1 链路, 让新写入的 facts 派生到时间线)
+    # 9. 跑可重建语义投影。原子事实不得写入正式事件线。
     try:
-        d = derive_all(db, client_id)
-        new_event_line_count = d.event_line_activities_new
+        derive_all(db, client_id)
+        new_event_line_count = 0
     except Exception as exc:
         errors.append(f"derive_all 失败: {exc}")
         new_event_line_count = 0
-
-    # 9b. R2 fix-2 缺口 3 · 会议本身直写 event_line_activity (不依赖 derive_all)
-    # B sync d2eb27d 实测: derive_all 对 测试论坛A/测试机构A 返回 ela+0 (客户可能无 event_line 或派生条件未触发)
-    # 修法: 把"本次会议"作为一条 ela 直写, 让时间线真长.
-    try:
-        # 找客户的 event_line; 没有就 fallback 建一条"客户主线"
-        el_row = db.fetchone(
-            """
-            SELECT id
-            FROM event_lines
-            WHERE primary_client_id = ?
-              AND COALESCE(sandbox_id, '') = ?
-              AND COALESCE(organization_id, '') = ?
-              AND visibility_scope = 'project_public'
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """,
-            (client_id, sandbox_id, organization_id),
-        )
-        if el_row:
-            event_line_id = dict(el_row)["id"]
-        else:
-            event_line_id = f"el_meeting_{uuid.uuid4().hex[:20]}"
-            db.execute(
-                """INSERT INTO event_lines (
-                    id, sandbox_id, organization_id, visibility_scope,
-                    primary_client_id, name, stage, status,
-                    current_blocker, next_step, created_at, updated_at
-                ) VALUES (?, ?, ?, 'project_public', ?, ?, '进行中', 'active', '', '', ?, ?)""",
-                (event_line_id, sandbox_id, organization_id, client_id, f"{client_name} 主线", now, now),
-            )
-        # 抽 meeting 时间 (从第 1 条 fact 的 time 或当前时间)
-        meeting_time = now
-        for f in extracted_facts:
-            if isinstance(f, dict) and f.get("time"):
-                meeting_time = str(f["time"])
-                break
-        # 写 ela (会议本身)
-        ela_id = f"ela_meeting_{uuid.uuid4().hex[:20]}"
-        db.execute(
-            """INSERT INTO event_line_activities (
-                id, event_line_id, source_type, source_id, happened_at,
-                actor_id, actor_name, title, summary, metadata_json,
-                is_key, created_at
-            ) VALUES (?, ?, 'meeting_minute', ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
-            (
-                ela_id, event_line_id, run_id, meeting_time,
-                actor_id, client_name,
-                f"{client_name} · 会议纪要处理 ({len(new_facts)} 事实 {len(new_risks)} 风险)",
-                minute_text[:500],
-                json.dumps({
-                    "run_id": run_id,
-                    "facts": len(new_facts),
-                    "risks": len(new_risks),
-                    "commitments": len(new_commitments),
-                }, ensure_ascii=False),
-                now,
-            ),
-        )
-        new_event_line_count += 1  # 直写本次会议 ela
-    except Exception as exc:
-        errors.append(f"写 meeting ela 失败: {exc}")
 
     # 10. 跑冲突检测 (跨源印证)
     try:

@@ -4,27 +4,27 @@ import test from 'node:test';
 
 const app = fs.readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
 
-test('事件线列表和任务编辑器的“编辑”入口真正打开当前态编辑模式', () => {
-  assert.match(app, /openEventLineDetail\(selectedEventLineSummary\.id, \{ clarify: true \}\)/);
-  assert.match(app, /openEventLineDetail\(el\.id, \{ clarify: true \}\)/);
-  assert.match(app, /aria-label="编辑事件线当前态"/);
-  assert.match(app, /onClick=\{\(\) => void handleSaveEventLineClarification\(\)\}/);
+test('事件线列表和任务编辑器统一打开六标签工作区', () => {
+  assert.match(app, /const openEventLineDetail = async \(eventLineId: string\) => \{[\s\S]*setReportEventLineId\(eventLineId\)/);
+  assert.match(app, /const handleEditEventLineFromTask = \(\) => \{[\s\S]*setReportEventLineId\(selectedEventLineSummary\.id\)/);
+  assert.match(app, /<EventLineReportPanel[\s\S]*eventLineId=\{reportEventLineId\}/);
+  assert.match(app, /const ENABLE_LEGACY_EVENT_LINE_DETAIL: boolean = false/);
 });
 
-test('事件线当前态保存失败保留草稿与编辑态，成功才退出', () => {
-  const start = app.indexOf('const handleSaveEventLineClarification');
-  const end = app.indexOf('const handleGenerateEventLineClarification', start);
+test('事件线结构管理云端成功后才更新本地镜像并关闭弹窗', () => {
+  const start = app.indexOf('const handleSaveEventLineStructure');
+  const end = app.indexOf('const handleSaveEventLineClarification', start);
   assert.ok(start >= 0 && end > start);
   const handler = app.slice(start, end);
 
-  assert.match(handler, /const updated = await updateEventLine/);
+  assert.match(handler, /updated = await reparentEventLine/);
+  assert.match(handler, /updated = await updateEventLine/);
   assert.ok(
-    handler.indexOf('await updateEventLine') < handler.indexOf('setIsEventLineClarifyMode(false)'),
-    'editor may close only after the authoritative update succeeds',
+    handler.indexOf('await updateEventLine') < handler.indexOf('setEventLineStructureDraft(null)'),
+    'management dialog may close only after the authoritative update succeeds',
   );
-  const failureBranch = handler.slice(handler.indexOf('} catch (error)'));
-  assert.doesNotMatch(failureBranch, /setIsEventLineClarifyMode\(false\)/);
-  assert.doesNotMatch(failureBranch, /setEventLineClarificationDraft/);
+  const failureBranch = handler.slice(handler.lastIndexOf('} catch (error)'));
+  assert.doesNotMatch(failureBranch, /setEventLineStructureDraft\(null\)/);
 });
 
 test('本地权威工作空间不会因缺少云登录而清空事件线缓存', () => {

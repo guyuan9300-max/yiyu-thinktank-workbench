@@ -958,7 +958,7 @@ class DemoDataResponse(BaseModel):
     topics: int
     handbookEntries: int
     sandboxId: str
-    primaryClientId: str | None = None
+    primaryClientId: str | None = Field(default=None, min_length=1)
 
 
 class ActivityLogRecord(BaseModel):
@@ -1029,6 +1029,9 @@ class ClientSummary(BaseModel):
     # 所有非工作台 view 的下拉默认不展示;工作台搜索时还能找回
     isFrozen: bool = False
     frozenAt: str | None = None
+    syncStatus: Literal["local", "syncing", "synced", "pending", "error"] | None = None
+    cloudId: str | None = None
+    lastSyncError: str | None = None
 
 
 class ClientFolder(BaseModel):
@@ -3029,12 +3032,25 @@ class EventLineSourceStatusRecord(BaseModel):
     projectOptions: list[EventLineProjectFilterOptionRecord] = []
 
 
+class EventLineViewerCapabilities(BaseModel):
+    canView: bool = True
+    canContribute: bool = False
+    canManageStructure: bool = False
+    canArchive: bool = False
+    canReopen: bool = False
+    canMerge: bool = False
+    canReparentProject: bool = False
+    canAddParticipants: bool = False
+    canManageParticipants: bool = False
+    canSetMilestone: bool = False
+
+
 class EventLineRecord(BaseModel):
     id: str
     name: str
     kind: Literal["project_line", "issue_line", "coordination_line", "case_line", "custom"] = "custom"
     status: Literal["active", "blocked", "paused", "done", "archived"] = "active"
-    visibilityScope: Literal["private", "project_public"] = "project_public"
+    visibilityScope: Literal["private", "department", "project_public"] = "project_public"
     businessCategory: str | None = None
     stage: str | None = None
     summary: str | None = None
@@ -3043,8 +3059,13 @@ class EventLineRecord(BaseModel):
     recentDecision: str | None = None
     nextStep: str | None = None
     evidenceCount: int = 0
+    taskCount: int = 0
+    attachmentCount: int = 0
+    activityCount: int = 0
     ownerId: str | None = None
     ownerName: str | None = None
+    createdByUserId: str | None = None
+    createdByName: str | None = None
     primaryClientId: str | None = None
     primaryClientName: str | None = None
     primaryDepartmentId: str | None = None
@@ -3052,13 +3073,17 @@ class EventLineRecord(BaseModel):
     participantIds: list[str] = Field(default_factory=list)
     closedAt: str | None = None
     closedByUserId: str | None = None
-    syncStatus: Literal["local", "syncing", "synced", "pending", "error"] | None = None
+    syncStatus: Literal["local", "syncing", "synced", "pending", "error", "remote_missing"] | None = None
     cloudId: str | None = None
     pendingSyncAction: Literal["create", "update", "archive"] | None = None
     lastSyncError: str | None = None
     completenessScore: int = 0
     completenessStatus: Literal["insufficient", "summary_ready", "forecast_ready", "high_confidence"] = "insufficient"
     completenessMissingSlots: list[str] = Field(default_factory=list)
+    readinessLevel: Literal["incomplete", "general", "substantial"] = "incomplete"
+    readinessMissingItems: list[str] = Field(default_factory=list)
+    version: int = 1
+    viewerCapabilities: EventLineViewerCapabilities = Field(default_factory=EventLineViewerCapabilities)
     createdAt: str
     updatedAt: str
 
@@ -3097,6 +3122,10 @@ class EventLineAttachmentRecord(BaseModel):
     uploadedAt: str = ""
     localPath: str | None = None
     previewUrl: str | None = None
+    parseStatus: Literal["uploaded", "queued", "parsing", "ready", "partial_ready", "failed", "missing_source"] = "uploaded"
+    parseError: str | None = None
+    parseJobId: str | None = None
+    parseUpdatedAt: str | None = None
 
 
 class EventLineApprovalNodeRecord(BaseModel):
@@ -3116,7 +3145,7 @@ class EventLineCreatePayload(BaseModel):
     name: str = Field(min_length=1)
     kind: Literal["project_line", "issue_line", "coordination_line", "case_line", "custom"] = "custom"
     status: Literal["active", "blocked", "paused", "done", "archived"] = "active"
-    visibilityScope: Literal["private", "project_public"] = "project_public"
+    visibilityScope: Literal["private", "department", "project_public"] = "department"
     businessCategory: str | None = None
     stage: str | None = None
     summary: str | None = None
@@ -3132,9 +3161,11 @@ class EventLineCreatePayload(BaseModel):
 
 
 class EventLineUpdatePayload(BaseModel):
+    expectedVersion: int | None = Field(default=None, ge=1)
     name: str | None = None
     kind: Literal["project_line", "issue_line", "coordination_line", "case_line", "custom"] | None = None
     status: Literal["active", "blocked", "paused", "done", "archived"] | None = None
+    visibilityScope: Literal["private", "department", "project_public"] | None = None
     businessCategory: str | None = None
     stage: str | None = None
     summary: str | None = None
@@ -3152,6 +3183,29 @@ class EventLineUpdatePayload(BaseModel):
 
 class EventLineMergePayload(BaseModel):
     sourceIds: list[str] = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+
+
+class EventLineVersionMutationPayload(BaseModel):
+    expectedVersion: int | None = Field(default=None, ge=1)
+
+
+class EventLineReparentPreviewRecord(BaseModel):
+    eventLineId: str
+    eventLineName: str
+    currentClientId: str | None = None
+    currentClientName: str | None = None
+    targetClientId: str
+    targetClientName: str
+    taskCount: int = 0
+    taskAttachmentCount: int = 0
+    eventLineAttachmentCount: int = 0
+    reportCount: int = 0
+
+
+class EventLineReparentPayload(BaseModel):
+    targetClientId: str = Field(min_length=1)
+    expectedVersion: int = Field(ge=1)
 
 
 class EventLineTaskCandidateRecord(BaseModel):
@@ -3167,13 +3221,15 @@ class EventLineTaskCandidateRecord(BaseModel):
 
 
 class EventLineTaskLinkPayload(BaseModel):
-    expectedUpdatedAt: str = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+    expectedUpdatedAt: str | None = None
     allowReassign: bool = False
 
 
 class EventLineMilestoneMutationPayload(BaseModel):
     isMilestone: bool
-    expectedUpdatedAt: str = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+    expectedUpdatedAt: str | None = None
 
 
 class EventLineMergePreviewItemRecord(BaseModel):
@@ -3191,6 +3247,33 @@ class EventLineMergePreviewRecord(BaseModel):
 
 class EventLineClarificationDraftPayload(BaseModel):
     conversationText: str = Field(min_length=1)
+
+
+class EventLineGoalPolishPayload(BaseModel):
+    text: str = Field(min_length=1)
+
+
+class EventLineBackgroundDraftPayload(BaseModel):
+    instruction: str = ""
+
+
+class EventLineDraftRecord(BaseModel):
+    draft: str
+    citations: list[dict[str, str]] = Field(default_factory=list)
+    warning: str | None = None
+
+
+class EventLineReadinessFindingRecord(BaseModel):
+    title: str
+    reason: str
+    suggestion: str
+
+
+class EventLineReadinessAnalysisRecord(BaseModel):
+    summary: str
+    findings: list[EventLineReadinessFindingRecord] = Field(default_factory=list)
+    deterministicMissingItems: list[str] = Field(default_factory=list)
+    analyzedAt: str
 
 
 class EventLineClarificationDraftRecord(BaseModel):
@@ -8982,6 +9065,8 @@ class ReportRunSummary(BaseModel):
     id: str
     client_id: str
     event_line_id: str | None
+    narrative_rev: int = 0
+    input_fingerprint: str = ""
     period_start: str | None
     period_end: str | None
     intent_hint: str | None

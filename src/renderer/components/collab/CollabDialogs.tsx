@@ -146,7 +146,10 @@ export function CollabPreviewDialog({
               <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-[#5B7BFE]">协作同步</p>
               <h2 className="mt-2 text-[22px] font-bold text-gray-900">{actionLabel}</h2>
               <p className="mt-2 text-[13px] leading-6 text-gray-500">
-                当前仓库：{preview.status.repoName || '未命名仓库'} · 分支 {preview.status.branch || '未知'}
+                源码仓库：{preview.status.repoName || '未命名仓库'} · 远端目标 {preview.status.remoteTarget || 'origin/main'}
+                {preview.status.branch && preview.status.branch !== 'main'
+                  ? ` · 本地工作分支 ${preview.status.branch}`
+                  : ''}
               </p>
             </div>
             <button

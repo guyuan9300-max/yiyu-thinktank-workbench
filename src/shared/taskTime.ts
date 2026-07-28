@@ -114,6 +114,16 @@ export function addTaskDays(baseDate: Date, days: number) {
   return new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + days);
 }
 
+export function getNextSequentialTaskStartDate(
+  previousStartDate: Date,
+  previousDurationDays: number,
+  daysAfterPrevious: number,
+) {
+  const occupiedDays = Math.max(1, Math.ceil(previousDurationDays || 0));
+  const idleDays = Math.max(0, Math.floor(daysAfterPrevious || 0));
+  return addTaskDays(previousStartDate, occupiedDays + idleDays);
+}
+
 export function parseTaskDateValue(value?: string | null) {
   if (!value) return null;
   const { date } = splitTaskDateTime(value);

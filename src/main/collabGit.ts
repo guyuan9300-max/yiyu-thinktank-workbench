@@ -55,7 +55,10 @@ type ParsedDiffEntry = {
 type RepoSnapshot = {
   repoPath: string | null;
   repoName: string | null;
+  remoteUrl: string | null;
+  remoteTarget: string | null;
   suggestedRepoPath: string | null;
+  preferredRepoPath: string | null;
   gitRepoPath: string | null;
   scopeRelativePath: string | null;
   isConfigured: boolean;
@@ -81,6 +84,7 @@ type RepoSnapshot = {
 type RepoOptions = {
   repoPath?: string | null;
   suggestedCandidates: string[];
+  preferredRepoPath?: string | null;
   fetchRemote?: boolean;
   appDbPath?: string | null;
   targetCommit?: string | null;
@@ -116,6 +120,7 @@ type EffectDraft = {
 const MAX_EFFECT_DIFF_PREVIEW_CHARS = 3000;
 const GITHUB_PROXY_FALLBACK = 'http://127.0.0.1:7897';
 const REMOTE_GIT_SUBCOMMANDS = new Set(['fetch', 'push', 'pull', 'ls-remote']);
+const COLLAB_REMOTE_TARGET = 'origin/main';
 
 const GENERIC_RULE_EFFECT_IDS = new Set([
   'renderer-general',
@@ -1524,6 +1529,27 @@ async function resolveGitRepoTopLevel(targetPath: string) {
   return repoRoot ? normalizeRepoPath(repoRoot) : null;
 }
 
+async function resolveRepoIdentity(repoRoot: string, fallbackPath: string) {
+  const remote = await runGit(repoRoot, ['remote', 'get-url', 'origin'], { allowNonZero: true });
+  if (remote.exitCode === 0) {
+    const remoteUrl = remote.stdout.trim();
+    const raw = remoteUrl.replace(/[\\/]+$/, '').replace(/\.git$/i, '');
+    const remoteName = raw.split(/[/:]/).filter(Boolean).at(-1);
+    if (remoteName) {
+      return {
+        repoName: remoteName,
+        remoteUrl,
+        remoteTarget: COLLAB_REMOTE_TARGET,
+      };
+    }
+  }
+  return {
+    repoName: path.basename(fallbackPath),
+    remoteUrl: null,
+    remoteTarget: null,
+  };
+}
+
 async function listFilesRecursively(targetPath: string): Promise<string[]> {
   const stat = await fs.promises.stat(targetPath).catch(() => null);
   if (!stat) return [];
@@ -1595,10 +1621,7 @@ function createStatusText(
   if (!snapshot.isValid) return '当前目录不是有效 Git 仓库。';
   if (snapshot.hasUnmergedPaths) return '检测到 Git 冲突，请先手工收口。';
   if (!snapshot.isMainBranch) {
-    if (suggestedRepoPath) {
-      return `当前工作目录在 ${snapshot.branch || '未知'} 分支，系统会改用 main 基线仓库继续。`;
-    }
-    return `当前分支是 ${snapshot.branch || '未知'}，请先切回 main。`;
+    return `本地工作分支为 ${snapshot.branch || '未知'}，协作目标为 ${COLLAB_REMOTE_TARGET}。`;
   }
   if (snapshot.behindCount > 0 && snapshot.localChangeCount > 0) {
     return `main 落后 ${snapshot.behindCount} 个提交，且本地还有 ${snapshot.localChangeCount} 项改动。`;
@@ -1633,12 +1656,19 @@ async function resolvePullTargetRevision(context: RepoWorkContext, targetCommit?
 
 async function collectRepoSnapshot(options: RepoOptions): Promise<RepoSnapshot> {
   const repoPath = options.repoPath ? normalizeRepoPath(options.repoPath) : null;
-  const suggestedRepoPath = await findSuggestedCollabRepoPath(options.suggestedCandidates);
+  const preferredRepoPath = options.preferredRepoPath
+    ? await findSuggestedCollabRepoPath([options.preferredRepoPath])
+    : null;
+  const suggestedRepoPath = preferredRepoPath
+    || await findSuggestedCollabRepoPath(options.suggestedCandidates);
   if (!repoPath) {
     return {
       repoPath: null,
       repoName: null,
+      remoteUrl: null,
+      remoteTarget: null,
       suggestedRepoPath,
+      preferredRepoPath,
       gitRepoPath: null,
       scopeRelativePath: null,
       isConfigured: false,
@@ -1664,7 +1694,10 @@ async function collectRepoSnapshot(options: RepoOptions): Promise<RepoSnapshot> 
     return {
       repoPath,
       repoName: path.basename(repoPath),
+      remoteUrl: null,
+      remoteTarget: null,
       suggestedRepoPath,
+      preferredRepoPath,
       gitRepoPath: null,
       scopeRelativePath: null,
       isConfigured: true,
@@ -1687,6 +1720,7 @@ async function collectRepoSnapshot(options: RepoOptions): Promise<RepoSnapshot> 
   }
   const scopeRelativePath = computeScopeRelativePath(repoRoot, repoPath);
   const gitContext = createRepoWorkContext(repoPath, repoRoot, scopeRelativePath);
+  const repoIdentity = await resolveRepoIdentity(repoRoot, repoPath);
 
   await exportSharedSettingsToRepo(repoPath, options.appDbPath);
 
@@ -1718,26 +1752,16 @@ async function collectRepoSnapshot(options: RepoOptions): Promise<RepoSnapshot> 
   const parsedHeader = parseBranchHeader(branchHeader);
   const { branch } = parsedHeader;
   let { aheadCount, behindCount } = parsedHeader;
-  // Fallback: when local main has no upstream tracking (e.g. branch recreated, git config wiped),
-  // `git status --branch` won't report ahead/behind. Re-derive via rev-list against origin/main so
-  // we never silently treat "behind" as 0 and skip the merge before pushing.
-  if (branch === 'main' && aheadCount === 0 && behindCount === 0) {
-    try {
-      const counts = await runGit(
-        gitContext.gitRepoPath,
-        ['rev-list', '--left-right', '--count', 'origin/main...HEAD'],
-        { allowNonZero: true },
-      );
-      const [behindStr, aheadStr] = counts.stdout.trim().split(/\s+/);
-      const behindFallback = Number(behindStr) || 0;
-      const aheadFallback = Number(aheadStr) || 0;
-      if (behindFallback > 0 || aheadFallback > 0) {
-        behindCount = behindFallback;
-        aheadCount = aheadFallback;
-      }
-    } catch {
-      // origin/main may not exist yet (no remote); keep zeros.
-    }
+  // 协作状态始终相对 origin/main 计算；功能分支自己的 upstream 不能代替 main。
+  const counts = await runGit(
+    gitContext.gitRepoPath,
+    ['rev-list', '--left-right', '--count', 'origin/main...HEAD'],
+    { allowNonZero: true },
+  );
+  if (counts.exitCode === 0) {
+    const [behindStr, aheadStr] = counts.stdout.trim().split(/\s+/);
+    behindCount = Number(behindStr) || 0;
+    aheadCount = Number(aheadStr) || 0;
   }
   const remoteDiffResult = await runGit(gitContext.gitRepoPath, ['diff', '--name-status', '--find-renames=50%', `HEAD..${remoteTargetRevision}`, ...scopedGitArgs], {
     allowNonZero: true,
@@ -1764,8 +1788,11 @@ async function collectRepoSnapshot(options: RepoOptions): Promise<RepoSnapshot> 
   };
   return {
     repoPath,
-    repoName: path.basename(repoPath),
+    repoName: repoIdentity.repoName,
+    remoteUrl: repoIdentity.remoteUrl,
+    remoteTarget: repoIdentity.remoteTarget,
     suggestedRepoPath,
+    preferredRepoPath,
     gitRepoPath: gitContext.gitRepoPath,
     scopeRelativePath: gitContext.scopeRelativePath,
     ...snapshotBase,
@@ -1784,7 +1811,10 @@ function snapshotToStatus(snapshot: RepoSnapshot): CollabRepoStatus {
   return {
     repoPath: snapshot.repoPath,
     repoName: snapshot.repoName,
+    remoteUrl: snapshot.remoteUrl,
+    remoteTarget: snapshot.remoteTarget,
     suggestedRepoPath: snapshot.suggestedRepoPath,
+    preferredRepoPath: snapshot.preferredRepoPath,
     workingRepoPath: snapshot.gitRepoPath,
     workingBranch: snapshot.branch,
     workingChangeCount: snapshot.localChangeCount,
@@ -2232,6 +2262,76 @@ async function ensureNoConflictMarkers(context: RepoWorkContext) {
   }
 }
 
+const SAFE_MAIN_PUSH_MAX_ATTEMPTS = 3;
+
+function gitFailureDetail(result: RunCommandResult, fallback: string) {
+  return (result.stderr || result.stdout || fallback).trim();
+}
+
+function isNonFastForwardPushFailure(result: RunCommandResult) {
+  const detail = `${result.stderr}\n${result.stdout}`.toLowerCase();
+  return detail.includes('non-fast-forward')
+    || detail.includes('(fetch first)')
+    || detail.includes('remote contains work that you do not')
+    || detail.includes('updates were rejected because the remote contains work')
+    || (
+      detail.includes('cannot lock ref')
+      && detail.includes('failed to update ref')
+    );
+}
+
+async function rebaseOntoLatestOriginMain(
+  context: RepoWorkContext,
+  fallbackBranchName: string,
+) {
+  const fetchResult = await runGit(context.gitRepoPath, ['fetch', 'origin'], { allowNonZero: true });
+  if (fetchResult.exitCode !== 0) {
+    throw new Error(gitFailureDetail(fetchResult, 'git fetch origin 失败'));
+  }
+
+  const rebaseResult = await runGit(context.gitRepoPath, ['rebase', 'origin/main'], { allowNonZero: true });
+  if (rebaseResult.exitCode !== 0) {
+    await runGit(context.gitRepoPath, ['rebase', '--abort'], { allowNonZero: true });
+    const detail = gitFailureDetail(rebaseResult, 'git rebase origin/main 失败');
+    throw new Error(`${detail}。main 没有被推送；可先用同步预览查看远端变化，或发布协作分支 ${fallbackBranchName} 作为备份后交给 Codex/Claude 收口。`);
+  }
+
+  const containsLatestMain = await runGit(
+    context.gitRepoPath,
+    ['merge-base', '--is-ancestor', 'origin/main', 'HEAD'],
+    { allowNonZero: true },
+  );
+  if (containsLatestMain.exitCode !== 0) {
+    throw new Error('已获取远端 main，但本地提交未能衔接到该版本；为避免覆盖远端，已停止推送。');
+  }
+
+  await ensureNoConflictMarkers(context);
+}
+
+async function pushHeadToMainWithRemoteRaceRetry(
+  context: RepoWorkContext,
+  fallbackBranchName: string,
+) {
+  for (let attempt = 1; attempt <= SAFE_MAIN_PUSH_MAX_ATTEMPTS; attempt += 1) {
+    const pushResult = await runGit(
+      context.gitRepoPath,
+      ['-c', 'http.version=HTTP/1.1', 'push', 'origin', 'HEAD:main'],
+      { allowNonZero: true },
+    );
+    if (pushResult.exitCode === 0) return;
+
+    const detail = gitFailureDetail(pushResult, 'git push origin HEAD:main 失败');
+    if (!isNonFastForwardPushFailure(pushResult)) {
+      throw new Error(detail);
+    }
+    if (attempt === SAFE_MAIN_PUSH_MAX_ATTEMPTS) {
+      throw new Error(`远端 main 在本次安全推送期间连续更新，已停止重试且没有强制覆盖远端。最后一次错误：${detail}`);
+    }
+
+    await rebaseOntoLatestOriginMain(context, fallbackBranchName);
+  }
+}
+
 export async function getCollabRepoStatus(options: RepoOptions): Promise<CollabRepoStatus> {
   const snapshot = await collectRepoSnapshot(options);
   return snapshotToStatus(snapshot);
@@ -2258,7 +2358,6 @@ export async function previewPushToMain(options: RepoOptions): Promise<PushPrevi
   const notices: string[] = [];
   if (!snapshot.isConfigured) executionBlockReason = '还没有绑定源码目录，先选一个 Git 仓库后再继续。';
   else if (!snapshot.isValid) executionBlockReason = '当前目录不是有效 Git 仓库，请重新绑定源码目录。';
-  else if (!snapshot.isMainBranch) executionBlockReason = '当前不在 main 分支，先切回 main 再继续。';
   else if (snapshot.hasUnmergedPaths) executionBlockReason = '检测到 Git 冲突，先手工收口后再执行。';
   // P1-1: fetch origin 失败时阻断 push,防止用过期 origin/main 算 behindCount=0 强推覆盖远端
   else if (snapshot.fetchFailed) executionBlockReason = `无法连上 origin (${snapshot.fetchErrorMessage || 'fetch failed'}),先确认 GitHub 网络/凭据再推送。`;
@@ -2267,6 +2366,9 @@ export async function previewPushToMain(options: RepoOptions): Promise<PushPrevi
     : '当前没有可提交的本地文件改动。';
   if (!executionBlockReason && snapshot.aheadCount > 0) {
     notices.push(`你本地还有 ${snapshot.aheadCount} 个已提交但未推送的 commit。确认后会和本次本地改动一起推送到 GitHub main。`);
+  }
+  if (!executionBlockReason && !snapshot.isMainBranch) {
+    notices.push(`当前本地工作分支为 ${snapshot.branch || '未知'}；软件已确认远端目标为 ${COLLAB_REMOTE_TARGET}，会先衔接最新 main，再安全推送到 main。`);
   }
   if (!executionBlockReason && snapshot.behindCount > 0) {
     notices.push(`main 最新版本比你本地多 ${snapshot.behindCount} 个提交。确认后会先尝试自动 rebase 到最新 main；成功后推送 main，失败则不改远端 main，并提示改用预览/协作分支兜底。`);
@@ -2334,20 +2436,8 @@ export async function pushSafelyToMain(
       }
     }
 
-    const fetchResult = await runGit(context.gitRepoPath, ['fetch', 'origin'], { allowNonZero: true });
-    if (fetchResult.exitCode !== 0) {
-      throw new Error((fetchResult.stderr || fetchResult.stdout || 'git fetch origin 失败').trim());
-    }
-
-    const rebaseResult = await runGit(context.gitRepoPath, ['rebase', 'origin/main'], { allowNonZero: true });
-    if (rebaseResult.exitCode !== 0) {
-      await runGit(context.gitRepoPath, ['rebase', '--abort'], { allowNonZero: true });
-      const detail = (rebaseResult.stderr || rebaseResult.stdout || 'git rebase origin/main 失败').trim();
-      throw new Error(`${detail}。main 没有被推送；可先用同步预览查看远端变化，或发布协作分支 ${fallbackBranchName} 作为备份后交给 Codex/Claude 收口。`);
-    }
-
-    await ensureNoConflictMarkers(context);
-    await runGit(context.gitRepoPath, ['-c', 'http.version=HTTP/1.1', 'push', 'origin', 'HEAD:main']);
+    await rebaseOntoLatestOriginMain(context, fallbackBranchName);
+    await pushHeadToMainWithRemoteRaceRetry(context, fallbackBranchName);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`安全推送 main 失败：${detail}`);

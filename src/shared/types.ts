@@ -738,6 +738,9 @@ export interface ClientSummary {
   // 全局冷冻:true 表示该项目被冷冻,所有自动 job/列表/下拉都跳过
   isFrozen?: boolean;
   frozenAt?: string | null;
+  syncStatus?: 'local' | 'syncing' | 'synced' | 'pending' | 'error' | null;
+  cloudId?: string | null;
+  lastSyncError?: string | null;
 }
 
 export interface ClientFolder {
@@ -2895,7 +2898,21 @@ export interface TaskProjectContext {
 
 export type EventLineKind = 'project_line' | 'issue_line' | 'coordination_line' | 'case_line' | 'custom';
 export type EventLineStatus = 'active' | 'blocked' | 'paused' | 'done' | 'archived';
-export type EventLineVisibilityScope = 'private' | 'project_public';
+export type EventLineVisibilityScope = 'private' | 'department' | 'project_public';
+export type EventLineReadinessLevel = 'incomplete' | 'general' | 'substantial';
+
+export interface EventLineViewerCapabilities {
+  canView: boolean;
+  canContribute: boolean;
+  canManageStructure: boolean;
+  canArchive: boolean;
+  canReopen: boolean;
+  canMerge: boolean;
+  canReparentProject: boolean;
+  canAddParticipants: boolean;
+  canManageParticipants: boolean;
+  canSetMilestone: boolean;
+}
 
 export interface EventLine {
   id: string;
@@ -2911,8 +2928,13 @@ export interface EventLine {
   recentDecision?: string | null;
   nextStep?: string | null;
   evidenceCount: number;
+  taskCount?: number;
+  attachmentCount?: number;
+  activityCount?: number;
   ownerId?: string | null;
   ownerName?: string | null;
+  createdByUserId?: string | null;
+  createdByName?: string | null;
   primaryClientId?: string | null;
   primaryClientName?: string | null;
   primaryDepartmentId?: string | null;
@@ -2920,13 +2942,17 @@ export interface EventLine {
   participantIds: string[];
   closedAt?: string | null;
   closedByUserId?: string | null;
-  syncStatus?: 'local' | 'syncing' | 'synced' | 'pending' | 'error' | null;
+  syncStatus?: 'local' | 'syncing' | 'synced' | 'pending' | 'error' | 'remote_missing' | null;
   cloudId?: string | null;
   pendingSyncAction?: 'create' | 'update' | 'archive' | null;
   lastSyncError?: string | null;
   completenessScore?: number;
   completenessStatus?: 'insufficient' | 'summary_ready' | 'forecast_ready' | 'high_confidence';
   completenessMissingSlots?: string[];
+  readinessLevel: EventLineReadinessLevel;
+  readinessMissingItems: string[];
+  version: number;
+  viewerCapabilities: EventLineViewerCapabilities;
   createdAt: string;
   updatedAt: string;
 }
@@ -2947,7 +2973,7 @@ export interface EventLineMergePreview {
 export interface EventLineActivity {
   id: string;
   eventLineId: string;
-  sourceType: 'task_activity' | 'meeting' | 'support_request' | 'review' | 'attachment' | 'manual_note' | 'merge';
+  sourceType: 'task_activity' | 'meeting' | 'meeting_minute' | 'support_request' | 'review' | 'attachment' | 'manual_note' | 'merge' | 'document_ingest' | 'atomic_fact';
   sourceId: string;
   happenedAt: string;
   actorId?: string | null;
@@ -2956,6 +2982,9 @@ export interface EventLineActivity {
   summary: string;
   metadata?: Record<string, unknown>;
   isKey?: boolean;
+  keySource?: '' | 'legacy_system' | 'human';
+  associationStatus?: 'confirmed' | 'historical_suggestion';
+  includeInNarrative?: boolean;
 }
 
 export interface EventLineDetail {
@@ -3306,6 +3335,8 @@ export interface EventLineNarrativeNode {
   linkedTaskIds: string[];
   linkedActivityIds: string[];
   linkedAttachmentIds: string[];
+  evidenceSummary: string;
+  evidenceGaps: string[];
 }
 
 export interface EventLineTimelineNarrative {
@@ -3320,6 +3351,29 @@ export interface EventLineTimelineNarrative {
   modelName: string;
   updatedAt: string;
   triggeredByDisplayName?: string;
+  outputKind: 'material_overview' | 'formal_mainline';
+  inputFingerprint: string;
+  isStale: boolean;
+  availabilityStatus: 'ready' | 'stale' | 'blocked';
+  availabilityReason: string;
+  missingRequirements: string[];
+}
+
+export interface EventLineDraft {
+  draft: string;
+  citations: Array<{ id: string; type: string; title: string }>;
+  warning?: string | null;
+}
+
+export interface EventLineReadinessAnalysis {
+  summary: string;
+  findings: Array<{
+    title: string;
+    reason: string;
+    suggestion: string;
+  }>;
+  deterministicMissingItems: string[];
+  analyzedAt: string;
 }
 
 export interface EventLineReportAttachment {
@@ -3335,8 +3389,12 @@ export interface EventLineReportAttachment {
   downloadUrl: string;
   openUrl?: string | null;
   actorName?: string | null;
+  purpose?: string | null;
   createdAt: string;
-  parseStatus?: 'ready' | 'pending' | 'missing_document' | 'missing_source' | 'unsupported' | string | null;
+  parseStatus?: 'uploaded' | 'queued' | 'parsing' | 'ready' | 'partial_ready' | 'failed' | 'missing_document' | 'missing_source' | 'unsupported' | string | null;
+  parseError?: string | null;
+  parseJobStatus?: string | null;
+  parseUpdatedAt?: string | null;
   parsedPreview?: string;
   chunkCount?: number;
   sectionCount?: number;
@@ -3381,6 +3439,11 @@ export interface EventLineReportSnapshot {
   timelineNodes?: EventLineTimelineNode[];
   participantNames: string[];
   snapshotAt: string;
+  canEdit: boolean;
+  sourceState: 'cloud_ready' | 'local_editable' | 'local_history' | 'sync_degraded';
+  readOnlyReason?: string | null;
+  taskMirrorStatus?: 'ready' | 'failed';
+  taskMirrorError?: string | null;
 }
 
 /** 事件线文档附件 — 为 PDF 汇报功能预留 */
@@ -3417,10 +3480,12 @@ export interface EventLineApprovalNode {
 }
 
 export interface EventLineMutationPayload {
+  expectedVersion?: number;
   id?: string | null;
   name: string;
   kind?: EventLineKind;
   status?: EventLineStatus;
+  visibilityScope?: EventLineVisibilityScope;
   businessCategory?: string | null;
   stage?: string | null;
   summary?: string | null;
@@ -7674,7 +7739,10 @@ export interface CollabEffectPreview {
 export interface CollabRepoStatus {
   repoPath: string | null;
   repoName: string | null;
+  remoteUrl?: string | null;
+  remoteTarget?: string | null;
   suggestedRepoPath?: string | null;
+  preferredRepoPath?: string | null;
   workingRepoPath?: string | null;
   workingBranch?: string | null;
   workingChangeCount?: number;
@@ -8098,6 +8166,8 @@ export interface ReportRunSummary {
   id: string;
   client_id: string;
   event_line_id: string | null;
+  narrative_rev: number;
+  input_fingerprint: string;
   period_start: string | null;
   period_end: string | null;
   intent_hint: string | null;

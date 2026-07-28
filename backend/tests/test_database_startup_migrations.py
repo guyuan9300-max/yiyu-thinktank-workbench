@@ -1076,3 +1076,12 @@ def test_successful_migration_marker_cleanup_failure_does_not_block(
         db, _ = guard_module.open_database_with_migration_guard(db_path, data_dir=tmp_path)
     assert db.conn.execute("PRAGMA user_version").fetchone()[0] == db_module.BACKEND_SCHEMA_VERSION
     db.conn.close()
+
+
+def test_current_database_records_run004_contract_identity(tmp_path: Path) -> None:
+    db = Database(tmp_path / "app.db")
+    try:
+        assert db.get_schema_version() == db_module.BACKEND_SCHEMA_VERSION
+        assert db.get_setting("database.contract_id") == db_module.BACKEND_DATABASE_CONTRACT_ID
+    finally:
+        db.conn.close()

@@ -491,8 +491,15 @@ def list_authorized_client_dna_rows(
 
     for row in rows:
         module_key = str(row["module_key"] or "").strip()
-        if str(row["source_kind"] or "manual") != "generated":
+        is_generated = str(row["source_kind"] or "manual") == "generated"
+        if not is_generated:
             decisions[module_key] = True
+            continue
+        # Authoritative consumers never return generated candidates. Avoid
+        # re-authorizing their potentially vast legacy source history merely
+        # to discard the candidates immediately afterwards.
+        if not include_generated_candidates:
+            decisions[module_key] = False
             continue
         authorization = authorize_derived_projection(
             db,

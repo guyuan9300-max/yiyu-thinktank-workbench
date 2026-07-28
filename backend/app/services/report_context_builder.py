@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.db import Database
-from app.services.event_line_access import event_line_is_shared_memory_eligible
 from app.services.derived_projection_access import (
     ORGANIZATION_NOTEBOOK_SNAPSHOT,
     authorize_derived_projection,
@@ -139,6 +138,7 @@ class ReportPromptContext:
     snapshot_current_blocker: str
     snapshot_recent_decision: str
     snapshot_next_step: str
+    formal_mainline_context: str = ""
 
     def render_for_prompt(self) -> str:
         lines: list[str] = []
@@ -184,6 +184,11 @@ class ReportPromptContext:
                 lines.append(f"- 下一步：{self.event_line_next_step}")
             if self.event_line_owner_name:
                 lines.append(f"- 负责人：{self.event_line_owner_name}")
+            lines.append("")
+
+        if self.formal_mainline_context:
+            lines.append("# 已确认的正式主线")
+            lines.append(self.formal_mainline_context)
             lines.append("")
 
         if self._has_org_content():
@@ -309,6 +314,7 @@ def build_report_prompt_context(
     intent_hint: str = "",
     audience_hint: str = "",
     tone_hint: str = "",
+    formal_mainline_context: str = "",
     max_entries: int = 30,
     activity_summary_chars: int = 240,
 ) -> ReportPromptContext:
@@ -349,7 +355,6 @@ def build_report_prompt_context(
               AND e.sandbox_id = ?
               AND s.organization_id = ?
               AND COALESCE(e.organization_id, '') IN ('', ?)
-              AND e.visibility_scope = 'project_public'
               AND e.primary_client_id = ?
             """,
             (
@@ -362,8 +367,6 @@ def build_report_prompt_context(
         )
         if event_line_row is None:
             raise ValueError(f"事件线不存在: {event_line_id}")
-        if not event_line_is_shared_memory_eligible(event_line_row):
-            raise ValueError("共享报告只能使用明确标记为项目公开的事件线")
 
     entries: list[dict[str, Any]] = []
     entries_truncated = False
@@ -531,4 +534,5 @@ def build_report_prompt_context(
         snapshot_next_step=str(
             _row_value(snapshot_row, "next_step", "") or ""
         ),
+        formal_mainline_context=formal_mainline_context.strip(),
     )

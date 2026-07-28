@@ -283,6 +283,53 @@ def test_sender_posts_the_captured_three_part_scope_with_the_batch() -> None:
     }
 
 
+def test_worker_hydrates_only_selected_batch_and_pauses_scope_on_cloud_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _make_db()
+    _insert_source(db, "source-a")
+    _insert_source(db, "source-b")
+    _enqueue(db)
+    db.execute("DELETE FROM team_source_document_lineage")
+    db.execute("DELETE FROM team_document_membership")
+
+    def fail_if_full_refresh_runs(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("background worker must not rebuild all lineage rows")
+
+    monkeypatch.setattr(
+        team_sync_executor,
+        "refresh_source_document_lineage",
+        fail_if_full_refresh_runs,
+    )
+
+    class _NotFound(RuntimeError):
+        status_code = 404
+
+    def cloud_request(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise _NotFound("unsupported")
+
+    result = team_sync_executor.run_team_sync_once(
+        db,
+        cloud_request,
+        batch_size=1,
+        organization_id=ORG_ID,
+        sandbox_id=SANDBOX_ID,
+        cloud_instance_id=CLOUD_ID,
+    )
+
+    assert result["status"] == "cloud_unsupported"
+    statuses = db.fetchall(
+        "SELECT source_id, status FROM team_sync_state ORDER BY source_id"
+    )
+    assert [dict(row) for row in statuses] == [
+        {"source_id": "source-a", "status": "cloud_unsupported"},
+        {"source_id": "source-b", "status": "cloud_unsupported"},
+    ]
+    assert db.fetchone(
+        "SELECT COUNT(*) AS n FROM team_source_document_lineage"
+    )["n"] == 1
+
+
 def test_synced_source_revoke_requeues_close_in_the_same_authoritative_write() -> None:
     db = _make_db()
     _insert_source(db, "source-a")

@@ -446,6 +446,7 @@ def active_queryable_document_allowlist(
     if not normalized_client_id or not normalized.sandbox_id:
         return [], {}
 
+    references_were_supplied = document_references is not None
     references = tuple(
         sorted(
             {
@@ -459,6 +460,15 @@ def active_queryable_document_allowlist(
             }
         )
     )
+    # Callers that already selected candidate documents pass that candidate
+    # set here.  An explicit empty set means there is nothing to authorize; it
+    # must not be widened into the legacy "scan every document" behavior used
+    # when no reference filter is supplied at all.  On a large source registry
+    # that widening turns a cheap empty result into an unbounded lifecycle
+    # authority query while holding the shared database lock.
+    if references_were_supplied and not references:
+        return [], {}
+
     reference_sql = ""
     reference_params: tuple[str, ...] = ()
     if references:

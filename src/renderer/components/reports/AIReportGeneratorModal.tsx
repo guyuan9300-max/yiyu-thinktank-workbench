@@ -23,6 +23,7 @@ import {
   getLatestReportRun,
   getReportFileDownloadUrl,
   getReportRun,
+  publishReportRun,
   renderReport,
 } from '../../lib/api.js';
 
@@ -38,6 +39,9 @@ interface AIReportGeneratorModalProps {
   eventLineName?: string;
   clientName?: string;
   onClose: () => void;
+  embedded?: boolean;
+  initialRun?: ReportRunSummary | null;
+  onSaved?: (run: ReportRunSummary) => void;
   /**
    * 可选：让外层接管下载（例如 Electron 的 saveFileAs 系统对话框）。
    * 不提供则默认走 <a download> 浏览器下载。
@@ -78,6 +82,9 @@ export default function AIReportGeneratorModal({
   eventLineName,
   clientName,
   onClose,
+  embedded = false,
+  initialRun = null,
+  onSaved,
   onDownload,
 }: AIReportGeneratorModalProps): JSX.Element {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -97,12 +104,28 @@ export default function AIReportGeneratorModal({
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [run, setRun] = useState<ReportRunSummary | null>(null);
+  const [run, setRun] = useState<ReportRunSummary | null>(initialRun);
   const [pollEnabled, setPollEnabled] = useState(false);
   const pollRef = useRef<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    if (initialRun?.blueprint) {
+      setRun(initialRun);
+      setPhase(
+        initialRun.status === 'rendered' || initialRun.status === 'published'
+          ? 'rendered'
+          : initialRun.status === 'drafting'
+            ? 'drafting-sections'
+            : initialRun.status === 'failed'
+              ? 'failed'
+              : 'reviewing-blueprint',
+      );
+      setRestoring(false);
+      return () => {
+        cancelled = true;
+      };
+    }
     setRestoring(true);
     void getLatestReportRun(eventLineId)
       .then((latest) => {
@@ -137,7 +160,7 @@ export default function AIReportGeneratorModal({
     return () => {
       cancelled = true;
     };
-  }, [eventLineId]);
+  }, [eventLineId, initialRun]);
 
   const handleStart = useCallback(async () => {
     setErrorMsg(null);
@@ -223,6 +246,21 @@ export default function AIReportGeneratorModal({
     [run, onDownload],
   );
 
+  const handleSave = useCallback(async () => {
+    if (!run || run.status !== 'rendered') return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const saved = await publishReportRun(run.id);
+      setRun(saved);
+      onSaved?.(saved);
+    } catch (e) {
+      setErrorMsg(getErrorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [onSaved, run]);
+
   const handleRestart = useCallback(() => {
     setPhase('intent');
     setRun(null);
@@ -269,6 +307,7 @@ export default function AIReportGeneratorModal({
   }, [phase]);
 
   useEffect(() => {
+    if (embedded) return undefined;
     const dialog = dialogRef.current;
     if (!dialog) return undefined;
     const previouslyFocused =
@@ -317,7 +356,7 @@ export default function AIReportGeneratorModal({
       document.removeEventListener('keydown', handleDialogKeyDown, true);
       if (previouslyFocused?.isConnected) previouslyFocused.focus();
     };
-  }, []);
+  }, [embedded]);
 
   const allSectionsDone = useMemo(() => {
     if (!run) return false;
@@ -325,21 +364,22 @@ export default function AIReportGeneratorModal({
     return statuses.length > 0 && statuses.every((s) => s === 'done');
   }, [run]);
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+  const content = (
       <div
         ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
+        role={embedded ? 'region' : 'dialog'}
+        aria-modal={embedded ? undefined : true}
         aria-labelledby="ai-report-generator-title"
-        tabIndex={-1}
-        className="flex h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+        tabIndex={embedded ? undefined : -1}
+        className={embedded
+          ? 'flex min-h-[620px] w-full flex-col overflow-hidden rounded-xl border border-gray-200 bg-white'
+          : 'flex h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl'}
       >
         <Header
           eventLineName={eventLineName}
           clientName={clientName}
           phase={phase}
-          onClose={onClose}
+          onClose={embedded ? undefined : onClose}
         />
         <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
           {errorMsg && (
@@ -381,6 +421,7 @@ export default function AIReportGeneratorModal({
               run={run}
               onDownload={handleDownload}
               onRenderOther={(format) => void handleRender(format)}
+              onSave={() => void handleSave()}
               busy={busy}
               onRestart={handleRestart}
             />
@@ -391,6 +432,10 @@ export default function AIReportGeneratorModal({
           )}
         </div>
       </div>
+  );
+  return embedded ? content : (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+      {content}
     </div>
   );
 }
@@ -399,7 +444,7 @@ interface HeaderProps {
   eventLineName?: string;
   clientName?: string;
   phase: Phase;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
 function Header({ eventLineName, clientName, phase, onClose }: HeaderProps) {
@@ -418,14 +463,16 @@ function Header({ eventLineName, clientName, phase, onClose }: HeaderProps) {
           </p>
         </div>
       </div>
-      <button
-        type="button"
-        onClick={onClose}
-        className="rounded-lg p-1.5 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
-        aria-label="关闭"
-      >
-        <X size={18} />
-      </button>
+      {onClose && (
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-lg p-1.5 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
+          aria-label="关闭"
+        >
+          <X size={18} />
+        </button>
+      )}
     </div>
   );
 }
@@ -891,6 +938,7 @@ interface RenderedBlockProps {
   run: ReportRunSummary;
   onDownload: (format: ReportFileFormat) => void;
   onRenderOther: (format: ReportFileFormat) => void;
+  onSave: () => void;
   busy: boolean;
   onRestart: () => void;
 }
@@ -899,6 +947,7 @@ function RenderedBlock({
   run,
   onDownload,
   onRenderOther,
+  onSave,
   busy,
   onRestart,
 }: RenderedBlockProps) {
@@ -906,6 +955,7 @@ function RenderedBlock({
   const haveDocx = !!run.output_files?.docx;
   const haveMd = !!run.output_files?.md;
   const havePdf = !!run.output_files?.pdf;
+  const saved = run.status === 'published';
 
   return (
     <div className="space-y-4">
@@ -914,7 +964,7 @@ function RenderedBlock({
           <CheckCircle2 size={22} className="mt-0.5 flex-shrink-0 text-green-600" />
           <div>
             <h3 className="text-[14px] font-bold text-gray-900">
-              报告已生成
+              {saved ? '报告已保存' : '报告正文已生成'}
             </h3>
             <p className="mt-1 text-[12px] text-gray-600">
               {blueprint.title}（{blueprint.sections.length} 节）
@@ -923,7 +973,23 @@ function RenderedBlock({
         </div>
       </div>
 
-      <div className="space-y-2">
+      {!saved && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3">
+          <p className="text-[12px] leading-5 text-blue-800">
+            请先检查正文并保存。保存成功后，项目报告与下载入口才会生效。
+          </p>
+          <button
+            type="button"
+            onClick={onSave}
+            disabled={busy}
+            className="mt-2 rounded-md bg-blue-600 px-3 py-1.5 text-[11.5px] font-semibold text-white disabled:opacity-50"
+          >
+            {busy ? '保存中…' : '保存报告'}
+          </button>
+        </div>
+      )}
+
+      {saved && <div className="space-y-2">
         <FileRow
           label="Word 文档（.docx）"
           ready={haveDocx}
@@ -945,7 +1011,7 @@ function RenderedBlock({
           onGenerate={() => onRenderOther('pdf')}
           busy={busy}
         />
-      </div>
+      </div>}
 
       <div className="flex items-center justify-between border-t border-gray-100 pt-4">
         <button

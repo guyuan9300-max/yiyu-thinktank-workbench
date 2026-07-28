@@ -2,7 +2,7 @@ import { writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
 try { appendFileSync('/tmp/yiyu-thinktank-electron-bootstrap.log', `[${new Date().toISOString()}] [PROBE] main.ts top-of-file reached\n`); } catch {}
 import { app, BrowserWindow, dialog, ipcMain, protocol, screen, shell } from 'electron';
 try { appendFileSync('/tmp/yiyu-thinktank-electron-bootstrap.log', `[${new Date().toISOString()}] [PROBE] electron imported OK\n`); } catch {}
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -472,10 +472,73 @@ function rememberBackendLogLine(line: string) {
   }
 }
 
+function getInstalledSourceRepoCandidate() {
+  const receiptPath = path.join(
+    app.getPath('userData'),
+    'runtime',
+    'main-chain-rc',
+    'v0.3.4',
+    'install-receipt.json',
+  );
+  try {
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as {
+      sourceRepoPath?: unknown;
+      sourceApp?: unknown;
+    };
+    const candidates: string[] = [];
+    if (typeof receipt.sourceRepoPath === 'string' && receipt.sourceRepoPath.trim()) {
+      candidates.push(path.resolve(receipt.sourceRepoPath));
+    }
+    if (typeof receipt.sourceApp === 'string' && receipt.sourceApp.trim()) {
+      let current = path.dirname(path.resolve(receipt.sourceApp));
+      while (current !== path.dirname(current)) {
+        candidates.push(current);
+        current = path.dirname(current);
+      }
+    }
+    for (const candidate of Array.from(new Set(candidates))) {
+      const packagePath = path.join(candidate, 'package.json');
+      const gitPath = path.join(candidate, '.git');
+      if (!fs.existsSync(packagePath) || !fs.existsSync(gitPath)) continue;
+      const packageJson = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as { name?: unknown };
+      if (packageJson.name !== 'yiyu-thinktank-workbench') continue;
+      const remoteResult = spawnSync('git', ['-C', candidate, 'remote', 'get-url', 'origin'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (remoteResult.status !== 0) continue;
+      const remoteUrl = String(remoteResult.stdout || '')
+        .trim()
+        .replace(/[\\/]+$/, '')
+        .replace(/\.git$/i, '');
+      const remoteName = remoteUrl.split(/[/:]/).filter(Boolean).at(-1);
+      if (remoteName === 'yiyu-thinktank-workbench') {
+        return fs.realpathSync(candidate);
+      }
+    }
+  } catch {
+    // 正式发布包通常没有本机源码路径，继续使用手动选择与历史候选即可。
+  }
+  return null;
+}
+
+function resolveCollabRepoPath(requestedRepoPath?: string | null) {
+  return getInstalledSourceRepoCandidate() || requestedRepoPath || null;
+}
+
+function resolveCollabPayloadRepo<T extends { repoPath: string }>(payload: T): T {
+  const repoPath = resolveCollabRepoPath(payload.repoPath);
+  return repoPath && repoPath !== payload.repoPath
+    ? { ...payload, repoPath }
+    : payload;
+}
+
 function getCollabSuggestedCandidates() {
+  const installedSourceRepo = getInstalledSourceRepoCandidate();
   const visibleWorkspaceRepo = path.join(app.getPath('home'), 'openclaw', 'workspace', 'yiyu-thinktank-workbench');
   const hiddenWorkspaceRepo = path.join(app.getPath('home'), '.openclaw', 'workspace', 'yiyu-thinktank-workbench');
   return [
+    ...(installedSourceRepo ? [installedSourceRepo] : []),
     path.join(app.getPath('desktop'), '2.1同步'),
     visibleWorkspaceRepo,
     hiddenWorkspaceRepo,
@@ -2776,6 +2839,59 @@ function stopBackend() {
   ownsBackendProcess = false;
 }
 
+function childProcessHasExited(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function waitForChildProcessExit(
+  child: ChildProcessWithoutNullStreams,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (childProcessHasExited(child)) return true;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (exited: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(childProcessHasExited(child)), timeoutMs);
+    child.once('exit', onExit);
+  });
+}
+
+async function terminateOwnedBackendForRecovery(): Promise<void> {
+  const staleBackend = backendProcess;
+  if (!staleBackend || !ownsBackendProcess) return;
+  const stalePid = staleBackend.pid ?? 0;
+  appendElectronLaunchLog(
+    'INFO',
+    `[backend:recovery] warning: terminating unresponsive owned backend pid=${stalePid || 'unknown'}`,
+  );
+  staleBackend.kill('SIGTERM');
+  const exitedAfterTerm = await waitForChildProcessExit(staleBackend, 3_000);
+  if (!exitedAfterTerm) {
+    appendElectronLaunchLog(
+      'INFO',
+      `[backend:recovery] warning: backend ignored SIGTERM; forcing SIGKILL pid=${stalePid || 'unknown'}`,
+    );
+    staleBackend.kill('SIGKILL');
+    const exitedAfterKill = await waitForChildProcessExit(staleBackend, 3_000);
+    if (!exitedAfterKill) {
+      throw new Error(`owned_backend_recovery_termination_failed:pid=${stalePid || 'unknown'}`);
+    }
+  }
+  if (backendProcess === staleBackend) {
+    backendProcess = null;
+  }
+  // Keep ownership true until startBackend replaces this exact managed child.
+  // This recovery path must never adopt or kill an unrelated listener.
+  ownsBackendProcess = true;
+}
+
 function stopCloudBackend() {
   if (!cloudBackendProcess || !ownsCloudBackendProcess) return;
   cloudBackendProcess.kill('SIGTERM');
@@ -3782,6 +3898,7 @@ app.whenReady().then(async () => {
   let watchdogInFlight = false;
   const WATCHDOG_BASE_INTERVAL_MS = 8_000;
   const WATCHDOG_MAX_BACKOFF_MS = 30_000;
+  const BACKEND_REACTIVATE_HEALTH_TIMEOUT_MS = 12_000;
 
   const _watchdogBackoffMs = (attempts: number): number => {
     if (attempts <= 0) return 0;
@@ -3836,24 +3953,51 @@ app.whenReady().then(async () => {
   }, WATCHDOG_BASE_INTERVAL_MS);
 
   app.on('activate', async () => {
-    // Re-activate: ensure backend is alive before showing window
-    if (ownsBackendProcess && !backendProcess) {
-      // Backend was owned but has exited — restart it
-      appendElectronLaunchLog('INFO', '[app:activate] backend exited, restarting');
-      try {
-        startBackend();
-        await waitForBackend(20000);
-      } catch {
-        appendElectronLaunchLog('ERROR', '[app:activate] backend restart failed');
+    // macOS keeps the main process and its managed backend alive after the
+    // last window closes.  A process handle alone is not proof of health: a
+    // long-running SQLite statement can hold the shared DB lock while the
+    // listener still owns its port.  Re-activation is a conservative recovery
+    // boundary: require repeated health success for 12 seconds before replacing
+    // only the exact child process this Electron instance owns.
+    if (ownsBackendProcess) {
+      if (backendProcess) {
+        try {
+          await waitForBackend(BACKEND_REACTIVATE_HEALTH_TIMEOUT_MS);
+        } catch (error) {
+          appendElectronLaunchLog(
+            'INFO',
+            `[app:activate] warning: owned backend unresponsive, replacing it: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          try {
+            await terminateOwnedBackendForRecovery();
+            startBackend();
+            await waitForBackend(30_000);
+            appendElectronLaunchLog('INFO', '[app:activate] unresponsive backend replaced successfully');
+          } catch (recoveryError) {
+            appendElectronLaunchLog(
+              'ERROR',
+              `[app:activate] unresponsive backend recovery failed: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`,
+            );
+          }
+        }
+      } else {
+        // Backend was owned but has exited — restart it.
+        appendElectronLaunchLog('INFO', '[app:activate] backend exited, restarting');
+        try {
+          startBackend();
+          await waitForBackend(20_000);
+        } catch {
+          appendElectronLaunchLog('ERROR', '[app:activate] backend restart failed');
+        }
       }
-    } else if (!ownsBackendProcess && !backendProcess) {
-      // No backend at all — check if it's reachable
+    } else if (!backendProcess) {
+      // No backend at all — check if it's reachable.
       const alive = await checkBackendHealthAt(backendPort, []);
       if (!alive) {
         appendElectronLaunchLog('INFO', '[app:activate] backend unreachable, starting fresh');
         try {
           startBackend();
-          await waitForBackend(20000);
+          await waitForBackend(20_000);
         } catch {
           appendElectronLaunchLog('ERROR', '[app:activate] backend start failed');
         }
@@ -4095,9 +4239,11 @@ ipcMain.handle('yiyu-workbench:selectCollabRepo', async () => {
 ipcMain.handle('yiyu-workbench:getCollabRepoStatus', async (_event, repoPath?: string | null) => {
   requireNoLabExternalSideEffect('读取源码协作仓库状态');
   const collabGit = await loadInternalCollabGit();
+  const preferredRepoPath = getInstalledSourceRepoCandidate();
   return collabGit.getCollabRepoStatus({
-    repoPath,
+    repoPath: preferredRepoPath || repoPath,
     suggestedCandidates: getCollabSuggestedCandidates(),
+    preferredRepoPath,
     appDbPath: path.join(app.getPath('userData'), 'app.db'),
   });
 });
@@ -4106,9 +4252,11 @@ ipcMain.handle('yiyu-workbench:previewPushToMain', async (_event, repoPath: stri
   requireNoLabExternalSideEffect('预览源码推送');
   await requireActiveMaintenanceMode('预览推送修改');
   const collabGit = await loadInternalCollabGit();
+  const preferredRepoPath = getInstalledSourceRepoCandidate();
   return collabGit.previewPushToMain({
-    repoPath,
+    repoPath: preferredRepoPath || repoPath,
     suggestedCandidates: getCollabSuggestedCandidates(),
+    preferredRepoPath,
     appDbPath: path.join(app.getPath('userData'), 'app.db'),
   });
 });
@@ -4117,24 +4265,34 @@ ipcMain.handle('yiyu-workbench:pushSafelyToMain', async (_event, payload) => {
   requireNoLabExternalSideEffect('推送源码到 main');
   await requireActiveMaintenanceMode('安全推送 main');
   const collabGit = await loadInternalCollabGit();
-  return collabGit.pushSafelyToMain(payload, getCollabSuggestedCandidates(), path.join(app.getPath('userData'), 'app.db'));
+  return collabGit.pushSafelyToMain(
+    resolveCollabPayloadRepo(payload),
+    getCollabSuggestedCandidates(),
+    path.join(app.getPath('userData'), 'app.db'),
+  );
 });
 
 ipcMain.handle('yiyu-workbench:publishCollabBranch', async (_event, payload) => {
   requireNoLabExternalSideEffect('发布协作分支');
   await requireActiveMaintenanceMode('发布协作分支');
   const collabGit = await loadInternalCollabGit();
-  return collabGit.publishCollabBranch(payload, getCollabSuggestedCandidates(), path.join(app.getPath('userData'), 'app.db'));
+  return collabGit.publishCollabBranch(
+    resolveCollabPayloadRepo(payload),
+    getCollabSuggestedCandidates(),
+    path.join(app.getPath('userData'), 'app.db'),
+  );
 });
 
 ipcMain.handle('yiyu-workbench:previewPullFromMain', async (_event, repoPath: string, targetCommit?: string | null) => {
   requireNoLabExternalSideEffect('预览拉取 main');
   await requireActiveMaintenanceMode('预览 main 修改');
   const collabGit = await loadInternalCollabGit();
+  const preferredRepoPath = getInstalledSourceRepoCandidate();
   return collabGit.previewPullFromMain({
-    repoPath,
+    repoPath: preferredRepoPath || repoPath,
     targetCommit,
     suggestedCandidates: getCollabSuggestedCandidates(),
+    preferredRepoPath,
     appDbPath: path.join(app.getPath('userData'), 'app.db'),
   });
 });
@@ -4143,7 +4301,11 @@ ipcMain.handle('yiyu-workbench:fastForwardMain', async (_event, payload) => {
   requireNoLabExternalSideEffect('快进接收 main');
   await requireActiveMaintenanceMode('快进接收 main');
   const collabGit = await loadInternalCollabGit();
-  return collabGit.fastForwardMain(payload, getCollabSuggestedCandidates(), path.join(app.getPath('userData'), 'app.db'));
+  return collabGit.fastForwardMain(
+    resolveCollabPayloadRepo(payload),
+    getCollabSuggestedCandidates(),
+    path.join(app.getPath('userData'), 'app.db'),
+  );
 });
 
 ipcMain.handle('yiyu-workbench:startCollabPreview', async (_event, payload) => {
@@ -4151,7 +4313,7 @@ ipcMain.handle('yiyu-workbench:startCollabPreview', async (_event, payload) => {
   await requireActiveMaintenanceMode('开启协作预览');
   const collabGit = await loadInternalCollabGit();
   return collabGit.startCollabPreview(
-    payload,
+    resolveCollabPayloadRepo(payload),
     getCollabSuggestedCandidates(),
     path.join(app.getPath('userData'), 'app.db'),
     path.join(app.getPath('userData'), 'collab-previews'),
@@ -4162,7 +4324,7 @@ ipcMain.handle('yiyu-workbench:stopCollabPreview', async (_event, payload) => {
   requireNoLabExternalSideEffect('停止源码协作预览');
   await requireActiveMaintenanceMode('停止协作预览');
   const collabGit = await loadInternalCollabGit();
-  return collabGit.stopCollabPreview(payload, getCollabSuggestedCandidates());
+  return collabGit.stopCollabPreview(resolveCollabPayloadRepo(payload), getCollabSuggestedCandidates());
 });
 
 ipcMain.handle('yiyu-workbench:setWorkspaceInteractionState', async (_event, payload?: {
@@ -4185,7 +4347,7 @@ ipcMain.handle('yiyu-workbench:rebuildAndInstallFromRepo', async (_event, repoPa
   if (typeof repoPath !== 'string' || repoPath.length === 0) {
     throw new Error('rebuildAndInstallFromRepo: 缺少 repoPath');
   }
-  const normalizedRepoPath = path.resolve(repoPath);
+  const normalizedRepoPath = path.resolve(resolveCollabRepoPath(repoPath) || repoPath);
   if (process.platform !== 'darwin') {
     throw new Error('源码已同步；Windows 自动重装暂未接入签名安装链路，请先由 Codex 或打包流程重新构建 Windows 安装包。');
   }

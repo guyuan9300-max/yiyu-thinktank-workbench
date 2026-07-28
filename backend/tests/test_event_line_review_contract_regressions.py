@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -14,6 +15,10 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from app import main as app_main  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.services import local_memory  # noqa: E402
+from app.services.sandbox_registry import (  # noqa: E402
+    get_active_sandbox_id,
+    get_sandbox_setting,
+)
 from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
@@ -94,16 +99,50 @@ def _create_event_line(
     name: str,
     private: bool = False,
 ) -> str:
-    payload: dict[str, object] = {
-        "name": name,
-        "kind": "project_line",
-        "primaryClientId": client_id,
-    }
-    if private:
-        payload["visibilityScope"] = "private"
-    response = client.post("/api/v1/event-lines", json=payload)
-    assert response.status_code == 200, response.text
-    return str(response.json()["id"])
+    state = client.app.state.app_state
+    sandbox_id = get_active_sandbox_id(state.db)
+    sandbox = state.db.fetchone(
+        "SELECT organization_id FROM sandboxes WHERE id = ?",
+        (sandbox_id,),
+    )
+    assert sandbox is not None
+    session = json.loads(
+        get_sandbox_setting(
+            state.db,
+            sandbox_id,
+            "cloud_session_user_snapshot",
+            "{}",
+        )
+        or "{}"
+    )
+    actor_id = str(session.get("id") or "")
+    event_line_id = f"event_{uuid4().hex}"
+    now = datetime.now().isoformat()
+    state.db.execute(
+        """
+        INSERT INTO event_lines(
+            id, sandbox_id, organization_id, cloud_id, name, kind, status,
+            primary_client_id, owner_id, created_by_user_id,
+            participant_ids_json, visibility_scope, version, sync_status,
+            created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, 'project_line', 'active', ?, ?, ?, '[]', ?,
+                 1, 'synced', ?, ?)
+        """,
+        (
+            event_line_id,
+            sandbox_id,
+            str(sandbox["organization_id"] or ""),
+            event_line_id,
+            name,
+            client_id,
+            actor_id,
+            actor_id,
+            "private" if private else "project_public",
+            now,
+            now,
+        ),
+    )
+    return event_line_id
 
 
 def _create_task(

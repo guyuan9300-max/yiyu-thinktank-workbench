@@ -254,6 +254,15 @@ import {
   shiftCalendarMonth,
 } from '../shared/calendar';
 import {
+  DEPARTMENT_PLAN_PERIOD_KIND_OPTIONS,
+  chooseDepartmentPlanPeriodKey,
+  departmentPlanPeriodKeyForDate,
+  formatDepartmentPlanPeriodLabel,
+  getDepartmentPlanPeriodKind,
+  shiftDepartmentPlanPeriodKey,
+  type DepartmentPlanPeriodKind,
+} from '../shared/departmentPlanPeriod';
+import {
   canDisplayTaskOnSurface,
   formatCalendarDateKey,
   type CalendarDisplayMode,
@@ -298,6 +307,7 @@ import {
   confirmTask,
   createBackup,
   createClient,
+  syncClient,
   createClientTextDocument,
   documentAiAction,
   type DocumentAiAction,
@@ -332,7 +342,6 @@ import {
   createWeeklyReviewDraft,
   deleteTask,
   deleteTaskTag,
-  deleteEventLine,
   retryEventLineSync,
   getTaskPlanLink,
   patchTaskPlanLink,
@@ -341,6 +350,8 @@ import {
   reopenEventLine,
   previewEventLineMerge,
   mergeEventLines,
+  previewEventLineReparent,
+  reparentEventLine,
   disableEmployee,
   enableEmployee,
   extractMeeting,
@@ -554,6 +565,9 @@ import { ClientProjectSetupPage } from './components/client_workspace/ClientProj
 import { EventLineClarificationComposer } from './components/tasks/EventLineClarificationComposer';
 import EventLineReportPanel from './components/tasks/EventLineReportPanel';
 import type { ReportDraft } from './components/tasks/EventLineReportPanel';
+
+const ENABLE_LEGACY_EVENT_LINE_DETAIL: boolean = false;
+const ENABLE_LEGACY_EVENT_LINE_REPORT_MODAL: boolean = false;
 import AIReportGeneratorModal from './components/reports/AIReportGeneratorModal';
 import { TaskTemplateEditorModal } from './components/tasks/TaskTemplateEditorModal';
 import type { TemplateData, TemplateTask } from './components/tasks/TaskTemplateEditorModal';
@@ -648,6 +662,7 @@ import {
   getTaskDeadline,
   getTaskDisplayTime,
   getTaskExecutionDate,
+  getNextSequentialTaskStartDate,
   getTaskRescheduleDurationMinutes,
   getTaskScheduleRange,
   formatDateInputValue,
@@ -655,6 +670,7 @@ import {
   isTaskOverdue as isCanonicalTaskOverdue,
   isTaskToday as isCanonicalTaskToday,
 } from '../shared/taskTime';
+import { resolveTemplateStepText } from '../shared/taskTemplate';
 import {
   TASK_PROJECT_FILTER_UNLINKED,
   TASK_PROJECT_FILTER_UNMATCHED,
@@ -1400,13 +1416,11 @@ type EventLineClarificationState = EventLineClarificationDraftResult & {
 };
 
 type TaskEventLineCreateDraftState = {
+  projectId: string;
+  participantIds: string[];
   name: string;
-  stage: string;
-  summary: string;
-  intent: string;
-  currentBlocker: string;
-  nextStep: string;
-  recentDecision: string;
+  goal: string;
+  background: string;
 };
 
 type CollabDialogState =
@@ -1436,15 +1450,13 @@ function buildEventLineClarificationDraft(
   };
 }
 
-function buildTaskEventLineCreateDraft(): TaskEventLineCreateDraftState {
+function buildTaskEventLineCreateDraft(projectId = ''): TaskEventLineCreateDraftState {
   return {
+    projectId,
+    participantIds: [],
     name: '',
-    stage: '本周推进',
-    summary: '',
-    intent: '',
-    currentBlocker: '',
-    nextStep: '',
-    recentDecision: '',
+    goal: '',
+    background: '',
   };
 }
 
@@ -4623,29 +4635,6 @@ function defaultDdlFromPreset(preset: TaskSettings['defaultDueDatePreset']) {
   return preset === 'today' ? '今天' : '待确认';
 }
 
-function monthKeyFromDate(dateStr: string | null | undefined): string {
-  // Returns "YYYY-MM" from a date string (e.g. "2026-05-12" → "2026-05"). Empty input → current month.
-  if (dateStr && /^\d{4}-\d{2}/.test(dateStr)) return dateStr.slice(0, 7);
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-}
-
-function shiftMonthKey(monthKey: string, delta: number): string {
-  // Shift "YYYY-MM" by delta months (negative = back).
-  const match = monthKey.match(/^(\d{4})-(\d{2})$/);
-  if (!match) return monthKey;
-  const year = Number(match[1]);
-  const month = Number(match[2]) - 1 + delta;
-  const date = new Date(year, month, 1);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-}
-
-function formatMonthKeyLabel(monthKey: string): string {
-  const match = monthKey.match(/^(\d{4})-(\d{2})$/);
-  if (!match) return monthKey;
-  return `${match[1]} 年 ${Number(match[2])} 月`;
-}
-
 function formatDateOnlyValue(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
@@ -5016,75 +5005,6 @@ function inferTaskClient(params: {
     };
   }
   return { clientId: '', confidence: 'none', reason: buildOrganizationTaskAutoReason(params.organizationName) };
-}
-
-function inferTaskEventLine(params: {
-  title: string;
-  desc: string;
-  eventLines: EventLine[];
-  currentClientId?: string | null;
-}): { eventLineId: string; reason: string } {
-  const text = `${params.title}\n${params.desc}`.trim().toLowerCase();
-  const scopedEventLines = params.currentClientId
-    ? params.eventLines.filter((item) => (item.primaryClientId || '').trim() === params.currentClientId)
-    : params.eventLines;
-  const candidateLines = scopedEventLines.length > 0 ? scopedEventLines : params.eventLines;
-  if (candidateLines.length === 0) {
-    return {
-      eventLineId: '',
-      reason: params.currentClientId
-        ? '当前项目下还没有事件线，可从这条任务直接新建。'
-        : '当前还没有可选事件线，可从这条任务直接新建。',
-    };
-  }
-  const summarizeScope = () => {
-    if (params.currentClientId && scopedEventLines.length > 0) {
-      return `当前项目下已有 ${scopedEventLines.length} 条事件线，可手动调整。`;
-    }
-    return candidateLines.length === 1
-      ? '当前仅有 1 条可选事件线，可直接确认或手动调整。'
-      : `当前共有 ${candidateLines.length} 条可选事件线，可手动调整。`;
-  };
-  if (!text) {
-    if (params.currentClientId && scopedEventLines.length === 1) {
-      return {
-        eventLineId: scopedEventLines[0].id,
-        reason: `当前项目下仅有一条事件线，先预填为"${scopedEventLines[0].name}"。`,
-      };
-    }
-    return { eventLineId: '', reason: summarizeScope() };
-  }
-  const ranked = candidateLines
-    .map((eventLine) => {
-      const exactTokens = [eventLine.name]
-        .map((item) => item.trim().toLowerCase())
-        .filter((item) => item.length >= 2);
-      const supportTokens = [eventLine.summary, eventLine.intent, eventLine.nextStep, eventLine.stage]
-        .flatMap((item) => (item ? item.split(/[，。；、,\n]/) : []))
-        .map((item) => item.trim().toLowerCase())
-        .filter((item) => item.length >= 3 && item.length <= 14);
-      const exactHits = exactTokens.filter((token) => text.includes(token));
-      const supportHits = Array.from(new Set(supportTokens.filter((token) => text.includes(token))));
-      const score = exactHits.length * 4 + supportHits.length;
-      return { eventLine, exactHits, supportHits, score };
-    })
-    .filter((item) => item.score > 0)
-    .sort((left, right) => right.score - left.score || right.eventLine.updatedAt.localeCompare(left.eventLine.updatedAt));
-  if (ranked.length > 0) {
-    const winner = ranked[0];
-    const hits = [...winner.exactHits, ...winner.supportHits].slice(0, 2);
-    return {
-      eventLineId: winner.eventLine.id,
-      reason: `系统已在${params.currentClientId && scopedEventLines.length > 0 ? '当前项目' : '可选范围'}内匹配到事件线"${winner.eventLine.name}"${hits.length ? `，命中"${hits.join('、')}"` : ''}。`,
-    };
-  }
-  if (params.currentClientId && scopedEventLines.length === 1) {
-    return {
-      eventLineId: scopedEventLines[0].id,
-      reason: `当前项目下仅有一条事件线，先预填为"${scopedEventLines[0].name}"，可手动调整。`,
-    };
-  }
-  return { eventLineId: '', reason: summarizeScope() };
 }
 
 function tokenizeScopeText(value?: string | null, minLength = 2, maxLength = 18) {
@@ -6983,6 +6903,7 @@ type ClientEditorModalCloseReason = 'user_close' | 'cancel' | 'save_success' | '
 
 type ClientEditorModalState = {
   open: boolean;
+  origin: 'default' | 'event_line';
   editingClientId: string | null;
   requestId: string;
   initialDraft: ClientEditorDraft;
@@ -7462,7 +7383,7 @@ function ClientEditorModal({
 
       {/* 删除确认 Modal — 同样克制风格 */}
       {deleteConfirmOpen && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-gray-900/30 backdrop-blur-sm px-6 animate-in fade-in">
+        <div className={`fixed inset-0 ${state.origin === 'event_line' ? 'z-[130]' : 'z-[60]'} flex items-center justify-center bg-gray-900/30 backdrop-blur-sm px-6 animate-in fade-in`}>
           <div
             className="w-full max-w-[440px] rounded-2xl bg-white shadow-[0_28px_90px_rgba(15,23,42,0.18)] flex flex-col"
             onClick={(event) => event.stopPropagation()}
@@ -8158,10 +8079,12 @@ export default function App() {
   }, []);
   const [clientEditorModalState, setClientEditorModalState] = useState<ClientEditorModalState>(() => ({
     open: false,
+    origin: 'default',
     editingClientId: null,
     requestId: 'client-editor-initial',
     initialDraft: createEmptyClientEditorDraft(),
   }));
+  const clientEditorOriginRef = useRef<'default' | 'event_line'>('default');
   const clientEditorModalStateRef = useRef(clientEditorModalState);
   const [clientWorkspaceSurfaceModeRequest, setClientWorkspaceSurfaceModeRequest] = useState<{
     clientId: string;
@@ -9823,6 +9746,7 @@ export default function App() {
     setWorkspaceMeetingNotes('');
     setClientEditorModalState({
       open: false,
+      origin: 'default',
       editingClientId: null,
       requestId: `workspace-reset-${Date.now()}`,
       initialDraft: createEmptyClientEditorDraft(),
@@ -10570,6 +10494,7 @@ export default function App() {
         ...nextStatus,
         repoPath: normalizeInitialCollabRepoPath(nextStatus.repoPath),
         suggestedRepoPath: normalizeInitialCollabRepoPath(nextStatus.suggestedRepoPath || null),
+        preferredRepoPath: normalizeInitialCollabRepoPath(nextStatus.preferredRepoPath || null),
         workingRepoPath: normalizeInitialCollabRepoPath(nextStatus.workingRepoPath || null),
       };
       setCollabStatus(normalizedStatus);
@@ -10606,9 +10531,12 @@ export default function App() {
       void refreshMaintenanceModeStatus({ silent: true });
       return null;
     }
-    if (collabStatus?.isConfigured && collabStatus.isValid && !collabStatus.isMainBranch && collabStatus.suggestedRepoPath) {
-      setCollabRepoPath(collabStatus.suggestedRepoPath);
-      return collabStatus.suggestedRepoPath;
+    if (
+      collabStatus?.preferredRepoPath
+      && collabStatus.preferredRepoPath !== collabStatus.repoPath
+    ) {
+      setCollabRepoPath(collabStatus.preferredRepoPath);
+      return collabStatus.preferredRepoPath;
     }
     if (collabStatus?.repoPath && collabStatus.isValid) {
       if (collabStatus.repoPath !== collabRepoPath) {
@@ -11485,9 +11413,11 @@ export default function App() {
     clearLocalServiceStartupBanner();
   }
 
-  const openCreateClientModal = () => {
+  const openCreateClientModal = (origin: 'default' | 'event_line' = 'default') => {
+    clientEditorOriginRef.current = origin;
     setClientEditorModalState({
       open: true,
+      origin,
       editingClientId: null,
       requestId: createUiId('client-editor'),
       initialDraft: createEmptyClientEditorDraft(),
@@ -11496,8 +11426,10 @@ export default function App() {
   };
 
   const openEditClientModal = (client: ClientSummary) => {
+    clientEditorOriginRef.current = 'default';
     setClientEditorModalState({
       open: true,
+      origin: 'default',
       editingClientId: client.id,
       requestId: createUiId('client-editor'),
       initialDraft: buildClientEditorDraft(client),
@@ -11520,6 +11452,7 @@ export default function App() {
 
   const submitClientEditorModal = async (draft: ClientEditorDraft) => {
     const modalState = clientEditorModalStateRef.current;
+    const editorOrigin = clientEditorOriginRef.current;
     if (!draft.name.trim()) {
       flash('error', '请先填写项目名称');
       return;
@@ -11548,7 +11481,37 @@ export default function App() {
       if (savedClient?.id) {
         _clearClientDraftExtension(savedClient.id);
       }
+      if (!isEditingProject && editorOrigin === 'event_line') {
+        let projectForEventLine = savedClient;
+        try {
+          projectForEventLine = await syncClient(savedClient.id);
+        } catch (error) {
+          projectForEventLine = {
+            ...savedClient,
+            syncStatus: 'error',
+            lastSyncError: error instanceof Error ? error.message : '项目尚未同步到组织云',
+          };
+        }
+        try {
+          const clientItems = await getClients();
+          setClients(clientItems);
+          projectForEventLine = clientItems.find((item) => item.id === savedClient.id) || projectForEventLine;
+        } catch {
+          setClients((prev) => [projectForEventLine, ...prev.filter((item) => item.id !== projectForEventLine.id)]);
+        }
+        closeClientEditorModal('save_success');
+        clientEditorOriginRef.current = 'default';
+        window.dispatchEvent(new CustomEvent('yiyu:event-line-project-created', { detail: projectForEventLine }));
+        flash(
+          projectForEventLine.syncStatus === 'synced' || projectForEventLine.syncStatus === 'local' ? 'success' : 'info',
+          projectForEventLine.syncStatus === 'synced' || projectForEventLine.syncStatus === 'local'
+            ? '项目已创建并选中，可以继续创建事件线。'
+            : '项目已创建，但尚未同步到组织云；同步成功后才能创建事件线。',
+        );
+        return;
+      }
       closeClientEditorModal('save_success');
+      clientEditorOriginRef.current = 'default';
       setActiveTab('client_workspace');
       if (!isEditingProject) {
         setClientWorkspaceSurfaceModeRequest({
@@ -12849,12 +12812,15 @@ export default function App() {
 
   useEffect(() => {
     if (!canShowCollabSync) return;
-    const suggestedRepoPath = normalizeInitialCollabRepoPath(collabStatus?.suggestedRepoPath || null);
+    const preferredRepoPath = normalizeInitialCollabRepoPath(collabStatus?.preferredRepoPath || null);
+    const suggestedRepoPath = preferredRepoPath
+      || normalizeInitialCollabRepoPath(collabStatus?.suggestedRepoPath || null);
     if (!suggestedRepoPath) return;
     const normalizedCurrentRepoPath = normalizeInitialCollabRepoPath(collabRepoPath);
     const shouldSwitchToSuggested =
       !normalizedCurrentRepoPath
       || normalizedCurrentRepoPath !== collabRepoPath
+      || (Boolean(preferredRepoPath) && suggestedRepoPath !== normalizedCurrentRepoPath)
       || (collabStatus?.isConfigured && !collabStatus.isMainBranch && suggestedRepoPath !== normalizedCurrentRepoPath);
     if (!shouldSwitchToSuggested) return;
     if (collabAutoSwitchTargetRef.current === suggestedRepoPath && normalizedCurrentRepoPath === suggestedRepoPath) return;
@@ -13724,12 +13690,16 @@ export default function App() {
       tagIds: [],
       collaborators: buildDefaultCollaborators(),
       planLinkDepartmentId: currentSessionUser?.departmentId || '',
-      planLinkPeriodKey: monthKeyFromDate(defaultDueDateFromPreset(effectiveTaskSettings.defaultDueDatePreset)),
+      planLinkPeriodKey: chooseDepartmentPlanPeriodKey(
+        orgModelState.departmentPlans || [],
+        currentSessionUser?.departmentId || '',
+        defaultDueDateFromPreset(effectiveTaskSettings.defaultDueDatePreset),
+      ),
       planLinkPlanItemId: '',
       planLinkSource: 'unset',
       planLinkConfidence: 0,
       planLinkTouched: false,
-      planLinkReason: '可选：把任务挂到本月部门计划项上，组织计划能看到这条任务在推进哪条计划。',
+      planLinkReason: '可选：把任务挂到所选周期的部门计划项上，组织计划能看到这条任务在推进哪条计划。',
     });
     const [taskClientDnaCache, setTaskClientDnaCache] = useState<Record<string, ClientDnaModule[]>>({});
     const [projectStructureCache, setProjectStructureCache] = useState<Record<string, ProjectStructureResponse>>({});
@@ -13841,59 +13811,19 @@ export default function App() {
     const [isSavingTaskEventLineClarification, setIsSavingTaskEventLineClarification] = useState(false);
     const [isTaskEventLineCreateOpen, setIsTaskEventLineCreateOpen] = useState(false);
     const [taskEventLineCreateDraft, setTaskEventLineCreateDraft] = useState<TaskEventLineCreateDraftState>(buildTaskEventLineCreateDraft());
+    const [eventLineCreateOrigin, setEventLineCreateOrigin] = useState<'task' | 'list'>('task');
+    const [eventLineProjectSyncBusy, setEventLineProjectSyncBusy] = useState(false);
+    const [eventLineStructureDraft, setEventLineStructureDraft] = useState<{
+      eventLineId: string;
+      projectId: string;
+      participantIds: string[];
+      originalParticipantIds: string[];
+    } | null>(null);
+    const [eventLineReparentPreview, setEventLineReparentPreview] = useState<Awaited<ReturnType<typeof previewEventLineReparent>> | null>(null);
+    const [isSavingEventLineStructure, setIsSavingEventLineStructure] = useState(false);
     const [isCreatingEventLine, setIsCreatingEventLine] = useState(false);
     const [isDeletingEventLine, setIsDeletingEventLine] = useState(false);
     const [retryingSyncIds, setRetryingSyncIds] = useState<Set<string>>(new Set());
-    const [eventLineConfirm, setEventLineConfirm] = useState<
-      | { mode: 'single'; target: EventLine }
-      | { mode: 'bulk'; targets: EventLine[] }
-      | null
-    >(null);
-    const eventLineConfirmDialogRef = useRef<HTMLDivElement | null>(null);
-    const eventLineConfirmCancelButtonRef = useRef<HTMLButtonElement | null>(null);
-    const eventLineConfirmTriggerRef = useRef<HTMLElement | null>(null);
-    const closeEventLineConfirm = useCallback(() => {
-      if (isDeletingEventLine) return;
-      setEventLineConfirm(null);
-      window.setTimeout(() => eventLineConfirmTriggerRef.current?.focus(), 0);
-    }, [isDeletingEventLine]);
-    useEffect(() => {
-      if (!eventLineConfirm) return undefined;
-      const frame = window.requestAnimationFrame(() => eventLineConfirmCancelButtonRef.current?.focus());
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          event.stopPropagation();
-          closeEventLineConfirm();
-          return;
-        }
-        if (event.key !== 'Tab') return;
-        const dialog = eventLineConfirmDialogRef.current;
-        if (!dialog) return;
-        const focusable = Array.from(
-          dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
-        );
-        if (!focusable.length) return;
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-        const active = document.activeElement;
-        if (!dialog.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      };
-      document.addEventListener('keydown', handleKeyDown, true);
-      return () => {
-        window.cancelAnimationFrame(frame);
-        document.removeEventListener('keydown', handleKeyDown, true);
-      };
-    }, [eventLineConfirm, closeEventLineConfirm]);
     // 合并事件线弹窗：step=select 选源；step=confirm 看影响摘要并最终确认
     const [eventLineMergeDialog, setEventLineMergeDialog] = useState<
       | {
@@ -13911,7 +13841,6 @@ export default function App() {
     >(null);
     const [isPreviewingMerge, setIsPreviewingMerge] = useState(false);
     const [isMergingEventLine, setIsMergingEventLine] = useState(false);
-    const [bulkDeleteProgress, setBulkDeleteProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
 
     const [isCreatingTaskProjectModule, setIsCreatingTaskProjectModule] = useState(false);
     const [isCreatingTaskProjectFlow, setIsCreatingTaskProjectFlow] = useState(false);
@@ -13927,6 +13856,8 @@ export default function App() {
     const [pendingTemplateChainDraft, setPendingTemplateChainDraft] = useState<{
       selectedStepId: string;
       selectedStepDurationDays: number;
+      appliedTitle: string;
+      appliedDescription: string;
       tasks: TemplateTask[];
     } | null>(null);
     const [taskContextPreview, setTaskContextPreview] = useState<TaskContextPreview | null>(null);
@@ -14440,16 +14371,6 @@ export default function App() {
             organizationName: organizationTaskName,
           })
         : null;
-      const nextClientIdForInference = nextClient ? nextClient.clientId : editingTask.clientId;
-      const nextEventLine = !editingTask.eventLineTouched
-        && editingTask.scopeMode !== 'PERSONAL_ONLY'
-        ? inferTaskEventLine({
-            title: editingTask.title,
-            desc: editingTask.desc,
-            eventLines,
-            currentClientId: nextClientIdForInference,
-          })
-        : null;
       // dueDate/dueTime 自动识别:仅在用户尚未填写时,从标题/描述里抽明确时间表达
       // 严格规则:只识别明确说出的(今天下午两点 → 14:00),不按语气推断
       const nextDueDateInfo = (!editingTask.dueDate && !editingTask.dueTime)
@@ -14459,7 +14380,7 @@ export default function App() {
             today: new Date(),
           })
         : null;
-      if (!nextPriority && !nextClient && !nextEventLine && !nextDueDateInfo) return;
+      if (!nextPriority && !nextClient && !nextDueDateInfo) return;
       // P0-B 修: 计算输出指纹, 跟上次相同就跳过 setEditingTask 避免无限循环。
       // 只比可能"真触发 updates"的字段, 不比对象引用 — string 序列化对 string/null/undefined 稳定。
       const fingerprint = JSON.stringify({
@@ -14468,8 +14389,6 @@ export default function App() {
         cid: nextClient?.clientId ?? null,
         cr: nextClient?.reason ?? null,
         cc: nextClient?.confidence ?? null,
-        eid: nextEventLine?.eventLineId ?? null,
-        er: nextEventLine?.reason ?? null,
         dd: nextDueDateInfo?.dueDate ?? null,
         dt: nextDueDateInfo?.dueTime ?? null,
       });
@@ -14485,10 +14404,6 @@ export default function App() {
           updates.clientId = nextClient.clientId || organizationClientId;
           updates.clientReason = nextClient.reason;
           updates.clientConfidence = nextClient.confidence;
-        }
-        if (nextEventLine && (!prev.eventLineTouched && (prev.eventLineId !== nextEventLine.eventLineId || prev.eventLineReason !== nextEventLine.reason))) {
-          updates.eventLineId = nextEventLine.eventLineId;
-          updates.eventLineReason = nextEventLine.reason;
         }
         if (nextDueDateInfo && (nextDueDateInfo.dueDate || nextDueDateInfo.dueTime)) {
           // 二次防御:setEditingTask 回调内再确认一次 prev 仍是空(避免并发情况下覆盖用户刚输的值)
@@ -14511,12 +14426,10 @@ export default function App() {
       editingTask.desc,
       editingTask.dueDate,
       editingTask.dueTime,
-      editingTask.eventLineTouched,
       editingTask.clientId,
       editingTask.priorityTouched,
       editingTask.scopeMode,
       editingTask.title,
-      eventLines,
       isTaskModalOpen,
       organizationTaskName,
     ]);
@@ -15231,6 +15144,10 @@ export default function App() {
         }),
       [eventLines],
     );
+    const eventLineSelectableProjects = useMemo(
+      () => clients.filter((client) => Boolean((client.id || '').trim()) && client.isFrozen !== true),
+      [clients],
+    );
     const eventLineProjectOptions = useMemo(() => {
       const labelById = new Map<string, string>();
       clients.forEach((client) => {
@@ -15255,6 +15172,53 @@ export default function App() {
         .map(([id, label]) => ({ id, label }))
         .sort((left, right) => left.label.localeCompare(right.label, 'zh-Hans-CN'));
     }, [clients, sortedEventLines]);
+    const selectedEventLineCreateProject = eventLineSelectableProjects.find(
+      (client) => client.id === taskEventLineCreateDraft.projectId,
+    ) || null;
+    const eventLineCreateProjectReady = Boolean(
+      selectedEventLineCreateProject
+      && (!isCloudSession || (
+        selectedEventLineCreateProject.syncStatus === 'synced'
+        && selectedEventLineCreateProject.cloudId
+      )),
+    );
+    const eventLineMemberOptions = useMemo(() => {
+      const byId = new Map<string, MentionCandidate>();
+      mentionOptions.forEach((item) => byId.set(item.id, item));
+      if (currentSessionUser?.id && !byId.has(currentSessionUser.id)) {
+        byId.set(currentSessionUser.id, {
+          id: currentSessionUser.id,
+          fullName: currentSessionUser.fullName,
+          email: currentSessionUser.email,
+          primaryRole: currentSessionUser.primaryRole,
+          isSelf: true,
+        });
+      }
+      return Array.from(byId.values());
+    }, [currentSessionUser, mentionOptions]);
+    useEffect(() => {
+      if (!isTaskEventLineCreateOpen && !eventLineStructureDraft) return;
+      let cancelled = false;
+      void getMentionCandidates('')
+        .then((items) => {
+          if (!cancelled) setMentionOptions(items);
+        })
+        .catch(() => {
+          // The modal keeps its explicit empty state; member loading must not block project work.
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [eventLineStructureDraft?.eventLineId, isTaskEventLineCreateOpen]);
+    useEffect(() => {
+      const handleProjectCreated = (event: Event) => {
+        const project = (event as CustomEvent<ClientSummary>).detail;
+        if (!project?.id) return;
+        setTaskEventLineCreateDraft((prev) => ({ ...prev, projectId: project.id }));
+      };
+      window.addEventListener('yiyu:event-line-project-created', handleProjectCreated);
+      return () => window.removeEventListener('yiyu:event-line-project-created', handleProjectCreated);
+    }, []);
     const eventLineListSelection = useMemo(
       () => selectEventLinesForList(sortedEventLines, eventLineProjectFilterId, showArchivedEventLines),
       [eventLineProjectFilterId, showArchivedEventLines, sortedEventLines],
@@ -15288,22 +15252,17 @@ export default function App() {
       [sortedEventLines],
     );
     const taskEventLineOptions = useMemo(() => {
-      const activeLines = sortedEventLines.filter((item) => item.status !== 'archived' && item.status !== 'done');
-      const scoped = !editingTask.clientId ? activeLines
-        : activeLines.filter((item) => (item.primaryClientId || '').trim() === editingTask.clientId);
-      const base = scoped.length > 0 || !editingTask.clientId ? scoped : activeLines;
-      if (editingTask.eventLineId && !base.some((item) => item.id === editingTask.eventLineId)) {
-        const selected = sortedEventLines.find((item) => item.id === editingTask.eventLineId);
-        return selected ? [selected, ...base] : base;
+      if (!editingTask.clientId) return [];
+      const scoped = sortedEventLines.filter(
+        (item) => (item.primaryClientId || '').trim() === editingTask.clientId,
+      );
+      const selectable = scoped.filter((item) => item.status === 'active' || item.status === 'blocked');
+      if (editingTask.eventLineId && !selectable.some((item) => item.id === editingTask.eventLineId)) {
+        const selected = scoped.find((item) => item.id === editingTask.eventLineId);
+        return selected ? [selected, ...selectable] : selectable;
       }
-      return base;
+      return selectable;
     }, [editingTask.clientId, editingTask.eventLineId, sortedEventLines]);
-    const taskEventLineScopeFallback = useMemo(() => {
-      if (!editingTask.clientId) return false;
-      const activeLines = sortedEventLines.filter((item) => item.status !== 'archived' && item.status !== 'done');
-      if (activeLines.length === 0) return false;
-      return !activeLines.some((item) => (item.primaryClientId || '').trim() === editingTask.clientId);
-    }, [editingTask.clientId, sortedEventLines]);
     const batchEventLineOptions = useMemo(
       () => sortedEventLines.filter((item) => item.status !== 'archived' && item.status !== 'done'),
       [sortedEventLines],
@@ -15663,18 +15622,89 @@ export default function App() {
       void handleNavigateReviewWeek(shiftWeekLabel(activeReviewWeekLabel, offsetWeeks));
     };
 
-    const openEventLineDetail = async (eventLineId: string, options?: { clarify?: boolean }) => {
+    const openEventLineDetail = async (eventLineId: string) => {
       setIsEventLineBusy(true);
+      setReportEventLineId(eventLineId);
       try {
-        const detail = await getEventLine(eventLineId);
-        setActiveEventLine(detail);
-        setIsEventLineClarifyMode(Boolean(options?.clarify));
-        return detail;
+        return await getEventLine(eventLineId);
       } catch (error) {
+        setReportEventLineId((current) => (current === eventLineId ? null : current));
         flash('error', error instanceof Error ? error.message : '事件线加载失败');
         return null;
       } finally {
         setIsEventLineBusy(false);
+      }
+    };
+
+    const handleOpenEventLineStructure = (eventLine: EventLine) => {
+      const capabilities = eventLine.viewerCapabilities;
+      if (!capabilities?.canReparentProject && !capabilities?.canAddParticipants && !capabilities?.canManageParticipants) {
+        flash('error', '你可以参与事件线内容，但不能调整所属项目或参与人员。');
+        return;
+      }
+      setEventLineReparentPreview(null);
+      setEventLineStructureDraft({
+        eventLineId: eventLine.id,
+        projectId: eventLine.primaryClientId || '',
+        participantIds: [...(eventLine.participantIds || [])],
+        originalParticipantIds: [...(eventLine.participantIds || [])],
+      });
+    };
+
+    const handleSaveEventLineStructure = async () => {
+      if (!guardWorkspaceWrite('管理事件线')) return;
+      if (!eventLineStructureDraft || isSavingEventLineStructure) return;
+      const current = eventLines.find((item) => item.id === eventLineStructureDraft.eventLineId)
+        || activeEventLine?.eventLine;
+      if (!current) {
+        flash('error', '事件线最新状态尚未加载，请刷新后重试。');
+        return;
+      }
+      const targetProjectId = eventLineStructureDraft.projectId.trim();
+      if (!targetProjectId) {
+        flash('error', '事件线必须选择项目。');
+        return;
+      }
+      const projectChanged = targetProjectId !== (current.primaryClientId || '');
+      if (projectChanged && !current.viewerCapabilities?.canReparentProject) {
+        flash('error', '只有事件线创建人可以修改所属项目。');
+        return;
+      }
+      if (projectChanged && !eventLineReparentPreview) {
+        setIsSavingEventLineStructure(true);
+        try {
+          setEventLineReparentPreview(await previewEventLineReparent(current.id, targetProjectId));
+        } catch (error) {
+          flash('error', error instanceof Error ? error.message : '项目改挂预览失败');
+        } finally {
+          setIsSavingEventLineStructure(false);
+        }
+        return;
+      }
+      setIsSavingEventLineStructure(true);
+      try {
+        let updated = current;
+        if (projectChanged) {
+          updated = await reparentEventLine(current.id, targetProjectId, current.version);
+        }
+        const participantIds = Array.from(new Set(eventLineStructureDraft.participantIds.filter(Boolean)));
+        const participantsChanged = JSON.stringify([...participantIds].sort())
+          !== JSON.stringify([...(updated.participantIds || [])].sort());
+        if (participantsChanged) {
+          updated = await updateEventLine(updated.id, {
+            expectedVersion: updated.version,
+            participantIds,
+          });
+        }
+        setEventLines((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        setEventLineStructureDraft(null);
+        setEventLineReparentPreview(null);
+        await Promise.allSettled([loadEventLines(), loadTaskBlock()]);
+        flash('success', projectChanged ? '事件线及正式关联任务已改挂到新项目。' : '事件线参与者已更新。');
+      } catch (error) {
+        flash('error', error instanceof Error ? error.message : '事件线管理保存失败');
+      } finally {
+        setIsSavingEventLineStructure(false);
       }
     };
 
@@ -15684,15 +15714,15 @@ export default function App() {
       setIsSavingEventLineClarification(true);
       try {
         const updated = await updateEventLine(activeEventLine.eventLine.id, {
+          expectedVersion: activeEventLine.eventLine.version,
           summary: eventLineClarificationDraft.summary.trim() || null,
-          stage: eventLineClarificationDraft.stage.trim() || null,
           intent: eventLineClarificationDraft.intent.trim() || null,
           currentBlocker: eventLineClarificationDraft.currentBlocker.trim() || null,
           nextStep: eventLineClarificationDraft.nextStep.trim() || null,
           recentDecision: eventLineClarificationDraft.recentDecision.trim() || null,
         });
         setEventLines((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-        await openEventLineDetail(updated.id, { clarify: true });
+        await openEventLineDetail(updated.id);
         setIsEventLineClarifyMode(false);
         flash('success', '事件线当前态已更新，AI 洞察会优先读取这条澄清。');
       } catch (error) {
@@ -15730,8 +15760,8 @@ export default function App() {
       setIsSavingTaskEventLineClarification(true);
       try {
         const updated = await updateEventLine(selectedEventLineSummary.id, {
+          expectedVersion: selectedEventLineSummary.version,
           summary: taskEventLineClarificationDraft.summary.trim() || null,
-          stage: taskEventLineClarificationDraft.stage.trim() || null,
           intent: taskEventLineClarificationDraft.intent.trim() || null,
           currentBlocker: taskEventLineClarificationDraft.currentBlocker.trim() || null,
           nextStep: taskEventLineClarificationDraft.nextStep.trim() || null,
@@ -15779,13 +15809,47 @@ export default function App() {
         flash('error', '个人日程不会接入事件线，请切回协作任务后再创建。');
         return;
       }
-      setTaskEventLineCreateDraft(buildTaskEventLineCreateDraft());
+      if (!editingTask.clientId) {
+        flash('error', '请先选择项目，再创建事件线。');
+        return;
+      }
+      setEventLineCreateOrigin('task');
+      setTaskEventLineCreateDraft({
+        ...buildTaskEventLineCreateDraft(editingTask.clientId),
+        participantIds: editingTask.collaborators.map((item) => item.id),
+      });
       setIsTaskEventLineCreateOpen(true);
+    };
+
+    const handleCreateEventLineFromList = () => {
+      if (!guardWorkspaceWrite('创建事件线')) return;
+      setEventLineCreateOrigin('list');
+      setTaskEventLineCreateDraft(
+        buildTaskEventLineCreateDraft(eventLineProjectFilterId === '__all__' ? '' : eventLineProjectFilterId),
+      );
+      setIsTaskEventLineCreateOpen(true);
+    };
+
+    const handleRetryEventLineProjectSync = async () => {
+      const projectId = taskEventLineCreateDraft.projectId.trim();
+      if (!projectId || eventLineProjectSyncBusy) return;
+      setEventLineProjectSyncBusy(true);
+      try {
+        const synced = await syncClient(projectId);
+        const items = await getClients();
+        setClients(items);
+        setTaskEventLineCreateDraft((prev) => ({ ...prev, projectId: synced.id }));
+        flash('success', '项目已同步到组织云，可以继续创建事件线。');
+      } catch (error) {
+        flash('error', error instanceof Error ? error.message : '项目同步失败');
+      } finally {
+        setEventLineProjectSyncBusy(false);
+      }
     };
 
     const handleSubmitTaskEventLineCreate = async () => {
       if (!guardWorkspaceWrite('创建事件线')) return;
-      if (editingTask.scopeMode === 'PERSONAL_ONLY') {
+      if (eventLineCreateOrigin === 'task' && editingTask.scopeMode === 'PERSONAL_ONLY') {
         flash('error', '个人日程不会接入事件线，请切回协作任务后再创建。');
         return;
       }
@@ -15794,34 +15858,45 @@ export default function App() {
         flash('error', '请先输入事件线名称。');
         return;
       }
+      const projectId = taskEventLineCreateDraft.projectId.trim();
+      if (!projectId) {
+        flash('error', '请先选择项目。事件线不能脱离项目单独创建。');
+        return;
+      }
+      const selectedProject = eventLineSelectableProjects.find((item) => item.id === projectId);
+      if (!selectedProject) {
+        flash('error', '所选项目已不可用，请重新选择。');
+        return;
+      }
+      if (isCloudSession && (selectedProject.syncStatus !== 'synced' || !selectedProject.cloudId)) {
+        flash('error', '项目尚未同步到组织云，请先点“重新同步项目”。');
+        return;
+      }
       setIsCreatingEventLine(true);
       try {
         const created = await createEventLine({
           name,
-          kind: editingTask.clientId ? 'project_line' : 'custom',
+          kind: 'project_line',
           status: 'active',
-          stage: taskEventLineCreateDraft.stage.trim() || '本周推进',
-          summary: taskEventLineCreateDraft.summary.trim() || null,
-          intent: taskEventLineCreateDraft.intent.trim() || null,
-          currentBlocker: taskEventLineCreateDraft.currentBlocker.trim() || null,
-          nextStep: taskEventLineCreateDraft.nextStep.trim() || null,
-          recentDecision: taskEventLineCreateDraft.recentDecision.trim() || null,
-          ownerId: taskWriteSessionUser?.id || null,
-          primaryClientId: editingTask.clientId || null,
-          participantIds: editingTask.collaborators
-            .filter((item) => item.id !== LOCAL_DRAFT_SESSION_USER.id)
-            .map((item) => item.id),
+          visibilityScope: 'department',
+          summary: taskEventLineCreateDraft.background.trim() || null,
+          intent: taskEventLineCreateDraft.goal.trim() || null,
+          primaryClientId: projectId,
+          participantIds: taskEventLineCreateDraft.participantIds,
         });
         setEventLines((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
-        setEditingTask((prev) => ({
-          ...prev,
-          eventLineId: created.id,
-          eventLineTouched: true,
-          eventLineReason: `已从当前任务创建事件线：${created.name}。如需补充阶段、阻塞或关键决策，可点右侧"查看事件线"。`,
-        }));
+        if (eventLineCreateOrigin === 'task') {
+          setEditingTask((prev) => ({
+            ...prev,
+            clientId: projectId,
+            eventLineId: created.id,
+            eventLineTouched: true,
+            eventLineReason: `已从当前任务创建事件线：${created.name}。保存任务后会形成正式关联。`,
+          }));
+        }
         setIsTaskEventLineCreateOpen(false);
         setTaskEventLineCreateDraft(buildTaskEventLineCreateDraft());
-        flash('success', '事件线已创建，并已挂到当前任务。当前会继续停留在任务编辑页。');
+        flash('success', eventLineCreateOrigin === 'task' ? '事件线已创建并选中。' : '事件线已创建。');
       } catch (error) {
         flash('error', error instanceof Error ? error.message : '事件线创建失败');
       } finally {
@@ -15831,7 +15906,7 @@ export default function App() {
 
     const handleEditEventLineFromTask = () => {
       if (!selectedEventLineSummary) return;
-      void openEventLineDetail(selectedEventLineSummary.id, { clarify: true });
+      setReportEventLineId(selectedEventLineSummary.id);
     };
 
     const handleCloseEventLine = async (targetEventLine: EventLine) => {
@@ -15843,7 +15918,7 @@ export default function App() {
       }
       setIsDeletingEventLine(true);
       try {
-        await closeEventLine(targetEventLine.id);
+        await closeEventLine(targetEventLine.id, targetEventLine.version);
         try { await loadEventLines(); } catch {}
         if (editingTask.eventLineId === targetEventLine.id) {
           setEditingTask((prev) => ({ ...prev, eventLineId: '', eventLineTouched: true, eventLineReason: `事件线已归档：${lineName}。` }));
@@ -15862,7 +15937,7 @@ export default function App() {
       if (isDeletingEventLine) return;
       setIsDeletingEventLine(true);
       try {
-        await reopenEventLine(targetEventLine.id);
+        await reopenEventLine(targetEventLine.id, targetEventLine.version);
         try { await loadEventLines(); } catch {}
         flash('success', '事件线已重新打开');
       } catch (error) {
@@ -15870,15 +15945,6 @@ export default function App() {
       } finally {
         setIsDeletingEventLine(false);
       }
-    };
-
-    const handleDeleteEventLine = (targetEventLine: EventLine) => {
-      if (!guardWorkspaceWrite('删除事件线')) return;
-      if (isDeletingEventLine) return;
-      eventLineConfirmTriggerRef.current = document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-      setEventLineConfirm({ mode: 'single', target: targetEventLine });
     };
 
     const handleOpenMergeEventLine = (target: EventLine) => {
@@ -15900,7 +15966,7 @@ export default function App() {
       }
       setIsPreviewingMerge(true);
       try {
-        const preview = await previewEventLineMerge(target.id, sourceIds);
+        const preview = await previewEventLineMerge(target.id, sourceIds, target.version);
         setEventLineMergeDialog({
           step: 'confirm',
           target,
@@ -15922,7 +15988,7 @@ export default function App() {
       const sourceIds = Array.from(selectedSourceIds);
       setIsMergingEventLine(true);
       try {
-        await mergeEventLines(target.id, sourceIds);
+        await mergeEventLines(target.id, sourceIds, target.version);
         try { await loadEventLines(); } catch {}
         flash('success', `已合并 ${sourceIds.length} 条事件线到「${target.name || '未命名'}」`);
         setEventLineMergeDialog(null);
@@ -15930,93 +15996,6 @@ export default function App() {
         flash('error', error instanceof Error ? error.message : '合并失败');
       } finally {
         setIsMergingEventLine(false);
-      }
-    };
-
-    const executeDeleteEventLine = async (targetEventLine: EventLine) => {
-      const lineName = targetEventLine.name || '未命名事件线';
-      try {
-        await deleteEventLine(targetEventLine.id);
-        setEventLines((prev) => prev.filter((el) => el.id !== targetEventLine.id));
-        if (editingTask.eventLineId === targetEventLine.id) {
-          setEditingTask((prev) => ({ ...prev, eventLineId: '', eventLineTouched: true, eventLineReason: `事件线已删除：${lineName}。` }));
-        }
-        if (activeEventLine?.eventLine.id === targetEventLine.id) { setActiveEventLine(null); }
-        return { ok: true as const, name: lineName };
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : '事件线删除失败';
-        return { ok: false as const, name: lineName, detail };
-      }
-    };
-
-    const handleConfirmDeleteEventLineSingle = async () => {
-      if (!guardWorkspaceWrite('删除事件线')) return;
-      if (!eventLineConfirm || eventLineConfirm.mode !== 'single') return;
-      const target = eventLineConfirm.target;
-      setIsDeletingEventLine(true);
-      try {
-        const result = await executeDeleteEventLine(target);
-        if (result.ok) {
-          flash('success', '事件线已删除');
-        } else {
-          flash('error', result.detail);
-        }
-      } finally {
-        setIsDeletingEventLine(false);
-        setEventLineConfirm(null);
-      }
-    };
-
-    const openBulkDeleteEmptyEventLines = () => {
-      const targets = filteredEventLines.filter((el) => tasks.filter((t) => t.eventLineId === el.id).length === 0);
-      if (targets.length === 0) {
-        flash('info', '当前筛选范围内没有可清理的空事件线。');
-        return;
-      }
-      eventLineConfirmTriggerRef.current = document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-      setEventLineConfirm({ mode: 'bulk', targets });
-    };
-
-    const handleConfirmBulkDeleteEmptyEventLines = async () => {
-      if (!guardWorkspaceWrite('批量删除事件线')) return;
-      if (!eventLineConfirm || eventLineConfirm.mode !== 'bulk') return;
-      const targets = eventLineConfirm.targets;
-      setIsDeletingEventLine(true);
-      setBulkDeleteProgress({ done: 0, total: targets.length, failed: 0 });
-      let done = 0;
-      let failed = 0;
-      const failedDetails: string[] = [];
-      for (const target of targets) {
-        const result = await executeDeleteEventLine(target);
-        done += 1;
-        if (!result.ok) {
-          failed += 1;
-          failedDetails.push(`${result.name}: ${result.detail}`);
-        }
-        setBulkDeleteProgress({ done, total: targets.length, failed });
-      }
-      setIsDeletingEventLine(false);
-      setEventLineConfirm(null);
-      setBulkDeleteProgress(null);
-      const success = targets.length - failed;
-      if (failed === 0) {
-        flash('success', `已批量清理 ${success} 条空事件线。`);
-      } else if (success === 0) {
-        flash('error', `批量删除全部失败：${failedDetails.slice(0, 3).join('；')}`);
-      } else {
-        flash('info', `清理完成：成功 ${success} 条，失败 ${failed} 条。失败原因请看控制台。`);
-        console.warn('[bulk-delete-event-lines] failures:', failedDetails);
-      }
-    };
-
-    const handleDeleteEventLineFromTask = async () => {
-      if (!selectedEventLineSummary) return;
-      if (selectedEventLineSummary.visibilityScope === 'private') {
-        handleDeleteEventLine(selectedEventLineSummary);
-      } else {
-        await handleCloseEventLine(selectedEventLineSummary);
       }
     };
 
@@ -16073,25 +16052,22 @@ export default function App() {
     };
 
     const renderEventLineCompletenessBadge = (el: EventLine) => {
-      const score = typeof el.completenessScore === 'number' ? el.completenessScore : null;
-      if (score == null) return null;
-      const status = el.completenessStatus || 'insufficient';
-      const cfg: Record<string, { dot: string; ring: string; text: string; bg: string }> = {
-        high_confidence: { dot: 'bg-emerald-500', ring: 'ring-emerald-200', text: 'text-emerald-700', bg: 'bg-emerald-50' },
-        forecast_ready: { dot: 'bg-sky-500', ring: 'ring-sky-200', text: 'text-sky-700', bg: 'bg-sky-50' },
-        summary_ready: { dot: 'bg-amber-500', ring: 'ring-amber-200', text: 'text-amber-700', bg: 'bg-amber-50' },
-        insufficient: { dot: 'bg-rose-500', ring: 'ring-rose-200', text: 'text-rose-700', bg: 'bg-rose-50' },
+      const level = el.readinessLevel || 'incomplete';
+      const cfg: Record<NonNullable<EventLine['readinessLevel']>, { label: string; dot: string; ring: string; text: string; bg: string }> = {
+        substantial: { label: '较完整', dot: 'bg-emerald-500', ring: 'ring-emerald-200', text: 'text-emerald-700', bg: 'bg-emerald-50' },
+        general: { label: '一般', dot: 'bg-amber-500', ring: 'ring-amber-200', text: 'text-amber-700', bg: 'bg-amber-50' },
+        incomplete: { label: '不完整', dot: 'bg-rose-500', ring: 'ring-rose-200', text: 'text-rose-700', bg: 'bg-rose-50' },
       };
-      const item = cfg[status] || cfg.insufficient;
-      const missingHint = (el.completenessMissingSlots || []).slice(0, 3).join('、');
-      const title = missingHint ? `证据完整度 ${score} / 100，缺：${missingHint}` : `证据完整度 ${score} / 100`;
+      const item = cfg[level];
+      const missingHint = (el.readinessMissingItems || []).slice(0, 4).join('、');
+      const title = missingHint ? `报告准备度${item.label}，主要缺：${missingHint}` : `报告准备度${item.label}`;
       return (
         <span
           className={`inline-flex items-center gap-1 rounded-md ${item.bg} px-1.5 py-0.5 text-[10px] font-medium tracking-wide uppercase ${item.text} ring-1 ${item.ring}/60`}
           title={title}
         >
           <span className={`h-1 w-1 rounded-full ${item.dot}`} />
-          完整度 {score}
+          {item.label}
         </span>
       );
     };
@@ -16493,6 +16469,17 @@ export default function App() {
         flash('error', '请填写任务标题');
         return;
       }
+      if (!isEditingTaskPersonal && editingTask.eventLineId) {
+        const selectedLine = sortedEventLines.find((item) => item.id === editingTask.eventLineId);
+        if (
+          !editingTask.clientId
+          || !selectedLine
+          || (selectedLine.primaryClientId || '').trim() !== editingTask.clientId
+        ) {
+          flash('error', '所选事件线不属于当前项目，请重新选择');
+          return;
+        }
+      }
       const archiveTextSnapshot = pendingTaskArchiveText.trim();
       const pendingTaskAttachmentsSnapshot = [...pendingTaskAttachments];
       const smartBriefSourceSnapshot = pendingSmartBriefDraftSource
@@ -16502,6 +16489,8 @@ export default function App() {
         ? {
             selectedStepId: pendingTemplateChainDraft.selectedStepId,
             selectedStepDurationDays: pendingTemplateChainDraft.selectedStepDurationDays,
+            appliedTitle: pendingTemplateChainDraft.appliedTitle,
+            appliedDescription: pendingTemplateChainDraft.appliedDescription,
             tasks: pendingTemplateChainDraft.tasks.map((item) => ({ ...item })),
           }
         : null;
@@ -16704,16 +16693,17 @@ export default function App() {
           if (templateChainSnapshot?.tasks.length) {
             const parsedBaseDate = parseTaskDateValue(draftSnapshot.dueDate);
             const baseDate = parsedBaseDate || new Date();
-            let previousEndDate = new Date(baseDate);
-            previousEndDate.setDate(
-              previousEndDate.getDate() + Math.ceil(templateChainSnapshot.selectedStepDurationDays) - 1,
-            );
+            let previousStartDate = new Date(baseDate);
+            let previousDurationDays = templateChainSnapshot.selectedStepDurationDays;
             for (const nextStep of templateChainSnapshot.tasks) {
               const delayDays = nextStep.daysAfterPrevious ?? nextStep.relativeDays ?? 0;
               const durationDays = nextStep.durationDays
                 ?? (nextStep.durationMinutes ? nextStep.durationMinutes / 480 : 1);
-              const startDate = new Date(previousEndDate);
-              startDate.setDate(startDate.getDate() + delayDays);
+              const startDate = getNextSequentialTaskStartDate(
+                previousStartDate,
+                previousDurationDays,
+                delayDays,
+              );
               const dueDate = formatDateInputValue(startDate);
               const assigneeName = nextStep.ownerName || ownerName;
               const assigneeId = assigneeName === taskWriteSessionUser?.fullName
@@ -16752,9 +16742,8 @@ export default function App() {
                 templateChainError = error;
                 break;
               }
-              const endDate = new Date(startDate);
-              endDate.setDate(endDate.getDate() + Math.ceil(durationDays) - 1);
-              previousEndDate = endDate;
+              previousStartDate = startDate;
+              previousDurationDays = durationDays;
             }
           }
 
@@ -17350,12 +17339,16 @@ export default function App() {
         tagIds: [],
         collaborators: buildDefaultCollaborators(),
         planLinkDepartmentId: currentSessionUser?.departmentId || '',
-        planLinkPeriodKey: monthKeyFromDate(nextDueParts.date || nextDueDate),
+        planLinkPeriodKey: chooseDepartmentPlanPeriodKey(
+          orgModelState.departmentPlans || [],
+          currentSessionUser?.departmentId || '',
+          nextDueParts.date || nextDueDate,
+        ),
         planLinkPlanItemId: '',
         planLinkSource: 'unset',
         planLinkConfidence: 0,
         planLinkTouched: false,
-        planLinkReason: '可选：把任务挂到本月部门计划项上，组织计划能看到这条任务在推进哪条计划。',
+        planLinkReason: '可选：把任务挂到所选周期的部门计划项上，组织计划能看到这条任务在推进哪条计划。',
       });
       setTagDraft({ name: '', scope: defaultTagScope, color: TASK_COLOR_OPTIONS[0] });
       setSuggestedTaskTags([]);
@@ -17522,12 +17515,16 @@ export default function App() {
           isSelf: item.userId === currentSessionUser?.id,
         })),
         planLinkDepartmentId: currentSessionUser?.departmentId || '',
-        planLinkPeriodKey: monthKeyFromDate(resolvedDueParts.date || resolvedDueDate),
+        planLinkPeriodKey: chooseDepartmentPlanPeriodKey(
+          orgModelState.departmentPlans || [],
+          currentSessionUser?.departmentId || '',
+          resolvedDueParts.date || resolvedDueDate,
+        ),
         planLinkPlanItemId: '',
         planLinkSource: 'unset',
         planLinkConfidence: 0,
         planLinkTouched: false,
-        planLinkReason: '可选：把任务挂到本月部门计划项上。点开下拉可手动选择或确认 AI 建议。',
+        planLinkReason: '可选：把任务挂到所选周期的部门计划项上。点开下拉可手动选择或确认 AI 建议。',
       });
       // Asynchronously fetch current plan-link for this task and prefill the editor.
       // This is optional context. If the cloud proxy is briefly unavailable, opening/editing the task
@@ -17536,8 +17533,16 @@ export default function App() {
         if (!link) return;
         setEditingTask((prev) => {
           if (prev.id !== task.id || prev.planLinkTouched) return prev;
+          const linkedPlan = [
+            ...(orgModelState.departmentPlans || []),
+            ...(orgModelDraft.departmentPlans || []),
+          ].find((plan) => (
+            (plan.items || []).some((item) => item.id === link.departmentPlanItemId)
+          ));
           return {
             ...prev,
+            planLinkDepartmentId: linkedPlan?.departmentId || prev.planLinkDepartmentId,
+            planLinkPeriodKey: (linkedPlan?.weekLabel || '').trim() || prev.planLinkPeriodKey,
             planLinkPlanItemId: link.departmentPlanItemId || '',
             planLinkSource: (link.linkedBy as 'ai' | 'manager') || 'ai',
             planLinkConfidence: link.confidence || 0,
@@ -17628,6 +17633,56 @@ export default function App() {
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingPlanItemAction]);
+
+    useEffect(() => {
+      if (!isTaskModalOpen || isEditingTaskPersonal) return;
+      const plans = orgModelState.departmentPlans || [];
+      setEditingTask((prev) => {
+        if (prev.id && prev.planLinkPlanItemId) {
+          const linkedPlan = plans.find((plan) => (
+            (plan.items || []).some((item) => item.id === prev.planLinkPlanItemId)
+          ));
+          const linkedPeriodKey = (linkedPlan?.weekLabel || '').trim();
+          if (
+            linkedPlan
+            && linkedPeriodKey
+            && (
+              prev.planLinkDepartmentId !== (linkedPlan.departmentId || '')
+              || prev.planLinkPeriodKey !== linkedPeriodKey
+            )
+          ) {
+            return {
+              ...prev,
+              planLinkDepartmentId: linkedPlan.departmentId || prev.planLinkDepartmentId,
+              planLinkPeriodKey: linkedPeriodKey,
+            };
+          }
+          return prev;
+        }
+        if (prev.planLinkTouched) return prev;
+        const nextPeriodKey = chooseDepartmentPlanPeriodKey(
+          plans,
+          prev.planLinkDepartmentId,
+          prev.dueDate,
+        );
+        if (nextPeriodKey === prev.planLinkPeriodKey) return prev;
+        return {
+          ...prev,
+          planLinkPeriodKey: nextPeriodKey,
+          planLinkPlanItemId: '',
+          planLinkSource: 'unset',
+          planLinkConfidence: 0,
+          planLinkReason: '已根据任务日期选择当前部门最具体的有效计划周期；你可以手动切换。',
+        };
+      });
+    }, [
+      editingTask.dueDate,
+      editingTask.planLinkDepartmentId,
+      editingTask.planLinkPlanItemId,
+      isEditingTaskPersonal,
+      isTaskModalOpen,
+      orgModelState.departmentPlans,
+    ]);
 
     // [B] 5/26 · 新建任务时 qwen2.5:7b 闪电预测 plan item (debounce 800ms).
     // 顾源源 5/26 拍板: 识别不上就不挂, 不做兜底; 用户手动选过 (manager/none) 永不覆盖.
@@ -17987,6 +18042,14 @@ export default function App() {
       setTaskContextBriefs((prev) => {
         const next = { ...prev };
         briefs.forEach((brief) => {
+          const existing = next[brief.taskId];
+          if (
+            brief.qualityFlags.includes('not_generated')
+            && existing
+            && !existing.qualityFlags.includes('not_generated')
+          ) {
+            return;
+          }
           next[brief.taskId] = brief;
         });
         return next;
@@ -18036,7 +18099,12 @@ export default function App() {
     }, [loadTaskContextBriefsForTasks]);
 
     const loadTaskContextBriefForTask = async (task: Task) => {
-      if (task.scopeMode === 'PERSONAL_ONLY' || (!task.eventLineId && !task.clientId) || taskContextBriefs[task.id]) return;
+      const existingBrief = taskContextBriefs[task.id];
+      if (
+        task.scopeMode === 'PERSONAL_ONLY'
+        || (!task.eventLineId && !task.clientId)
+        || (existingBrief && !existingBrief.qualityFlags.includes('not_generated'))
+      ) return;
       markContextBriefLoading([task.id], true);
       try {
         const brief = await getTaskContextBrief(task.id);
@@ -20308,7 +20376,6 @@ export default function App() {
           )}
 
           {taskViewMode === 'event_lines' && (() => {
-            const emptyCount = filteredEventLines.filter((el) => tasks.filter((t) => t.eventLineId === el.id).length === 0).length;
             const statusMeta: Record<string, { label: string; line: string; dot: string; ring: string; text: string; bg: string }> = {
               active: { label: '进行中', line: 'bg-emerald-500', dot: 'bg-emerald-500', ring: 'ring-emerald-200', text: 'text-emerald-700', bg: 'bg-emerald-50' },
               blocked: { label: '受阻', line: 'bg-rose-500', dot: 'bg-rose-500', ring: 'ring-rose-200', text: 'text-rose-700', bg: 'bg-rose-50' },
@@ -20339,6 +20406,15 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleCreateEventLineFromList}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5B7BFE] px-3 text-[12px] font-semibold text-white transition hover:bg-[#4a6ae8]"
+                    style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+                  >
+                    <Plus size={13} strokeWidth={2.2} />
+                    新建事件线
+                  </button>
                   {archivedEventLineCount > 0 && (
                     <button
                       type="button"
@@ -20419,21 +20495,6 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* 一键清理 · 仅在有空线时显示 */}
-                  {emptyCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={openBulkDeleteEmptyEventLines}
-                      disabled={isDeletingEventLine}
-                      title="清理当前筛选范围内、未挂任何任务的事件线"
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 text-[12px] font-medium text-rose-700 transition-all hover:bg-rose-100 hover:border-rose-300 disabled:opacity-60 disabled:cursor-not-allowed"
-                      style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
-                    >
-                      <Trash2 size={12} strokeWidth={2} />
-                      <span>清理空事件线</span>
-                      <span className="rounded-md bg-white/80 px-1 text-[10px] font-semibold tabular-nums">{emptyCount}</span>
-                    </button>
-                  )}
                 </div>
               </header>
 
@@ -20458,8 +20519,8 @@ export default function App() {
                         : (!showArchivedEventLines && archivedEventLineCount > 0
                           ? `当前范围有 ${archivedEventLineCount} 条已归档事件线，默认隐藏；需要恢复时可重新显示并打开。`
                           : (eventLineProjectFilterId === '__all__'
-                            ? '在创建任务时关联事件线，或在任务编辑器中新建事件线，事件线会自动出现在这里。'
-                            : '当前项目下还没有事件线。可先在任务编辑器里从任务新建事件线。'))}
+                            ? '先选择项目，再建立一条可持续补充任务、证据和报告的事件线。'
+                            : '当前项目下还没有事件线，可以直接新建。'))}
                   </p>
                   {!eventLinesLoading && (
                     <div className="mt-5 flex justify-center gap-2">
@@ -20490,6 +20551,16 @@ export default function App() {
                         <RefreshCw size={12} strokeWidth={2.2} />
                         刷新事件线
                       </button>
+                      {!eventLinesLoadError && (
+                        <button
+                          type="button"
+                          onClick={handleCreateEventLineFromList}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#5B7BFE] px-3 text-[12px] font-semibold text-white transition hover:bg-[#4a6ae8]"
+                        >
+                          <Plus size={12} />
+                          新建事件线
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -20498,7 +20569,7 @@ export default function App() {
               {/* 事件线列表 */}
               <div className="mt-2">
                 {filteredEventLines.map((el, idx) => {
-                  const taskCount = tasks.filter((t) => t.eventLineId === el.id).length;
+                  const taskCount = el.taskCount ?? tasks.filter((t) => t.eventLineId === el.id).length;
                   const meta = statusMeta[el.status] || statusMeta.active;
                   const isRetrying = retryingSyncIds.has(el.id);
                   const isFirst = idx === 0;
@@ -20523,18 +20594,12 @@ export default function App() {
                       <div className="flex items-start gap-5">
                         {/* 左侧主区：状态徽章 + 标题 + 摘要 + 元信息 */}
                         <div className="min-w-0 flex-1">
-                          {/* 第 1 行：状态 + 阶段（小+ 弱视觉权重） */}
+                          {/* 第 1 行：状态 */}
                           <div className="flex items-center gap-2 mb-1.5 text-[11px]">
                             <span className={`inline-flex items-center gap-1.5 ${meta.text} font-medium`}>
                               <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
                               {meta.label}
                             </span>
-                            {el.stage && (
-                              <>
-                                <span className="text-gray-300">·</span>
-                                <span className="text-gray-500">{el.stage}</span>
-                              </>
-                            )}
                           </div>
 
                           {/* 第 2 行：标题（主视觉） */}
@@ -20542,21 +20607,29 @@ export default function App() {
                             {el.name}
                           </h3>
 
-                          {/* 第 3 行：摘要 */}
-                          {el.summary && (
+                          {/* 第 3 行：目标 */}
+                          {el.intent && (
                             <p className="mt-1.5 text-[12.5px] leading-6 text-gray-500 line-clamp-2">
-                              {el.summary}
+                              {el.intent}
                             </p>
+                          )}
+                          {!el.intent && (
+                            <p className="mt-1.5 text-[12px] text-amber-600">目标待补充</p>
                           )}
 
                           {/* 第 4 行：客户 / 负责 / 更新时间（最弱视觉权重） */}
                           <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-gray-400">
                             {el.primaryClientName && <span>{el.primaryClientName}</span>}
-                            {el.primaryClientName && el.ownerName && <span className="text-gray-200">·</span>}
-                            {el.ownerName && <span>{el.ownerName}</span>}
-                            {(el.primaryClientName || el.ownerName) && <span className="text-gray-200">·</span>}
+                            {el.primaryClientName && el.createdByName && <span className="text-gray-200">·</span>}
+                            {el.createdByName && <span>创建人：{el.createdByName}</span>}
+                            {(el.primaryClientName || el.createdByName) && <span className="text-gray-200">·</span>}
                             <span>{el.updatedAt.slice(0, 10)} 更新</span>
                           </div>
+                          <p className={`mt-2 text-[11px] leading-5 ${(el.readinessMissingItems || []).length > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                            {(el.readinessMissingItems || []).length > 0
+                              ? `主要缺：${(el.readinessMissingItems || []).slice(0, 3).join('、')}${(el.readinessMissingItems || []).length > 3 ? '…' : ''}`
+                              : '主线和报告的基础材料已较完整'}
+                          </p>
                         </div>
 
                         {/* 右侧 KPI 区：大数字 + 完整度 / 同步徽章 */}
@@ -20577,7 +20650,6 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* hover 时浮现的按钮组（绝对定位右上角，stopPropagation 防冒泡） */}
                       <div className="absolute right-3 top-3 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                         {(el.syncStatus === 'error' || el.syncStatus === 'pending') && (
                           <button
@@ -20593,45 +20665,41 @@ export default function App() {
                         )}
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); void openEventLineDetail(el.id, { clarify: true }); }}
-                          title="编辑事件线"
-                          aria-label="编辑"
-                          className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-white border border-gray-200 text-gray-500 hover:bg-[#EEF2FF] hover:text-[#5B7BFE] hover:border-[#C7D5FF] transition"
+                          onClick={(e) => { e.stopPropagation(); handleOpenEventLineStructure(el); }}
+                          disabled={
+                            !el.viewerCapabilities?.canAddParticipants
+                            && !el.viewerCapabilities?.canManageParticipants
+                            && !el.viewerCapabilities?.canReparentProject
+                          }
+                          className="inline-flex h-7 items-center rounded-md border border-gray-200 bg-white px-2 text-[10.5px] font-medium text-gray-600 hover:border-[#C7D5FF] hover:bg-[#EEF2FF] hover:text-[#3652c9] disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          <Pencil size={12} strokeWidth={2.4} />
+                          管理
                         </button>
-                        {taskCount === 0 ? (
-                          <button
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); void handleDeleteEventLine(el); }}
-                            disabled={isDeletingEventLine}
-                            title="删除事件线"
-                            aria-label="删除"
-                            className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-white border border-gray-200 text-gray-500 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 disabled:opacity-60 transition"
-                          >
-                            <Trash2 size={12} strokeWidth={2.4} />
-                          </button>
-                        ) : el.status === 'archived' || el.status === 'done' ? (
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); handleOpenMergeEventLine(el); }}
+                          disabled={!el.viewerCapabilities?.canMerge}
+                          className="inline-flex h-7 items-center rounded-md border border-gray-200 bg-white px-2 text-[10.5px] font-medium text-gray-600 hover:border-[#C7D5FF] hover:bg-[#EEF2FF] hover:text-[#3652c9] disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          合并其他事件线
+                        </button>
+                        {el.status === 'archived' || el.status === 'done' || el.status === 'paused' ? (
                           <button
                             type="button"
                             onClick={(e) => { e.stopPropagation(); void handleReopenEventLine(el); }}
                             disabled={isDeletingEventLine}
-                            title="重新打开"
-                            aria-label="重新打开"
-                            className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-white border border-gray-200 text-gray-500 hover:bg-emerald-50 hover:text-emerald-600 hover:border-emerald-200 disabled:opacity-60 transition"
+                            className="inline-flex h-7 items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[10.5px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"
                           >
-                            <RotateCcw size={12} strokeWidth={2.4} />
+                            继续推进
                           </button>
                         ) : (
                           <button
                             type="button"
                             onClick={(e) => { e.stopPropagation(); void handleCloseEventLine(el); }}
                             disabled={isDeletingEventLine}
-                            title="结束事件线"
-                            aria-label="结束"
-                            className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-white border border-gray-200 text-gray-500 hover:bg-gray-50 hover:text-gray-700 disabled:opacity-60 transition"
+                            className="inline-flex h-7 items-center rounded-md border border-gray-200 bg-white px-2 text-[10.5px] font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-40"
                           >
-                            <CheckCircle2 size={12} strokeWidth={2.4} />
+                            结束并归档
                           </button>
                         )}
                       </div>
@@ -20644,110 +20712,6 @@ export default function App() {
                   );
                 })}
               </div>
-              {/* 删除确认 Modal · 同款极简风 */}
-              {eventLineConfirm && (
-                <div
-                  className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/30 backdrop-blur-sm px-6"
-                  style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
-                  onMouseDown={(e) => { backdropMouseDownRef.current = (e.target === e.currentTarget); }}
-                  onClick={(e) => {
-                    const downedHere = backdropMouseDownRef.current;
-                    backdropMouseDownRef.current = false;
-                    if (downedHere && e.target === e.currentTarget) closeEventLineConfirm();
-                  }}
-                >
-                  <div
-                    ref={eventLineConfirmDialogRef}
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label={eventLineConfirm.mode === 'single' ? '确认删除事件线' : '一键清理空事件线'}
-                    className="w-full max-w-md rounded-xl border border-gray-200 bg-white p-6 shadow-2xl"
-                  >
-                    <div className="flex items-start gap-3 mb-4">
-                      <div className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-50 ring-1 ring-rose-200">
-                        <AlertTriangle size={16} strokeWidth={2} className="text-rose-600" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <h3 className="text-[15px] font-semibold text-gray-900">
-                          {eventLineConfirm.mode === 'single' ? '确认删除事件线' : '一键清理空事件线'}
-                        </h3>
-                        {eventLineConfirm.mode === 'single' ? (
-                          <p className="mt-2 text-[12.5px] leading-relaxed text-gray-600">
-                            将删除事件线
-                            <span className="font-medium text-gray-900">「{eventLineConfirm.target.name || '未命名事件线'}」</span>
-                            。删除后不可恢复，相关的活动记录、附件会一并清理。
-                          </p>
-                        ) : (
-                          <p className="mt-2 text-[12.5px] leading-relaxed text-gray-600">
-                            将删除当前筛选范围内
-                            <span className="mx-1 font-semibold text-rose-700 tabular-nums">{eventLineConfirm.targets.length}</span>
-                            条未挂任何任务的事件线。删除后不可恢复。
-                          </p>
-                        )}
-                      </div>
-                    </div>
-
-                    {eventLineConfirm.mode === 'bulk' && (
-                      <div className="mt-1 max-h-[180px] overflow-y-auto rounded-lg border border-gray-100 bg-gray-50/60 px-3 py-2 text-[12px] text-gray-600">
-                        {eventLineConfirm.targets.slice(0, 50).map((el) => (
-                          <div key={el.id} className="flex items-center gap-2 truncate py-0.5">
-                            <span className="h-1 w-1 shrink-0 rounded-full bg-gray-300" />
-                            <span className="truncate">{el.name || '未命名事件线'}</span>
-                          </div>
-                        ))}
-                        {eventLineConfirm.targets.length > 50 && (
-                          <div className="py-0.5 pl-3 text-gray-400">…等共 {eventLineConfirm.targets.length} 条</div>
-                        )}
-                      </div>
-                    )}
-
-                    {bulkDeleteProgress && (
-                      <p className="mt-3 text-[11.5px] text-gray-500 tabular-nums">
-                        进度：<span className="text-gray-900 font-medium">{bulkDeleteProgress.done}</span>
-                        <span className="text-gray-300"> / </span>
-                        <span>{bulkDeleteProgress.total}</span>
-                        {bulkDeleteProgress.failed > 0 && (
-                          <span className="ml-2 text-rose-600">（失败 {bulkDeleteProgress.failed}）</span>
-                        )}
-                      </p>
-                    )}
-
-                    <div className="mt-6 flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        ref={eventLineConfirmCancelButtonRef}
-                        onClick={closeEventLineConfirm}
-                        disabled={isDeletingEventLine}
-                        className="inline-flex h-9 items-center rounded-md border border-gray-200 bg-white px-4 text-[12.5px] font-medium text-gray-700 transition-all hover:border-gray-300 hover:bg-gray-50 disabled:opacity-60 disabled:cursor-not-allowed"
-                      >
-                        取消
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (eventLineConfirm.mode === 'single') void handleConfirmDeleteEventLineSingle();
-                          else void handleConfirmBulkDeleteEmptyEventLines();
-                        }}
-                        disabled={isDeletingEventLine}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-md bg-rose-600 px-4 text-[12.5px] font-medium text-white shadow-sm transition-all hover:bg-rose-700 disabled:opacity-60 disabled:cursor-not-allowed"
-                      >
-                        {isDeletingEventLine ? (
-                          <>
-                            <RefreshCw size={12} strokeWidth={2.2} className="animate-spin" />
-                            <span>处理中</span>
-                          </>
-                        ) : (
-                          <>
-                            <Trash2 size={12} strokeWidth={2.2} />
-                            <span>{eventLineConfirm.mode === 'single' ? '确认删除' : `确认清理 ${eventLineConfirm.targets.length} 条`}</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
               {/* 合并事件线 Modal：第一步选源，第二步确认 */}
               {eventLineMergeDialog && (() => {
                 const dialog = eventLineMergeDialog;
@@ -21797,7 +21761,7 @@ export default function App() {
           </div>
         )}
 
-        {isTaskModalOpen && isTaskEventLineCreateOpen && (
+        {isTaskEventLineCreateOpen && (
           <div
             className="fixed inset-0 z-[95] flex items-center justify-center bg-black/25 px-4 py-6 backdrop-blur-sm"
             onClick={() => {
@@ -21807,7 +21771,7 @@ export default function App() {
             }}
           >
             <div
-              className="w-full max-w-[640px] rounded-[24px] border border-gray-100 bg-white p-6 shadow-[0_24px_72px_rgba(0,0,0,0.18)]"
+              className="max-h-[90vh] w-full max-w-[680px] overflow-y-auto rounded-[24px] border border-gray-100 bg-white p-6 shadow-[0_24px_72px_rgba(0,0,0,0.18)]"
               onClick={(event) => event.stopPropagation()}
             >
               <div className="flex items-start justify-between gap-4">
@@ -21815,7 +21779,7 @@ export default function App() {
                   <p className="text-[12px] font-bold tracking-[0.12em] text-[#5B7BFE]">NEW EVENT LINE</p>
                   <h3 className="mt-2 text-[22px] font-bold text-gray-900">新建事件线</h3>
                   <p className="mt-2 text-[13px] leading-6 text-gray-500">
-                    事件线名称用来描述一条持续推进的主线，不需要等于当前任务标题。先起一个更稳定的线名，后面再继续挂任务。
+                    事件线必须归属一个工作台项目。创建后，任务、材料、主线和报告都会沿用同一项目归属。
                   </p>
                 </div>
                 <button
@@ -21833,12 +21797,7 @@ export default function App() {
               </div>
 
               <div className="mt-4 flex flex-wrap gap-2 text-[12px] font-bold">
-                {editingTask.clientId && (
-                  <span className="rounded-full bg-violet-50 px-3 py-1.5 text-violet-700">
-                    {taskClientOptions.find((item) => item.id === editingTask.clientId)?.name || '已选择项目'}
-                  </span>
-                )}
-                {editingTask.title.trim() && (
+                {eventLineCreateOrigin === 'task' && editingTask.title.trim() && (
                   <span className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-600">
                     当前任务：{editingTask.title.trim()}
                   </span>
@@ -21847,7 +21806,43 @@ export default function App() {
 
               <div className="mt-5 space-y-4">
                 <div>
-                  <label className="mb-2 block text-[12px] font-bold text-gray-500">事件线名称</label>
+                  <div className="mb-2 flex items-center justify-between gap-3">
+                    <label className="block text-[12px] font-bold text-gray-500">所属项目 <span className="text-rose-500">*</span></label>
+                    <button
+                      type="button"
+                      onClick={() => openCreateClientModal('event_line')}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#5B7BFE] hover:text-[#3652c9]"
+                    >
+                      <Plus size={12} />
+                      新建项目
+                    </button>
+                  </div>
+                  <select
+                    value={taskEventLineCreateDraft.projectId}
+                    onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, projectId: event.target.value }))}
+                    className="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[14px] text-gray-700 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15"
+                  >
+                    <option value="">请选择工作台项目</option>
+                    {eventLineSelectableProjects.map((project) => (
+                      <option key={project.id} value={project.id}>{project.name}</option>
+                    ))}
+                  </select>
+                  {selectedEventLineCreateProject && !eventLineCreateProjectReady && (
+                    <div className="mt-2 flex items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                      <span>{selectedEventLineCreateProject.lastSyncError || '项目尚未同步到组织云，事件线暂不能创建。'}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRetryEventLineProjectSync()}
+                        disabled={eventLineProjectSyncBusy}
+                        className="shrink-0 font-bold text-amber-900 underline underline-offset-2 disabled:opacity-50"
+                      >
+                        {eventLineProjectSyncBusy ? '同步中' : '重新同步项目'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label className="mb-2 block text-[12px] font-bold text-gray-500">事件线名称 <span className="text-rose-500">*</span></label>
                   <input
                     value={taskEventLineCreateDraft.name}
                     onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, name: event.target.value }))}
@@ -21855,37 +21850,68 @@ export default function App() {
                     className="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[15px] font-semibold text-gray-900 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15 placeholder:text-gray-300"
                     autoFocus
                   />
-                  <p className="mt-2 text-[11px] text-gray-400">建议写成一条可持续推进的线名，例如“测试机构A教师赋能成效表达收束”或“测试论坛A 工作坊合作推进”。</p>
+                  <p className="mt-2 text-[11px] text-gray-400">建议写成一条可持续推进的线名，例如“教师赋能成效表达收束”。</p>
                 </div>
 
                 <div className="grid gap-4 md:grid-cols-2">
-                  <div>
-                    <label className="mb-2 block text-[12px] font-bold text-gray-500">当前阶段</label>
-                    <input
-                      value={taskEventLineCreateDraft.stage}
-                      onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, stage: event.target.value }))}
-                      placeholder="例如：本周推进"
-                      className="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[14px] text-gray-700 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15 placeholder:text-gray-300"
-                    />
+                  <div className="rounded-2xl border border-blue-100 bg-blue-50/50 p-4">
+                    <p className="text-[11px] font-bold text-blue-700">创建人</p>
+                    <p className="mt-2 text-[14px] font-semibold text-gray-900">{currentSessionUser?.fullName || '当前账号'}</p>
+                    <p className="mt-2 text-[11px] leading-5 text-gray-500">
+                      默认允许管理层、本部门成员及右侧参与者查看和协作。
+                    </p>
                   </div>
                   <div>
-                    <label className="mb-2 block text-[12px] font-bold text-gray-500">这条线想推进什么</label>
-                    <input
-                      value={taskEventLineCreateDraft.intent}
-                      onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, intent: event.target.value }))}
-                      placeholder="可选：写一句这条线想推进什么"
-                      className="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[14px] text-gray-700 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15 placeholder:text-gray-300"
-                    />
+                    <label className="mb-2 block text-[12px] font-bold text-gray-500">参与者（可跨部门）</label>
+                    <div className="max-h-[112px] overflow-y-auto rounded-2xl border border-gray-200 bg-gray-50/60 p-2">
+                      {eventLineMemberOptions.filter((member) => !member.isSelf).map((member) => {
+                        const checked = taskEventLineCreateDraft.participantIds.includes(member.id);
+                        return (
+                          <label
+                            key={member.id}
+                            className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2 py-1.5 text-[12px] transition ${
+                              checked
+                                ? 'border-[#5B7BFE] bg-[#5B7BFE] text-white'
+                                : 'border-transparent text-gray-700 hover:border-blue-100 hover:bg-white'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => setTaskEventLineCreateDraft((prev) => ({
+                                ...prev,
+                                participantIds: checked
+                                  ? prev.participantIds.filter((id) => id !== member.id)
+                                  : [...prev.participantIds, member.id],
+                              }))}
+                              className="h-3.5 w-3.5"
+                            />
+                            <span className="truncate">{member.fullName}</span>
+                          </label>
+                        );
+                      })}
+                      {eventLineMemberOptions.filter((member) => !member.isSelf).length === 0 && (
+                        <p className="px-2 py-2 text-[11px] text-gray-400">暂无可选成员</p>
+                      )}
+                    </div>
                   </div>
                 </div>
-
                 <div>
-                  <label className="mb-2 block text-[12px] font-bold text-gray-500">补充说明</label>
+                  <label className="mb-2 block text-[12px] font-bold text-gray-500">目标 <span className="font-normal text-gray-400">（可稍后补充）</span></label>
                   <textarea
-                    value={taskEventLineCreateDraft.summary}
-                    onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, summary: event.target.value }))}
-                    placeholder="可选：补一句背景说明，后面查看事件线时会直接看到。"
-                    className="min-h-[96px] w-full resize-none rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[14px] leading-6 text-gray-700 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15 placeholder:text-gray-300"
+                    value={taskEventLineCreateDraft.goal}
+                    onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, goal: event.target.value }))}
+                    placeholder="可以粘贴现成目标，也可以先用口头表达快速记录，进入工作区后再由 AI 协助润色。"
+                    className="min-h-[82px] w-full resize-none rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[14px] leading-6 text-gray-700 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15 placeholder:text-gray-300"
+                  />
+                </div>
+                <div>
+                  <label className="mb-2 block text-[12px] font-bold text-gray-500">背景 <span className="font-normal text-gray-400">（可稍后补充）</span></label>
+                  <textarea
+                    value={taskEventLineCreateDraft.background}
+                    onChange={(event) => setTaskEventLineCreateDraft((prev) => ({ ...prev, background: event.target.value }))}
+                    placeholder="记录项目缘起、当前处境或为什么要建立这条事件线。"
+                    className="min-h-[82px] w-full resize-none rounded-2xl border border-gray-200 bg-white px-4 py-3 text-[14px] leading-6 text-gray-700 outline-none transition focus:border-[#5B7BFE] focus:ring-2 focus:ring-[#5B7BFE]/15 placeholder:text-gray-300"
                   />
                 </div>
               </div>
@@ -21906,9 +21932,9 @@ export default function App() {
                   type="button"
                   className="rounded-2xl bg-[#5B7BFE] px-5 py-2.5 text-[13px] font-bold text-white transition hover:bg-[#4a6ae8] disabled:cursor-not-allowed disabled:opacity-50"
                   onClick={() => void handleSubmitTaskEventLineCreate()}
-                  disabled={isCreatingEventLine || !taskEventLineCreateDraft.name.trim()}
+                  disabled={isCreatingEventLine || !taskEventLineCreateDraft.name.trim() || !eventLineCreateProjectReady}
                 >
-                  {isCreatingEventLine ? '创建中...' : '创建并关联'}
+                  {isCreatingEventLine ? '创建中...' : eventLineCreateOrigin === 'task' ? '创建并选中' : '创建事件线'}
                 </button>
               </div>
             </div>
@@ -22061,7 +22087,159 @@ export default function App() {
           />
         )}
 
-        {activeEventLine && (() => {
+        {eventLineStructureDraft && (() => {
+          const eventLine = eventLines.find((item) => item.id === eventLineStructureDraft.eventLineId)
+            || activeEventLine?.eventLine;
+          if (!eventLine) return null;
+          const canReparentProject = Boolean(eventLine.viewerCapabilities?.canReparentProject);
+          const canManageParticipants = Boolean(eventLine.viewerCapabilities?.canManageParticipants);
+          const closeStructureModal = () => {
+            setEventLineStructureDraft(null);
+            setEventLineReparentPreview(null);
+          };
+          return (
+            <div
+              className="fixed inset-0 z-[110] flex items-center justify-center bg-black/30 px-4 py-6 backdrop-blur-sm"
+              onClick={closeStructureModal}
+            >
+              <div
+                className="max-h-[85vh] w-full max-w-[640px] overflow-y-auto rounded-[18px] bg-white shadow-xl"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="border-b border-gray-200/80 px-8 pb-6 pt-7">
+                  <div className="flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={closeStructureModal}
+                      className="text-gray-400 transition-colors hover:text-gray-700"
+                      aria-label="关闭事件线管理"
+                    >
+                      <X size={20} />
+                    </button>
+                    <span className="text-[11px] text-gray-400">创建人、归属部门在创建时冻结</span>
+                  </div>
+                  <p className="mt-3 text-[10px] font-bold uppercase tracking-[0.16em] text-gray-400">管理事件线</p>
+                  <h1 className="mb-4 truncate py-1 text-[20px] font-semibold text-black">{eventLine.name}</h1>
+
+                  <div className="rounded-xl border border-gray-200 bg-gray-50/50 p-4">
+                    <h3 className="text-[12px] font-bold text-gray-800">管理项目与参与人员</h3>
+                    <p className="mt-1 text-[11px] leading-5 text-gray-500">
+                      {canReparentProject
+                        ? '创建人可以改挂项目并管理参与者；改挂前会先预览影响。'
+                        : '参与者可以邀请其他成员加入，但不能移除已有参与者或修改所属项目。'}
+                    </p>
+
+                    <div className="mt-4 grid gap-3 md:grid-cols-2">
+                      <label className="text-[11px] font-semibold text-gray-500">
+                        所属项目
+                        <select
+                          value={eventLineStructureDraft.projectId}
+                          disabled={!canReparentProject}
+                          onChange={(event) => {
+                            setEventLineStructureDraft((prev) => (
+                              prev ? { ...prev, projectId: event.target.value } : prev
+                            ));
+                            setEventLineReparentPreview(null);
+                          }}
+                          className="mt-1.5 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-[12px] font-normal text-gray-700 outline-none focus:border-[#5B7BFE] disabled:bg-gray-100 disabled:text-gray-500"
+                        >
+                          <option value="">请选择项目</option>
+                          {eventLineSelectableProjects.map((project) => (
+                            <option key={project.id} value={project.id}>{project.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="text-[11px] font-semibold text-gray-500">
+                        创建人
+                        <div className="mt-1.5 rounded-xl border border-gray-200 bg-gray-100 px-3 py-2 text-[12px] font-normal text-gray-700">
+                          {eventLine.createdByName || '创建人记录待同步'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-[11px] font-semibold text-gray-500">参与者</span>
+                        <span className="text-[10px] text-gray-400">勾选结果将在确认保存后生效</span>
+                      </div>
+                      <div className="mt-1.5 flex max-h-28 flex-wrap gap-2 overflow-y-auto rounded-xl border border-gray-200 bg-white p-2">
+                        {eventLineMemberOptions
+                          .filter((member) => member.id !== eventLine.createdByUserId)
+                          .map((member) => {
+                            const checked = eventLineStructureDraft.participantIds.includes(member.id);
+                            const wasExisting = eventLineStructureDraft.originalParticipantIds.includes(member.id);
+                            const cannotRemove = checked && wasExisting && !canManageParticipants;
+                            return (
+                              <label
+                                key={member.id}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                                  checked
+                                    ? 'border-[#5B7BFE] bg-[#5B7BFE] text-white'
+                                    : 'border-gray-100 bg-gray-50 text-gray-700 hover:border-blue-200 hover:bg-blue-50'
+                                } ${cannotRemove ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'}`}
+                                title={cannotRemove ? '既有参与者只能由事件线创建人或结构管理者移除' : undefined}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={cannotRemove}
+                                  className="h-3.5 w-3.5"
+                                  onChange={() => setEventLineStructureDraft((prev) => (
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          participantIds: checked
+                                            ? prev.participantIds.filter((id) => id !== member.id)
+                                            : [...prev.participantIds, member.id],
+                                        }
+                                      : prev
+                                  ))}
+                                />
+                                {member.fullName}
+                              </label>
+                            );
+                          })}
+                        {eventLineMemberOptions.filter((member) => member.id !== eventLine.createdByUserId).length === 0 && (
+                          <p className="px-2 py-2 text-[11px] text-gray-400">暂无可选成员</p>
+                        )}
+                      </div>
+                    </div>
+
+                    {eventLineReparentPreview && (
+                      <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-5 text-amber-900">
+                        将从“{eventLineReparentPreview.currentClientName || '待补项目归属'}”改挂到“{eventLineReparentPreview.targetClientName}”，并迁移 {eventLineReparentPreview.taskCount} 条任务、{eventLineReparentPreview.taskAttachmentCount + eventLineReparentPreview.eventLineAttachmentCount} 份材料和 {eventLineReparentPreview.reportCount} 份报告。
+                      </div>
+                    )}
+
+                    <div className="mt-4 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={closeStructureModal}
+                        className="rounded-xl px-3 py-2 text-[11px] font-medium text-gray-500 hover:bg-white"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveEventLineStructure()}
+                        disabled={isSavingEventLineStructure || !eventLineStructureDraft.projectId}
+                        className="rounded-xl bg-[#5B7BFE] px-4 py-2 text-[11px] font-bold text-white disabled:opacity-50"
+                      >
+                        {isSavingEventLineStructure
+                          ? '处理中…'
+                          : eventLineStructureDraft.projectId !== (eventLine.primaryClientId || '') && !eventLineReparentPreview
+                            ? '预览改挂影响'
+                            : '确认保存'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {ENABLE_LEGACY_EVENT_LINE_DETAIL && activeEventLine && (() => {
           const el = activeEventLine.eventLine;
           const elTasks = activeEventLine.tasks;
           const elActivities = activeEventLine.activities;
@@ -22397,19 +22575,14 @@ export default function App() {
             eventLineId={reportEventLineId}
             backendBaseUrl={window.yiyuWorkbench?.backendBaseUrl || 'http://127.0.0.1:47829'}
             onClose={() => setReportEventLineId(null)}
-            onOpenAIReport={(target) => {
-              const id = reportEventLineId;
+            onOpenTask={(task) => {
               setReportEventLineId(null);
-              setAiReportTarget({
-                id,
-                name: target.eventLineName,
-                clientName: target.clientName || undefined,
-              });
+              openTaskEditor(task);
             }}
           />
         )}
 
-        {aiReportTarget && (
+        {ENABLE_LEGACY_EVENT_LINE_REPORT_MODAL && aiReportTarget && (
           <AIReportGeneratorModal
             eventLineId={aiReportTarget.id}
             eventLineName={aiReportTarget.name}
@@ -23151,7 +23324,7 @@ export default function App() {
                               eventLineId: '',
                               eventLineTouched: true,
                               eventLineReason: selectedId
-                                ? '请选择事件线，让后续复盘更连贯。'
+                                ? '仅归属项目，不进入事件线。'
                                 : '可选：把任务挂到一条持续推进的事件线上，后续复盘会按事件线聚合。',
                               projectModuleId: '',
                               projectModuleTouched: true,
@@ -23190,26 +23363,27 @@ export default function App() {
                                 eventLineTouched: true,
                                 eventLineReason: event.target.value
                                   ? `已关联事件线：${taskEventLineOptions.find((item) => item.id === event.target.value)?.name || '已选择事件线'}。`
-                                  : (prev.clientId ? '请选择事件线，让复盘更连贯。' : '可选：把任务挂到一条持续推进的事件线上，后续复盘会按事件线聚合。'),
+                                  : (prev.clientId ? '仅归属项目，不进入事件线。' : '请先选择项目。'),
                               }))
                             }
-                            disabled={isEditingTaskPersonal}
+                            disabled={isEditingTaskPersonal || !editingTask.clientId}
                             className="w-full rounded border border-gray-200 bg-white px-2 py-1.5 text-sm text-gray-700 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
                           >
                             <option value="">
                               {isEditingTaskPersonal
                                 ? '个人日程不进入事件线'
-                                : eventLinesLoading
-                                  ? '事件线同步中…'
-                                  : eventLinesLoadError
-                                    ? '事件线暂未同步'
-                                    : taskEventLineOptions.length === 0
-                                      ? '当前空间暂无可用事件线'
-                                      : '可选：加入事件线'}
+                                : !editingTask.clientId
+                                  ? '请先选择项目'
+                                  : '仅归属项目，不进入事件线'}
                             </option>
                             {taskEventLineOptions.map((line) => (
-                              <option key={line.id} value={line.id}>
-                                {taskEventLineScopeFallback && line.primaryClientName ? `${line.name} · ${line.primaryClientName}` : line.name}
+                              <option
+                                key={line.id}
+                                value={line.id}
+                                disabled={line.status !== 'active' && line.status !== 'blocked'}
+                              >
+                                {line.name}
+                                {line.status !== 'active' && line.status !== 'blocked' ? '（已结束，不可再关联）' : ''}
                               </option>
                             ))}
                           </select>
@@ -23217,7 +23391,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => void loadEventLines({ resetFilter: false })}
-                              disabled={isEditingTaskPersonal || eventLinesLoading}
+                              disabled={isEditingTaskPersonal || !editingTask.clientId || eventLinesLoading}
                               className="rounded border border-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-500 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
                             >
                               {eventLinesLoading ? '刷新中' : '刷新事件线'}
@@ -23232,16 +23406,8 @@ export default function App() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleDeleteEventLineFromTask()}
-                              disabled={!editingTask.eventLineId || isEditingTaskPersonal || isDeletingEventLine}
-                              className="rounded border border-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-rose-500 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"
-                            >
-                              {isDeletingEventLine ? '...' : (selectedEventLineSummary?.visibilityScope === 'private' ? '删除' : '结束')}
-                            </button>
-                            <button
-                              type="button"
                               onClick={() => void handleCreateEventLineFromTask()}
-                              disabled={isEditingTaskPersonal || isCreatingEventLine}
+                              disabled={isEditingTaskPersonal || !editingTask.clientId || isCreatingEventLine}
                               className="rounded border border-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-500 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
                             >
                               新建
@@ -23250,12 +23416,10 @@ export default function App() {
                           {!isEditingTaskPersonal && (
                             <p className="text-[10px] leading-relaxed text-gray-400">
                               {eventLinesLoading
-                                ? '正在同步当前工作空间事件线，完成后即可选择。'
+                                ? '事件线加载中…'
                                 : eventLinesLoadError
-                                  ? `事件线暂未同步：${eventLinesLoadError}`
-                                  : taskEventLineScopeFallback
-                                    ? '当前项目下没有事件线，已显示当前工作空间其他可用事件线。'
-                                    : ''}
+                                  ? `事件线加载失败：${eventLinesLoadError}`
+                                  : ''}
                             </p>
                           )}
                         </div>
@@ -23270,6 +23434,16 @@ export default function App() {
                     const isAdmin = currentSessionUser?.primaryRole === 'admin';
                     const visibleDepartments = (orgModelState.departments || []).filter((d) => d.active !== false);
                     const departmentChoices = isAdmin ? visibleDepartments : visibleDepartments.filter((d) => d.id === currentSessionUser?.departmentId);
+                    const periodKind = getDepartmentPlanPeriodKind(periodKey);
+                    const customPeriodKeys = Array.from(new Set(
+                      (orgModelState.departmentPlans || [])
+                        .filter((plan) => (
+                          plan.departmentId === deptId
+                          && getDepartmentPlanPeriodKind((plan.weekLabel || '').trim()) === 'custom'
+                        ))
+                        .map((plan) => (plan.weekLabel || '').trim())
+                        .filter(Boolean),
+                    ));
                     const matchingPlans = (orgModelState.departmentPlans || []).filter((p) => p.departmentId === deptId && (p.weekLabel || '').trim() === periodKey);
                     const planItems = matchingPlans.flatMap((p) => p.items || []);
                     const badgeMap: Record<string, { label: string; cls: string }> = {
@@ -23288,34 +23462,89 @@ export default function App() {
 
                         <div className="space-y-3">
                           <TaskPropertyRow icon={<CalendarIcon size={16} />} label="计划周期">
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                className="rounded p-1 text-gray-500 hover:bg-gray-100"
-                                onClick={() => setEditingTask((prev) => ({
-                                  ...prev,
-                                  planLinkPeriodKey: shiftMonthKey(prev.planLinkPeriodKey, -1),
-                                  planLinkPlanItemId: '',
-                                  planLinkSource: 'unset',
-                                  planLinkTouched: true,
-                                }))}
+                            <div className="flex w-full flex-col items-stretch gap-2">
+                              <select
+                                value={periodKind}
+                                onChange={(event) => {
+                                  const nextKind = event.target.value as DepartmentPlanPeriodKind;
+                                  setEditingTask((prev) => ({
+                                    ...prev,
+                                    planLinkPeriodKey: nextKind === 'custom'
+                                      ? (customPeriodKeys[0] || '')
+                                      : departmentPlanPeriodKeyForDate(nextKind, prev.dueDate),
+                                    planLinkPlanItemId: '',
+                                    planLinkSource: 'unset',
+                                    planLinkConfidence: 0,
+                                    planLinkTouched: true,
+                                    planLinkReason: nextKind === 'custom'
+                                      ? '请选择当前部门已有的自定义计划周期。'
+                                      : '已切换计划周期，可选择该周期内的部门计划项。',
+                                  }));
+                                }}
+                                className="w-full rounded border border-gray-200 bg-white px-2 py-1.5 text-xs text-gray-700"
+                                aria-label="计划周期类型"
                               >
-                                <ChevronLeft size={14} />
-                              </button>
-                              <span className="text-sm font-medium text-gray-700 min-w-[88px] text-center">{formatMonthKeyLabel(periodKey)}</span>
-                              <button
-                                type="button"
-                                className="rounded p-1 text-gray-500 hover:bg-gray-100"
-                                onClick={() => setEditingTask((prev) => ({
-                                  ...prev,
-                                  planLinkPeriodKey: shiftMonthKey(prev.planLinkPeriodKey, 1),
-                                  planLinkPlanItemId: '',
-                                  planLinkSource: 'unset',
-                                  planLinkTouched: true,
-                                }))}
-                              >
-                                <ChevronRight size={14} />
-                              </button>
+                                {DEPARTMENT_PLAN_PERIOD_KIND_OPTIONS.map((option) => (
+                                  <option key={option.value} value={option.value}>{option.label}</option>
+                                ))}
+                              </select>
+                              {periodKind === 'custom' ? (
+                                <select
+                                  value={periodKey}
+                                  onChange={(event) => setEditingTask((prev) => ({
+                                    ...prev,
+                                    planLinkPeriodKey: event.target.value,
+                                    planLinkPlanItemId: '',
+                                    planLinkSource: 'unset',
+                                    planLinkConfidence: 0,
+                                    planLinkTouched: true,
+                                    planLinkReason: '已切换自定义计划周期，可选择该周期内的部门计划项。',
+                                  }))}
+                                  className="min-w-0 flex-1 rounded border border-gray-200 bg-white px-2 py-1.5 text-sm text-gray-700"
+                                  aria-label="自定义计划周期"
+                                >
+                                  <option value="">{customPeriodKeys.length === 0 ? '当前部门暂无自定义周期' : '请选择自定义周期'}</option>
+                                  {customPeriodKeys.map((key) => (
+                                    <option key={key} value={key}>{key}</option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <div className="flex w-full items-center gap-2">
+                                  <button
+                                    type="button"
+                                    className="rounded p-1 text-gray-500 hover:bg-gray-100"
+                                    onClick={() => setEditingTask((prev) => ({
+                                      ...prev,
+                                      planLinkPeriodKey: shiftDepartmentPlanPeriodKey(prev.planLinkPeriodKey, -1),
+                                      planLinkPlanItemId: '',
+                                      planLinkSource: 'unset',
+                                      planLinkConfidence: 0,
+                                      planLinkTouched: true,
+                                    }))}
+                                    aria-label="上一个计划周期"
+                                  >
+                                    <ChevronLeft size={14} />
+                                  </button>
+                                  <span className="min-w-[104px] flex-1 text-center text-sm font-medium text-gray-700">
+                                    {formatDepartmentPlanPeriodLabel(periodKey)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="rounded p-1 text-gray-500 hover:bg-gray-100"
+                                    onClick={() => setEditingTask((prev) => ({
+                                      ...prev,
+                                      planLinkPeriodKey: shiftDepartmentPlanPeriodKey(prev.planLinkPeriodKey, 1),
+                                      planLinkPlanItemId: '',
+                                      planLinkSource: 'unset',
+                                      planLinkConfidence: 0,
+                                      planLinkTouched: true,
+                                    }))}
+                                    aria-label="下一个计划周期"
+                                  >
+                                    <ChevronRight size={14} />
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           </TaskPropertyRow>
 
@@ -23325,8 +23554,14 @@ export default function App() {
                               onChange={(event) => setEditingTask((prev) => ({
                                 ...prev,
                                 planLinkDepartmentId: event.target.value,
+                                planLinkPeriodKey: chooseDepartmentPlanPeriodKey(
+                                  orgModelState.departmentPlans || [],
+                                  event.target.value,
+                                  prev.dueDate,
+                                ),
                                 planLinkPlanItemId: '',
                                 planLinkSource: 'unset',
+                                planLinkConfidence: 0,
                                 planLinkTouched: true,
                               }))}
                               disabled={!isAdmin && departmentChoices.length <= 1}
@@ -23349,7 +23584,7 @@ export default function App() {
                                     return { ...prev, planLinkPlanItemId: '', planLinkSource: 'none', planLinkTouched: true, planLinkReason: '已明确标记为"计划外/支撑性任务"。' };
                                   }
                                   if (!val) {
-                                    return { ...prev, planLinkPlanItemId: '', planLinkSource: 'unset', planLinkTouched: true, planLinkReason: '可选：把任务挂到本月部门计划项上。' };
+                                    return { ...prev, planLinkPlanItemId: '', planLinkSource: 'unset', planLinkTouched: true, planLinkReason: '可选：把任务挂到所选周期的部门计划项上。' };
                                   }
                                   const picked = planItems.find((it) => it.id === val);
                                   return {
@@ -23363,7 +23598,7 @@ export default function App() {
                               }}
                               className="w-full rounded border border-gray-200 bg-white px-2 py-1.5 text-sm text-gray-700"
                             >
-                              <option value="">{planItems.length === 0 ? '该月该部门暂无计划项' : '请选择计划项'}</option>
+                              <option value="">{planItems.length === 0 ? '该周期该部门暂无计划项' : '请选择计划项'}</option>
                               {planItems.map((item) => (
                                 <option key={item.id} value={item.id}>{item.title}</option>
                               ))}
@@ -23441,9 +23676,13 @@ export default function App() {
                               if (step) {
                                 const durationDays = step.durationDays ?? (step.durationMinutes ? step.durationMinutes / 480 : 1);
                                 const subsequentSteps = allSteps.slice(stepIndex + 1) as TemplateTask[];
+                                const previousAppliedTitle = pendingTemplateChainDraft?.appliedTitle || '';
+                                const previousAppliedDescription = pendingTemplateChainDraft?.appliedDescription || '';
                                 setPendingTemplateChainDraft({
                                   selectedStepId: stepId,
                                   selectedStepDurationDays: durationDays,
+                                  appliedTitle: step.title,
+                                  appliedDescription: step.description || '',
                                   tasks: subsequentSteps.map((item) => ({ ...item })),
                                 });
                                 setEditingTask((prev) => ({
@@ -23454,8 +23693,14 @@ export default function App() {
                                   projectFlowId: '',
                                   projectFlowTouched: true,
                                   projectFlowReason: `已选择流程步骤：${step.title}（从此步开始，后续步骤将自动创建）`,
-                                  title: prev.title || step.title,
-                                  desc: prev.desc || step.description || '',
+                                  title:
+                                    !prev.title || (previousAppliedTitle && prev.title === previousAppliedTitle)
+                                      ? step.title
+                                      : prev.title,
+                                  desc:
+                                    !prev.desc || (previousAppliedDescription && prev.desc === previousAppliedDescription)
+                                      ? step.description || ''
+                                      : prev.desc,
                                   durationMinutes: Math.max(30, Math.round(durationDays * 480)),
                                   priority: step.priority || prev.priority,
                                 }));
@@ -27971,7 +28216,7 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={openCreateClientModal}
+                  onClick={() => openCreateClientModal()}
                   className="shrink-0 h-9 w-9 inline-flex items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-500 hover:bg-gray-50 hover:text-[#5B7BFE] hover:border-[#5B7BFE]/40 transition-colors"
                   aria-label="创建项目"
                   title="创建项目"

@@ -7,11 +7,13 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appSource = fs.readFileSync(path.join(here, 'App.tsx'), 'utf8');
 
-test('事件线删除确认具有对话框语义、焦点闭环、Esc 与触发器焦点归还', () => {
-  assert.match(appSource, /ref=\{eventLineConfirmDialogRef\}[\s\S]*role="dialog"[\s\S]*aria-modal="true"/);
-  assert.match(appSource, /eventLineConfirmCancelButtonRef\.current\?\.focus\(\)/);
-  assert.match(appSource, /closeEventLineConfirm\(\);[\s\S]*event\.key !== 'Tab'/);
-  assert.match(appSource, /eventLineConfirmTriggerRef\.current\?\.focus\(\)/);
+test('事件线只提供归档和恢复，不再暴露物理删除确认入口', () => {
+  assert.doesNotMatch(appSource, /deleteEventLine/);
+  assert.doesNotMatch(appSource, /eventLineConfirmDialogRef/);
+  assert.match(appSource, /handleCloseEventLine/);
+  assert.match(appSource, /结束并归档/);
+  assert.match(appSource, /handleReopenEventLine/);
+  assert.match(appSource, /继续推进/);
 });
 
 test('附件删除确认具有对话框语义、焦点闭环、Esc 与触发器焦点归还', () => {

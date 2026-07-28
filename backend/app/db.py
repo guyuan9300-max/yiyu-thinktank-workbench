@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 # 之前 20260518001 (200 亿) 远超上限, SQLite 静默 set 为 0, 每次启动都重做完整迁移
 # (这是 20260518 那次坏 db 的真正根因之一: 重做时遇上 reload race + backfill 无事务).
 # 改用 YYYYMMDD 格式 (8 位), 每次 schema 变化递增日期. 20260519 = 此次修复.
-BACKEND_SCHEMA_VERSION = 20260727  # 深度解析设置与任务队列按 sandbox 隔离
+BACKEND_SCHEMA_VERSION = 20260731  # 事件线报告冻结正式主线输入
+BACKEND_DATABASE_CONTRACT_ID = "yiyu-run004-authority-v1"
 
 
 # R6：内置罗永浩写作风格的 distilled prompt（手工 distill，不依赖在线抓取，避免外部依赖）。
@@ -1536,6 +1537,8 @@ class Database:
                     primary_department_id TEXT,
                     primary_department_name TEXT,
                     participant_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_by_user_id TEXT,
+                    version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     sync_status TEXT NOT NULL DEFAULT 'local',
@@ -1621,10 +1624,12 @@ class Database:
                     id TEXT PRIMARY KEY,
                     event_line_id TEXT NOT NULL,
                     document_id TEXT,
+                    related_task_id TEXT,
                     file_name TEXT NOT NULL DEFAULT '',
                     file_type TEXT NOT NULL DEFAULT '',
                     display_mode TEXT NOT NULL DEFAULT 'collapsed',
                     description TEXT NOT NULL DEFAULT '',
+                    purpose TEXT NOT NULL DEFAULT '',
                     uploaded_by TEXT NOT NULL DEFAULT '',
                     uploaded_at TEXT NOT NULL DEFAULT '',
                     local_path TEXT,
@@ -4781,6 +4786,8 @@ class Database:
             self._ensure_column("event_lines", "visibility_scope", "TEXT NOT NULL DEFAULT 'project_public'")
             self._ensure_column("event_lines", "closed_at", "TEXT")
             self._ensure_column("event_lines", "closed_by_user_id", "TEXT")
+            self._ensure_column("event_lines", "created_by_user_id", "TEXT")
+            self._ensure_column("event_lines", "version", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column("event_lines", "sync_status", "TEXT NOT NULL DEFAULT 'local'")
             self._ensure_column("event_lines", "cloud_id", "TEXT")
             self._ensure_column("event_lines", "cloud_payload_json", "TEXT NOT NULL DEFAULT ''")
@@ -4788,6 +4795,14 @@ class Database:
             self._ensure_column("event_lines", "last_cloud_version", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("event_lines", "pending_sync_action", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("event_lines", "last_sync_error", "TEXT NOT NULL DEFAULT ''")
+            self.execute(
+                """
+                UPDATE event_lines
+                SET created_by_user_id = owner_id
+                WHERE COALESCE(created_by_user_id, '') = ''
+                  AND COALESCE(owner_id, '') != ''
+                """
+            )
             self.conn.execute(
                 """
                 UPDATE event_lines
@@ -4819,6 +4834,8 @@ class Database:
             self._ensure_column("event_line_activities", "created_at", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("event_line_activities", "is_key", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("event_line_attachments", "document_id", "TEXT")
+            self._ensure_column("event_line_attachments", "related_task_id", "TEXT")
+            self._ensure_column("event_line_attachments", "purpose", "TEXT NOT NULL DEFAULT ''")
             # Backfill is_key: key events = task created, manual note, attachment
             self.conn.execute("""
                 UPDATE event_line_activities SET is_key = 1
@@ -6025,6 +6042,8 @@ class Database:
                     organization_id TEXT NOT NULL DEFAULT '',
                     created_by TEXT NOT NULL DEFAULT '',
                     output_scope TEXT NOT NULL DEFAULT 'shared',
+                    narrative_rev INTEGER NOT NULL DEFAULT 0,
+                    input_fingerprint TEXT NOT NULL DEFAULT '',
                     period_start TEXT,
                     period_end TEXT,
                     intent_hint TEXT,
@@ -6054,6 +6073,8 @@ class Database:
             self._ensure_column("report_runs", "organization_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("report_runs", "created_by", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("report_runs", "output_scope", "TEXT NOT NULL DEFAULT 'shared'")
+            self._ensure_column("report_runs", "narrative_rev", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("report_runs", "input_fingerprint", "TEXT NOT NULL DEFAULT ''")
             self.conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_report_runs_client
@@ -6257,6 +6278,15 @@ class Database:
             )
 
             initialize_runtime_schema_contracts(self)
+
+            self.conn.execute(
+                """
+                INSERT INTO settings(key, value)
+                VALUES('database.contract_id', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (BACKEND_DATABASE_CONTRACT_ID,),
+            )
 
             # 第一档 #1 fix: user_version 现在在所有迁移完 + 最后 commit 之前的一步写,
             # 确保中途崩不会被错标"已迁移". 这是上次 (20260518) db 损坏的根因修复.

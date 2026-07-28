@@ -346,10 +346,13 @@ class Database:
                     primary_client_name TEXT,
                     primary_department_id TEXT,
                     participant_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_by_user_id TEXT,
+                    version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
-                    FOREIGN KEY(owner_id) REFERENCES employee_accounts(id) ON DELETE SET NULL
+                    FOREIGN KEY(owner_id) REFERENCES employee_accounts(id) ON DELETE SET NULL,
+                    FOREIGN KEY(created_by_user_id) REFERENCES employee_accounts(id) ON DELETE SET NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS event_line_activities (
@@ -1186,6 +1189,16 @@ class Database:
             self._ensure_column("event_lines", "visibility_scope", "TEXT NOT NULL DEFAULT 'project_public'")
             self._ensure_column("event_lines", "closed_at", "TEXT")
             self._ensure_column("event_lines", "closed_by_user_id", "TEXT")
+            self._ensure_column("event_lines", "created_by_user_id", "TEXT")
+            self._ensure_column("event_lines", "version", "INTEGER NOT NULL DEFAULT 1")
+            self.conn.execute(
+                """
+                UPDATE event_lines
+                SET created_by_user_id = owner_id
+                WHERE COALESCE(created_by_user_id, '') = ''
+                  AND COALESCE(owner_id, '') != ''
+                """
+            )
             self.conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS task_attachments (
@@ -1463,7 +1476,9 @@ class Database:
                     organization_id TEXT NOT NULL,
                     event_line_id TEXT NOT NULL,
                     document_id TEXT,
+                    related_task_id TEXT,
                     title TEXT NOT NULL,
+                    purpose TEXT NOT NULL DEFAULT '',
                     summary TEXT,
                     path TEXT NOT NULL,
                     kind TEXT NOT NULL,
@@ -1474,6 +1489,7 @@ class Database:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
                     FOREIGN KEY(event_line_id) REFERENCES event_lines(id) ON DELETE CASCADE,
+                    FOREIGN KEY(related_task_id) REFERENCES tasks(id) ON DELETE SET NULL,
                     FOREIGN KEY(created_by_user_id) REFERENCES employee_accounts(id) ON DELETE SET NULL
                 );
 
@@ -1751,6 +1767,8 @@ class Database:
             self._ensure_column("feishu_binding_relay_sessions", "relay_callback_url", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("task_attachments", "document_id", "TEXT")
             self._ensure_column("event_line_attachments", "document_id", "TEXT")
+            self._ensure_column("event_line_attachments", "related_task_id", "TEXT")
+            self._ensure_column("event_line_attachments", "purpose", "TEXT NOT NULL DEFAULT ''")
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS org_feishu_task_inbound_cursors (
@@ -1802,6 +1820,21 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_eline_narrative_latest
                     ON cloud_event_line_timeline_narratives(event_line_id, is_latest);
                 """
+            )
+            self._ensure_column(
+                "cloud_event_line_timeline_narratives",
+                "input_fingerprint",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            self._ensure_column(
+                "cloud_event_line_timeline_narratives",
+                "output_kind",
+                "TEXT NOT NULL DEFAULT 'material_overview'",
+            )
+            self._ensure_column(
+                "cloud_event_line_timeline_narratives",
+                "missing_requirements_json",
+                "TEXT NOT NULL DEFAULT '[]'",
             )
 
             # ── 数据中心加工层 Phase 1 第 1/4 项 ──

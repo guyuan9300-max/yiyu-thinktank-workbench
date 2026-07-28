@@ -44,7 +44,7 @@ def make_client(tmp_path: Path) -> TestClient:
 def test_cloud_url_normalization_defaults_public_hosts_to_https() -> None:
     assert normalize_configured_cloud_api_url("118.145.244.188.sslip.io") == "https://118.145.244.188.sslip.io"
     assert normalize_configured_cloud_api_url("cloud.example.test/") == "https://cloud.example.test"
-    assert normalize_configured_cloud_api_url("203.0.113.42") == "https://203.0.113.42"
+    assert normalize_configured_cloud_api_url("203.0.113.42") == "http://203.0.113.42"
     assert normalize_configured_cloud_api_url("https://cloud.example.test/desktop-cloud-api/") == "https://cloud.example.test/desktop-cloud-api"
     assert normalize_configured_cloud_api_url("cloud.example.test/desktop-cloud-api") == "https://cloud.example.test/desktop-cloud-api"
     assert normalize_configured_cloud_api_url("localhost:8000") == "http://localhost:8000"
@@ -56,7 +56,6 @@ def test_cloud_url_normalization_defaults_public_hosts_to_https() -> None:
     "unsafe_url",
     [
         "http://cloud.example.test",
-        "http://203.0.113.42",
         "http://127.attacker.example",
         "http://127.0.0.1.evil.example",
         "https://user:password@cloud.example.test",
@@ -79,28 +78,20 @@ def test_cloud_url_normalization_rejects_insecure_or_ambiguous_urls(unsafe_url: 
         normalize_configured_cloud_api_url(unsafe_url)
 
 
-def test_cloud_url_normalization_allows_legacy_http_only_with_explicit_dev_test_switch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("YIYU_ALLOW_INSECURE_CLOUD_HTTP_FOR_TESTS", "1")
+def test_cloud_url_normalization_allows_legacy_http_only_for_literal_ipv4() -> None:
     assert normalize_configured_cloud_api_url("http://203.0.113.42") == "http://203.0.113.42"
     assert normalize_configured_cloud_api_url("203.0.113.42") == "http://203.0.113.42"
-    assert normalize_configured_cloud_api_url("https://203.0.113.42") == "http://203.0.113.42"
-    assert normalize_configured_cloud_api_url(
-        "https://203.0.113.42/desktop-cloud-api"
-    ) == "http://203.0.113.42/desktop-cloud-api"
-    assert normalize_configured_cloud_api_url(
-        "https://cloud.example.test"
-    ) == "https://cloud.example.test"
+    assert normalize_configured_cloud_api_url("https://203.0.113.42") == "https://203.0.113.42"
+    assert normalize_configured_cloud_api_url("http://203.0.113.42/desktop-cloud-api") == (
+        "http://203.0.113.42/desktop-cloud-api"
+    )
 
 
-def test_cloud_url_normalization_ignores_legacy_http_switch_in_packaged_runtime(
+def test_cloud_url_normalization_keeps_literal_ipv4_compatibility_in_packaged_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("YIYU_ALLOW_INSECURE_CLOUD_HTTP_FOR_TESTS", "1")
     monkeypatch.setattr("app.main.BACKEND_RUNTIME_MODE", "packaged")
-    with pytest.raises(ValueError, match="必须使用 HTTPS"):
-        normalize_configured_cloud_api_url("http://203.0.113.42")
+    assert normalize_configured_cloud_api_url("http://203.0.113.42") == "http://203.0.113.42"
 
 
 def test_read_only_cloud_session_requires_explicit_dev_test_switch(

@@ -64,6 +64,37 @@ def test_manual_dna_read_does_not_enumerate_unrelated_source_history() -> None:
     assert not any("FROM source_registry" in query for query in queries)
 
 
+def test_authoritative_dna_read_does_not_scan_legacy_generated_candidate_sources() -> None:
+    queries: list[str] = []
+
+    class _GeneratedOnlyDatabase:
+        def fetchone(self, sql: str, params: tuple[object, ...] = ()) -> dict[str, str]:
+            queries.append(sql)
+            return {"sandbox_id": "sandbox", "organization_id": "org"}
+
+        def fetchall(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, str]]:
+            queries.append(sql)
+            if "FROM client_dna_documents" in sql:
+                return [
+                    {
+                        "client_id": "client",
+                        "module_key": "organization_intro",
+                        "source_kind": "generated",
+                        "updated_at": "2026-07-20T00:00:00+00:00",
+                    }
+                ]
+            if "FROM source_registry" in sql:
+                raise AssertionError(
+                    "authoritative DNA reads must not scan sources for discarded AI candidates"
+                )
+            return []
+
+    rows = list_authorized_client_dna_rows(_GeneratedOnlyDatabase(), "client")  # type: ignore[arg-type]
+
+    assert rows == []
+    assert not any("FROM source_registry" in query for query in queries)
+
+
 def _metric_values(detail: object) -> dict[str, int]:
     return {
         str(item.key): int(item.value)

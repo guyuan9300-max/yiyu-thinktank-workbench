@@ -1582,6 +1582,12 @@ class TaskReturnPayload(BaseModel):
     reason: str = Field(min_length=1)
 
 
+class TaskReturnResult(BaseModel):
+    deletedTaskId: str
+    receipt: TaskRecord
+    feishuSyncStatus: Literal["queued", "not_linked"] = "not_linked"
+
+
 class TaskCompletionReviewPayload(BaseModel):
     reviewNote: str = Field(min_length=1)
 
@@ -1601,12 +1607,25 @@ class SupportRequestResolvePayload(BaseModel):
     status: Literal["accepted", "resolved", "dismissed"] = "resolved"
 
 
+class EventLineViewerCapabilities(BaseModel):
+    canView: bool = True
+    canContribute: bool = False
+    canManageStructure: bool = False
+    canArchive: bool = False
+    canReopen: bool = False
+    canMerge: bool = False
+    canReparentProject: bool = False
+    canAddParticipants: bool = False
+    canManageParticipants: bool = False
+    canSetMilestone: bool = False
+
+
 class EventLineRecord(BaseModel):
     id: str
     name: str
     kind: Literal["project_line", "issue_line", "coordination_line", "case_line", "custom"] = "custom"
     status: Literal["active", "blocked", "paused", "done", "archived"] = "active"
-    visibilityScope: Literal["private", "project_public"] = "project_public"
+    visibilityScope: Literal["private", "department", "project_public"] = "project_public"
     businessCategory: str | None = None
     stage: str | None = None
     summary: str | None = None
@@ -1615,13 +1634,22 @@ class EventLineRecord(BaseModel):
     recentDecision: str | None = None
     nextStep: str | None = None
     evidenceCount: int = 0
+    taskCount: int = 0
+    attachmentCount: int = 0
+    activityCount: int = 0
     ownerId: str | None = None
     ownerName: str | None = None
-    primaryClientId: str | None = None
+    createdByUserId: str | None = None
+    createdByName: str | None = None
+    primaryClientId: str = Field(min_length=1)
     primaryClientName: str | None = None
     primaryDepartmentId: str | None = None
     primaryDepartmentName: str | None = None
     participantIds: list[str] = Field(default_factory=list)
+    readinessLevel: Literal["incomplete", "general", "substantial"] = "incomplete"
+    readinessMissingItems: list[str] = Field(default_factory=list)
+    version: int = 1
+    viewerCapabilities: EventLineViewerCapabilities = Field(default_factory=EventLineViewerCapabilities)
     closedAt: str | None = None
     closedByUserId: str | None = None
     createdAt: str
@@ -1661,8 +1689,12 @@ class EventLineReportAttachmentRecord(BaseModel):
     downloadUrl: str
     openUrl: str | None = None
     actorName: str | None = None
+    purpose: str | None = None
     createdAt: str
     parseStatus: str | None = None
+    parseError: str | None = None
+    parseJobStatus: str | None = None
+    parseUpdatedAt: str | None = None
     parsedPreview: str = ""
     chunkCount: int = 0
     sectionCount: int = 0
@@ -1704,6 +1736,11 @@ class EventLineReportSnapshotRecord(BaseModel):
     timelineNodes: list[EventLineTimelineNodeRecord] = Field(default_factory=list)
     participantNames: list[str] = Field(default_factory=list)
     snapshotAt: str
+    canEdit: bool
+    sourceState: Literal["cloud_ready", "local_editable", "local_history", "sync_degraded"] = "cloud_ready"
+    readOnlyReason: str | None = None
+    taskMirrorStatus: Literal["ready", "failed"] = "ready"
+    taskMirrorError: str | None = None
 
 
 class EventLineCreatePayload(BaseModel):
@@ -1711,7 +1748,7 @@ class EventLineCreatePayload(BaseModel):
     name: str = Field(min_length=1)
     kind: Literal["project_line", "issue_line", "coordination_line", "case_line", "custom"] = "custom"
     status: Literal["active", "blocked", "paused", "done", "archived"] = "active"
-    visibilityScope: Literal["private", "project_public"] = "project_public"
+    visibilityScope: Literal["private", "department", "project_public"] = "department"
     businessCategory: str | None = None
     stage: str | None = None
     summary: str | None = None
@@ -1727,9 +1764,11 @@ class EventLineCreatePayload(BaseModel):
 
 
 class EventLineUpdatePayload(BaseModel):
+    expectedVersion: int | None = Field(default=None, ge=1)
     name: str | None = None
     kind: Literal["project_line", "issue_line", "coordination_line", "case_line", "custom"] | None = None
     status: Literal["active", "blocked", "paused", "done", "archived"] | None = None
+    visibilityScope: Literal["private", "department", "project_public"] | None = None
     businessCategory: str | None = None
     stage: str | None = None
     summary: str | None = None
@@ -1747,6 +1786,29 @@ class EventLineUpdatePayload(BaseModel):
 
 class EventLineMergePayload(BaseModel):
     sourceIds: list[str] = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+
+
+class EventLineVersionMutationPayload(BaseModel):
+    expectedVersion: int | None = Field(default=None, ge=1)
+
+
+class EventLineReparentPreviewRecord(BaseModel):
+    eventLineId: str
+    eventLineName: str
+    currentClientId: str | None = None
+    currentClientName: str | None = None
+    targetClientId: str
+    targetClientName: str
+    taskCount: int = 0
+    taskAttachmentCount: int = 0
+    eventLineAttachmentCount: int = 0
+    reportCount: int = 0
+
+
+class EventLineReparentPayload(BaseModel):
+    targetClientId: str = Field(min_length=1)
+    expectedVersion: int = Field(ge=1)
 
 
 class EventLineTaskCandidateRecord(BaseModel):
@@ -1762,13 +1824,15 @@ class EventLineTaskCandidateRecord(BaseModel):
 
 
 class EventLineTaskLinkPayload(BaseModel):
-    expectedUpdatedAt: str = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+    expectedUpdatedAt: str | None = None
     allowReassign: bool = False
 
 
 class EventLineMilestoneMutationPayload(BaseModel):
     isMilestone: bool
-    expectedUpdatedAt: str = Field(min_length=1)
+    expectedVersion: int | None = Field(default=None, ge=1)
+    expectedUpdatedAt: str | None = None
 
 
 class EventLineMergePreviewItemRecord(BaseModel):
@@ -2248,6 +2312,8 @@ class EventLineNarrativeNodeRecord(BaseModel):
     linkedTaskIds: list[str] = Field(default_factory=list)
     linkedActivityIds: list[str] = Field(default_factory=list)
     linkedAttachmentIds: list[str] = Field(default_factory=list)
+    evidenceSummary: str = ""
+    evidenceGaps: list[str] = Field(default_factory=list)
 
 
 class EventLineTimelineNarrativeRecord(BaseModel):
@@ -2262,6 +2328,12 @@ class EventLineTimelineNarrativeRecord(BaseModel):
     modelName: str = ""
     updatedAt: str = ""
     triggeredByDisplayName: str = ""
+    outputKind: Literal["material_overview", "formal_mainline"] = "material_overview"
+    inputFingerprint: str = ""
+    isStale: bool = False
+    availabilityStatus: Literal["ready", "stale", "blocked"] = "ready"
+    availabilityReason: str = ""
+    missingRequirements: list[str] = Field(default_factory=list)
 
 
 class EventLineTimelineNarrativeRegeneratePayload(BaseModel):

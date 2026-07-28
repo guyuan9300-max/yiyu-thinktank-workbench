@@ -372,3 +372,110 @@ def test_admin_can_reenable_disabled_member_without_losing_identity(tmp_path, mo
     )
     assert repeated.status_code == 400
     assert "不是停用状态" in repeated.text
+
+
+def test_phone_login_repairs_unique_legacy_feishu_mobile_identity(tmp_path, monkeypatch) -> None:
+    client = _make_client(tmp_path, monkeypatch)
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "legacy-phone@example.com",
+            "fullName": "历史手机号成员",
+            "phone": "13800138017",
+            "password": "Password123!",
+            "organizationName": "历史手机号组织",
+        },
+    )
+    assert registered.status_code == 200, registered.text
+    user = registered.json()["user"]
+    db = client.app.state.app_state.db
+    db.execute(
+        "UPDATE cloud_identities SET phone_number = NULL WHERE id = (SELECT identity_id FROM employee_accounts WHERE id = ?)",
+        (user["id"],),
+    )
+    db.execute(
+        "UPDATE employee_accounts SET phone_number = NULL, feishu_mobile = ? WHERE id = ?",
+        ("13800138017", user["id"]),
+    )
+
+    rejected = client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "13800138017", "password": "WrongPassword123!"},
+    )
+    assert rejected.status_code == 401
+    unchanged = db.fetchone(
+        "SELECT phone_number FROM cloud_identities WHERE id = (SELECT identity_id FROM employee_accounts WHERE id = ?)",
+        (user["id"],),
+    )
+    assert unchanged["phone_number"] is None
+
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "138 0013 8017", "password": "Password123!"},
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["user"]["id"] == user["id"]
+    assert login.json()["user"]["phone"] == "+8613800138017"
+    repaired = db.fetchone(
+        """
+        SELECT e.phone_number AS member_phone, i.phone_number AS identity_phone
+        FROM employee_accounts e
+        JOIN cloud_identities i ON i.id = e.identity_id
+        WHERE e.id = ?
+        """,
+        (user["id"],),
+    )
+    assert repaired["member_phone"] == "+8613800138017"
+    assert repaired["identity_phone"] == "+8613800138017"
+
+
+def test_phone_login_does_not_guess_when_legacy_mobile_matches_multiple_identities(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    client = _make_client(tmp_path, monkeypatch)
+    db = client.app.state.app_state.db
+    timestamp = now_iso()
+    for suffix in ("a", "b"):
+        identity_id = f"ident_ambiguous_{suffix}"
+        member_id = f"emp_ambiguous_{suffix}"
+        email = f"ambiguous-{suffix}@example.com"
+        password_hash = hash_password("Password123!")
+        db.execute(
+            """
+            INSERT INTO cloud_identities(
+                id, email, phone_number, full_name, password_hash, last_login_at, created_at, updated_at
+            ) VALUES(?, ?, NULL, ?, ?, NULL, ?, ?)
+            """,
+            (identity_id, email, f"手机号重复成员{suffix}", password_hash, timestamp, timestamp),
+        )
+        db.execute(
+            """
+            INSERT INTO employee_accounts(
+                id, identity_id, organization_id, email, phone_number, feishu_mobile, full_name,
+                password_hash, primary_role, account_status, membership_status, approved_at, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, NULL, ?, ?, ?, 'employee', 'approved', 'approved', ?, ?, ?)
+            """,
+            (
+                member_id,
+                identity_id,
+                DEFAULT_ORG_ID,
+                email,
+                "13800138018",
+                f"手机号重复成员{suffix}",
+                password_hash,
+                timestamp,
+                timestamp,
+                timestamp,
+            ),
+        )
+
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "13800138018", "password": "Password123!"},
+    )
+    assert login.status_code == 401
+    assert db.scalar(
+        "SELECT COUNT(*) FROM cloud_identities WHERE phone_number = ?",
+        ("+8613800138018",),
+    ) == 0

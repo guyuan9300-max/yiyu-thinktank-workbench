@@ -312,51 +312,25 @@ def require_team_sync_schema(db: Any) -> None:
     require_runtime_schema_contract(db, TEAM_SYNC_SCHEMA)
 
 
-def refresh_source_document_lineage(
+def _refresh_lineage_rows(
     db: Any,
     *,
+    rows: list[Any],
     organization_id: str,
     sandbox_id: str,
     cloud_instance_id: str,
 ) -> None:
-    """Refresh canonical membership while preserving its monotonic revision."""
+    """Refresh lineage and membership for a bounded set of source rows."""
     scope = _require_sync_scope(
         organization_id=organization_id,
         sandbox_id=sandbox_id,
         cloud_instance_id=cloud_instance_id,
     )
-    require_team_sync_schema(db)
-    rows = db.fetchall(
-        """
-        SELECT source_id, source_channel, raw_reference
-          FROM source_registry
-         WHERE org_id=? AND sandbox_id=? AND cloud_instance_id=?
-         ORDER BY source_id
-        """,
-        scope,
-    )
     now = _now_iso()
-    current_ids = {str(row["source_id"]) for row in rows}
-    if current_ids:
-        placeholders = ",".join("?" for _ in current_ids)
-        db.execute(
-            f"""
-            DELETE FROM team_source_document_lineage
-             WHERE organization_id=? AND sandbox_id=? AND cloud_instance_id=?
-               AND source_id NOT IN ({placeholders})
-            """,
-            (*scope, *sorted(current_ids)),
-        )
-    else:
-        db.execute(
-            """
-            DELETE FROM team_source_document_lineage
-             WHERE organization_id=? AND sandbox_id=? AND cloud_instance_id=?
-            """,
-            scope,
-        )
+    affected_document_keys: set[str] = set()
     for row in rows:
         document_key, reference_kind = _canonical_document_key(db, row)
+        affected_document_keys.add(document_key)
         db.execute(
             """
             INSERT INTO team_source_document_lineage(
@@ -371,27 +345,33 @@ def refresh_source_document_lineage(
                 reference_kind=excluded.reference_kind,
                 updated_at=excluded.updated_at
             """,
-            (str(row["source_id"]), *scope, document_key, reference_kind, now),
+            (
+                str(row["source_id"]),
+                *scope,
+                document_key,
+                reference_kind,
+                now,
+            ),
         )
-    groups = db.fetchall(
-        """
-        SELECT document_key, source_id
-          FROM team_source_document_lineage
-         WHERE organization_id=? AND sandbox_id=? AND cloud_instance_id=?
-         ORDER BY document_key, source_id
-        """,
-        scope,
-    )
-    members_by_document: dict[str, list[str]] = {}
-    for row in groups:
-        document_key = str(_row_value(row, "document_key", "") or "").strip()
-        member_source_id = str(_row_value(row, "source_id", "") or "").strip()
-        if not document_key or not member_source_id:
-            # Some isolated query-recording tests do not execute SQL and return
-            # canned rows for every SELECT. Real SQLite rows always contain both.
+
+    for document_key in sorted(affected_document_keys):
+        groups = db.fetchall(
+            """
+            SELECT source_id
+              FROM team_source_document_lineage
+             WHERE organization_id=? AND sandbox_id=? AND cloud_instance_id=?
+               AND document_key=?
+             ORDER BY source_id
+            """,
+            (*scope, document_key),
+        )
+        member_ids = [
+            str(row["source_id"])
+            for row in groups
+            if str(_row_value(row, "source_id", "") or "").strip()
+        ]
+        if not member_ids:
             continue
-        members_by_document.setdefault(document_key, []).append(member_source_id)
-    for document_key, member_ids in members_by_document.items():
         digest = _membership_hash(member_ids)
         prior = db.fetchone(
             """
@@ -421,6 +401,95 @@ def refresh_source_document_lineage(
             """,
             (*scope, document_key, revision, digest, len(member_ids), now),
         )
+
+
+def refresh_selected_source_document_lineage(
+    db: Any,
+    *,
+    source_ids: list[str],
+    organization_id: str,
+    sandbox_id: str,
+    cloud_instance_id: str,
+) -> None:
+    """Hydrate only the sources selected for the current sync batch."""
+    normalized_source_ids = sorted(
+        {
+            str(source_id or "").strip()
+            for source_id in source_ids
+            if str(source_id or "").strip()
+        }
+    )
+    if not normalized_source_ids:
+        return
+    scope = _require_sync_scope(
+        organization_id=organization_id,
+        sandbox_id=sandbox_id,
+        cloud_instance_id=cloud_instance_id,
+    )
+    placeholders = ",".join("?" for _ in normalized_source_ids)
+    rows = db.fetchall(
+        f"""
+        SELECT source_id, source_channel, raw_reference
+          FROM source_registry
+         WHERE source_id IN ({placeholders})
+           AND org_id=? AND sandbox_id=? AND cloud_instance_id=?
+         ORDER BY source_id
+        """,
+        (*normalized_source_ids, *scope),
+    )
+    _refresh_lineage_rows(
+        db,
+        rows=rows,
+        organization_id=organization_id,
+        sandbox_id=sandbox_id,
+        cloud_instance_id=cloud_instance_id,
+    )
+
+
+def refresh_source_document_lineage(
+    db: Any,
+    *,
+    organization_id: str,
+    sandbox_id: str,
+    cloud_instance_id: str,
+) -> None:
+    """Refresh canonical membership while preserving its monotonic revision."""
+    scope = _require_sync_scope(
+        organization_id=organization_id,
+        sandbox_id=sandbox_id,
+        cloud_instance_id=cloud_instance_id,
+    )
+    require_team_sync_schema(db)
+    rows = db.fetchall(
+        """
+        SELECT source_id, source_channel, raw_reference
+          FROM source_registry
+         WHERE org_id=? AND sandbox_id=? AND cloud_instance_id=?
+         ORDER BY source_id
+        """,
+        scope,
+    )
+    now = _now_iso()
+    db.execute(
+        """
+        DELETE FROM team_source_document_lineage
+         WHERE organization_id=? AND sandbox_id=? AND cloud_instance_id=?
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM source_registry sr
+                WHERE sr.source_id=team_source_document_lineage.source_id
+                  AND sr.org_id=? AND sr.sandbox_id=? AND sr.cloud_instance_id=?
+           )
+        """,
+        (*scope, *scope),
+    )
+    _refresh_lineage_rows(
+        db,
+        rows=rows,
+        organization_id=organization_id,
+        sandbox_id=sandbox_id,
+        cloud_instance_id=cloud_instance_id,
+    )
 
 
 def stage_source_lifecycle_sync_in_transaction(
@@ -840,12 +909,6 @@ def run_team_sync_once(
         cloud_instance_id=cloud_instance_id,
     )
     require_team_sync_schema(db)
-    refresh_source_document_lineage(
-        db,
-        organization_id=normalized_org_id,
-        sandbox_id=normalized_sandbox_id,
-        cloud_instance_id=normalized_cloud_instance_id,
-    )
 
     # 取一批 pending
     rows = db.fetchall(
@@ -876,6 +939,13 @@ def run_team_sync_once(
         for r in rows
     ]
     selected_source_ids = [source_id for source_id, _version in selected_sources]
+    refresh_selected_source_document_lineage(
+        db,
+        source_ids=selected_source_ids,
+        organization_id=normalized_org_id,
+        sandbox_id=normalized_sandbox_id,
+        cloud_instance_id=normalized_cloud_instance_id,
+    )
     source_ids: list[str] = []
     payloads: list[dict[str, Any]] = []
     invalid_source_ids: list[str] = []
@@ -950,25 +1020,31 @@ def run_team_sync_once(
         if status_code == 404:
             now = _now_iso()
             message = "当前组织云暂不支持 data-center batch 同步接口，已停止本批队列自动重试。"
-            for sid in source_ids:
-                db.execute(
-                    """
-                    UPDATE team_sync_state
-                    SET last_error = ?, updated_at = ?, status = 'cloud_unsupported'
-                    WHERE source_id = ? AND organization_id = ?
-                      AND sandbox_id = ? AND cloud_instance_id = ?
-                    """,
-                    (
-                        message,
-                        now,
-                        sid,
-                        normalized_org_id,
-                        normalized_sandbox_id,
-                        normalized_cloud_instance_id,
-                    ),
-                )
-            logger.info("run_team_sync_once cloud batch endpoint unsupported (404); marked %d item(s)", len(source_ids))
-            return {"status": "cloud_unsupported", "error": message, "count": len(source_ids)}
+            db.execute(
+                """
+                UPDATE team_sync_state
+                   SET last_error=?, updated_at=?, status='cloud_unsupported'
+                 WHERE organization_id=? AND sandbox_id=? AND cloud_instance_id=?
+                   AND status='pending'
+                """,
+                (
+                    message,
+                    now,
+                    normalized_org_id,
+                    normalized_sandbox_id,
+                    normalized_cloud_instance_id,
+                ),
+            )
+            logger.info(
+                "run_team_sync_once cloud batch endpoint unsupported (404); "
+                "paused pending scope after %d sampled item(s)",
+                len(source_ids),
+            )
+            return {
+                "status": "cloud_unsupported",
+                "error": message,
+                "count": len(source_ids),
+            }
         logger.warning("run_team_sync_once cloud POST failed: %s", exc)
         # 把这一批失败计入
         now = _now_iso()

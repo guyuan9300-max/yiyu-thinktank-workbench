@@ -486,12 +486,15 @@ from app.models import (
     FeishuUserBindingRecord,
     FeishuUserBindingStartResponse,
     EventLineActivityRecord,
+    EventLineBackgroundDraftPayload,
     EventLineClarificationDraftPayload,
     EventLineClarificationDraftRecord,
     EventLineContextBundleRecord,
     EventLineContextFactRecord,
     EventLineCreatePayload,
     EventLineDetailRecord,
+    EventLineDraftRecord,
+    EventLineGoalPolishPayload,
     EventLineJudgmentRecord,
     EventLineProjectFilterOptionRecord,
     EventLineOpportunityCardRecord,
@@ -499,13 +502,19 @@ from app.models import (
     EventLineMergePayload,
     EventLineMergePreviewItemRecord,
     EventLineMergePreviewRecord,
+    EventLineReparentPayload,
+    EventLineReparentPreviewRecord,
     EventLineMilestoneMutationPayload,
     EventLineRecord,
+    EventLineReadinessAnalysisRecord,
+    EventLineReadinessFindingRecord,
     EventLineRiskCardRecord,
     EventLineSourceStatusRecord,
     EventLineTaskCandidateRecord,
     EventLineTaskLinkPayload,
     EventLineUpdatePayload,
+    EventLineVersionMutationPayload,
+    EventLineViewerCapabilities,
     OperatorRecord,
     OrgDepartmentRecord,
     OrgEmployeeBindingRecord,
@@ -1916,15 +1925,6 @@ def _is_loopback_cloud_host(hostname: str) -> bool:
         return False
 
 
-def _allow_insecure_public_cloud_http_for_tests() -> bool:
-    """Permit legacy HTTP only in an explicitly opted-in development process."""
-
-    return (
-        BACKEND_RUNTIME_MODE == "dev"
-        and str(os.getenv("YIYU_ALLOW_INSECURE_CLOUD_HTTP_FOR_TESTS") or "").strip() == "1"
-    )
-
-
 def _cloud_session_is_read_only_for_tests() -> bool:
     """Disable cloud-side background mutations in an opted-in development process."""
 
@@ -1962,33 +1962,19 @@ def normalize_configured_cloud_api_url(raw_url: str | None) -> str:
     if not hostname or candidate.username is not None or candidate.password is not None:
         raise ValueError("云端服务地址必须是有效的公网 IP 或域名")
     loopback = _is_loopback_cloud_host(hostname)
-    scheme = candidate.scheme.lower() if has_http_scheme else (
-        "http"
-        if loopback or _allow_insecure_public_cloud_http_for_tests()
-        else "https"
-    )
     try:
         ipv4_literal = ipaddress.ip_address(hostname).version == 4
     except ValueError:
         ipv4_literal = False
-    if (
-        scheme == "https"
-        and ipv4_literal
-        and not loopback
-        and _allow_insecure_public_cloud_http_for_tests()
-    ):
-        # The isolated lab's legacy cloud endpoint is intentionally HTTP-only
-        # by IP.  Explicit https://IP reaches nginx but fails certificate
-        # hostname verification before auth.  Only the dev/test capability may
-        # canonicalize that literal-IP form back to HTTP; packaged runtimes and
-        # named hosts remain HTTPS.
-        scheme = "http"
+    scheme = candidate.scheme.lower() if has_http_scheme else (
+        "http" if loopback or ipv4_literal else "https"
+    )
     if scheme not in {"http", "https"} or (
         scheme == "http"
         and not loopback
-        and not _allow_insecure_public_cloud_http_for_tests()
+        and not ipv4_literal
     ):
-        raise ValueError("公网云端服务地址必须使用 HTTPS")
+        raise ValueError("公网域名云端服务地址必须使用 HTTPS；兼容 HTTP 仅限明确的 IPv4 地址")
 
     if "?" in value or "#" in value:
         raise ValueError("云端服务地址不能包含查询参数或片段")
@@ -8177,6 +8163,81 @@ def create_app(
                     },
                 )
             return
+        if job_type == "event_line_attachment_parse":
+            event_line_id = str(payload.get("eventLineId") or "").strip()
+            attachment_id = str(payload.get("attachmentId") or "").strip()
+            document_id = str(payload.get("documentId") or "").strip()
+            source_path = Path(str(payload.get("sourcePath") or "")).expanduser()
+            source_kind = str(payload.get("sourceKind") or "event_line_attachment").strip()
+            if not event_line_id or not attachment_id or not document_id:
+                raise RuntimeError("事件线材料解析任务缺少稳定身份")
+            line_row = state.db.fetchone(
+                "SELECT id, primary_client_id FROM event_lines WHERE id = ? AND sandbox_id = ?",
+                (event_line_id, workspace_context.sandbox_id),
+            )
+            document_row = state.db.fetchone(
+                "SELECT id, client_id FROM documents WHERE id = ?",
+                (document_id,),
+            )
+            if (
+                not line_row
+                or str(line_row["primary_client_id"] or "") != client_id
+                or not document_row
+                or str(document_row["client_id"] or "") != client_id
+            ):
+                raise AsyncJobScopeError(
+                    "event_line_attachment_scope_changed",
+                    client_id=client_id,
+                    sandbox_id=workspace_context.sandbox_id,
+                )
+            if source_kind == "task_attachment":
+                attachment_row = None
+                for table in ("task_attachments_cloud", "task_attachments"):
+                    candidate = state.db.fetchone(
+                        f"SELECT event_line_id, document_id FROM {table} WHERE id = ?",
+                        (attachment_id,),
+                    )
+                    if candidate:
+                        attachment_row = candidate
+                        break
+            else:
+                attachment_row = state.db.fetchone(
+                    "SELECT event_line_id, document_id FROM event_line_attachments WHERE id = ?",
+                    (attachment_id,),
+                )
+            if (
+                not attachment_row
+                or str(attachment_row["event_line_id"] or "") != event_line_id
+                or str(attachment_row["document_id"] or "") != document_id
+            ):
+                raise AsyncJobScopeError(
+                    "event_line_attachment_binding_changed",
+                    client_id=client_id,
+                    sandbox_id=workspace_context.sandbox_id,
+                )
+            if not source_path.exists() or not source_path.is_file():
+                raise RuntimeError("事件线材料原文件已缺失，请重新上传")
+            title = str(payload.get("title") or source_path.name or "事件线材料")
+            kind = str(payload.get("kind") or source_path.suffix.lstrip(".") or "file")
+            ingest_document_knowledge(
+                state.db,
+                data_dir=state.data_dir,
+                background_work_dispatcher=state.data_center_broadcast_dispatcher,
+                client_id=client_id,
+                import_id=None,
+                document_id=document_id,
+                source_path=source_path,
+                original_source_path=source_path,
+                title=title,
+                kind=kind,
+                source=source_kind,
+                fallback_excerpt=f"{title} 已作为事件线材料登记；解析结果用于主线与报告引用。",
+                created_at=str(payload.get("createdAt") or now_iso()),
+                ai_service=state.ai,
+                broadcast_ai_service=state.ai,
+            )
+            finish_knowledge_job(job_id, status="completed", processed_items=1)
+            return
         if job_type == "workspace_document_auto_repair":
             _run_workspace_document_auto_repair_job(client_id, payload if isinstance(payload, dict) else {}, job_id)
             processed_items = int(
@@ -11875,7 +11936,11 @@ def create_app(
             raise HTTPException(status_code=500, detail="客户 DNA 保存失败")
         return _client_dna_record(client_id, module_key, module_map[module_key], row)
 
-    def list_client_dna_modules(client_id: str) -> list[ClientDnaModuleRecord]:
+    def list_client_dna_modules(
+        client_id: str,
+        *,
+        include_generated_candidates: bool = True,
+    ) -> list[ClientDnaModuleRecord]:
         from app.services.derived_projection_access import list_authorized_client_dna_rows
 
         records_by_key = {
@@ -11887,7 +11952,7 @@ def create_app(
             for row in list_authorized_client_dna_rows(
                 state.db,
                 client_id,
-                include_generated_candidates=True,
+                include_generated_candidates=include_generated_candidates,
             )
         }
         return [
@@ -12671,8 +12736,12 @@ def create_app(
         )
         if event_line_client_id:
             require_client_in_workspace(event_line_client_id, workspace_context)
-        if event_line_client_id and normalized_client_id != event_line_client_id:
-            normalized_client_id = event_line_client_id
+        if not event_line_client_id:
+            raise HTTPException(status_code=409, detail="事件线尚未绑定项目，不能关联任务")
+        if not normalized_client_id:
+            raise HTTPException(status_code=422, detail="请先选择项目，再关联事件线")
+        if normalized_client_id != event_line_client_id:
+            raise HTTPException(status_code=409, detail="所选事件线不属于当前项目，请重新选择")
         return normalized_client_id, str(event_line_row["id"])
 
     def _build_task_scope_refresh_payload(
@@ -12744,115 +12813,6 @@ def create_app(
             if inferred_flow_id:
                 payload["projectFlowId"] = inferred_flow_id
         return payload
-
-    _EVENT_LINE_BOOTSTRAP_SKIP_KEYWORDS = ("吃饭", "健身", "体检", "相机", "飞北京", "机票", "拍照", "采购")
-    _EVENT_LINE_BOOTSTRAP_HINT_KEYWORDS = (
-        "合作",
-        "系统",
-        "方案",
-        "数字化",
-        "官网",
-        "工作坊",
-        "讨论",
-        "诊断",
-        "提纲",
-        "资料",
-        "计划",
-        "战略",
-        "介绍",
-        "开源",
-        "纪要",
-        "流程",
-        "汇总",
-        "推进",
-    )
-
-    def _task_eligible_for_event_line_bootstrap(task: TaskRecord) -> bool:
-        if is_private_task(task):
-            return False
-        if not (task.clientId or "").strip():
-            return False
-        if (task.eventLineId or "").strip():
-            return False
-        title = (task.title or "").strip()
-        desc = (task.desc or "").strip()
-        text = f"{title}\n{desc}"
-        if any(keyword in text for keyword in _EVENT_LINE_BOOTSTRAP_SKIP_KEYWORDS):
-            return False
-        if task.sourceType == "topic_candidate":
-            return False
-        if task.sourceType == "pressure_seed_doc_v2":
-            return True
-        if any(keyword in text for keyword in _EVENT_LINE_BOOTSTRAP_HINT_KEYWORDS):
-            return True
-        return len(desc) >= 40
-
-    def _derive_event_line_name_from_task(task: TaskRecord) -> str:
-        title = re.sub(r"\s+", " ", (task.title or "").strip())
-        client_name = (task.clientName or "").strip()
-        if client_name and title.lower().startswith(client_name.lower()):
-            title = title[len(client_name):].strip(" -_:：|")
-        if " " in title:
-            first, rest = title.split(" ", 1)
-            if rest and len(first.strip()) <= 4 and re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fff]+", first.strip()):
-                if any(keyword in rest for keyword in _EVENT_LINE_BOOTSTRAP_HINT_KEYWORDS):
-                    title = rest.strip()
-        title = title.strip(" -_:：|")
-        return title[:36] or (task.title or "").strip()[:36] or "未命名事件线"
-
-    def _derive_event_line_kind_from_task(task: TaskRecord) -> str:
-        text = f"{task.title}\n{task.desc}".strip()
-        if any(keyword in text for keyword in ("约见", "介绍", "讨论", "会", "对接", "沟通")):
-            return "coordination_line"
-        if any(keyword in text for keyword in ("问题", "阻塞", "卡点", "待补", "待确认")):
-            return "issue_line"
-        return "project_line"
-
-    def _build_bootstrap_event_line_payload(task: TaskRecord) -> EventLineCreatePayload:
-        project_context = task.projectContext
-        line_name = _derive_event_line_name_from_task(task)
-        summary = (
-            (project_context.currentFocus if project_context and project_context.currentFocus else None)
-            or (project_context.recentProgress if project_context and project_context.recentProgress else None)
-            or (task.desc.strip() if task.desc else None)
-            or f"围绕“{line_name}”持续推进。"
-        )
-        intent = (
-            (project_context.goalSummary if project_context and project_context.goalSummary else None)
-            or (task.desc.strip() if task.desc else None)
-            or f"把“{line_name}”这条线的任务、会议和资料沉淀到同一上下文里。"
-        )
-        current_blocker = (
-            (project_context.currentBlocker if project_context and project_context.currentBlocker else None)
-            or (project_context.riskSummary if project_context and project_context.riskSummary else None)
-        )
-        next_step = (
-            (project_context.nextAction if project_context and project_context.nextAction else None)
-            or ("继续推进并明确下一步关键动作。" if task.status != "done" else "在已有推进基础上明确下一阶段动作。")
-        )
-        recent_decision = (
-            (project_context.recentProgress if project_context and project_context.recentProgress else None)
-            or ("本周已完成一个关键动作，可据此继续推进。" if task.status == "done" else None)
-        )
-        stage = (
-            (project_context.stage if project_context and project_context.stage else None)
-            or ("推进中" if task.status != "done" else "已有阶段结果")
-        )
-        participant_ids = [task.ownerId] if task.ownerId else []
-        return EventLineCreatePayload(
-            name=line_name,
-            kind=_derive_event_line_kind_from_task(task),  # type: ignore[arg-type]
-            status="active",
-            stage=stage,
-            summary=summary[:160] if summary else None,
-            intent=intent[:200] if intent else None,
-            currentBlocker=current_blocker[:120] if current_blocker else None,
-            recentDecision=recent_decision[:120] if recent_decision else None,
-            nextStep=next_step[:120] if next_step else None,
-            ownerId=task.ownerId,
-            primaryClientId=task.clientId,
-            participantIds=participant_ids,
-        )
 
     def build_client_dna_context(client_id: str, prompt: str, max_chars: int = 2200) -> str:
         modules = [module for module in list_client_dna_modules(client_id) if module.hasDocument and module.normalizedText.strip()]
@@ -15141,6 +15101,16 @@ def create_app(
             evidence_count = int(evidence_raw or 0)
         except (TypeError, ValueError):
             evidence_count = 0
+        version_raw = value("version", "version", 1)
+        try:
+            version = max(int(version_raw or 1), 1)
+        except (TypeError, ValueError):
+            version = 1
+        creator_id = text_value(
+            "createdByUserId",
+            "created_by_user_id",
+            text_value("ownerId", "owner_id"),
+        )
 
         state.db.execute(
             """
@@ -15150,8 +15120,8 @@ def create_app(
                 owner_id, owner_name, primary_client_id, primary_client_name, primary_department_id,
                 primary_department_name, participant_ids_json, closed_at, closed_by_user_id,
                 created_at, updated_at, sync_status, cloud_id, cloud_payload_json, last_synced_at,
-                last_cloud_version, pending_sync_action, last_sync_error
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_cloud_version, pending_sync_action, last_sync_error, created_by_user_id, version
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 sandbox_id = excluded.sandbox_id,
                 organization_id = excluded.organization_id,
@@ -15183,7 +15153,9 @@ def create_app(
                 last_synced_at = excluded.last_synced_at,
                 last_cloud_version = excluded.last_cloud_version,
                 pending_sync_action = excluded.pending_sync_action,
-                last_sync_error = excluded.last_sync_error
+                last_sync_error = excluded.last_sync_error,
+                created_by_user_id = excluded.created_by_user_id,
+                version = excluded.version
             """,
             (
                 local_event_line_id,
@@ -15219,6 +15191,8 @@ def create_app(
                 resolved_updated_at,
                 "",
                 "",
+                creator_id,
+                version,
             ),
         )
         refresh_event_line_memory_snapshot(state.db, local_event_line_id)
@@ -15227,7 +15201,12 @@ def create_app(
 
     _event_line_sync_lock = RLock()
 
-    def _event_line_cloud_payload_from_row(row, *, include_id: bool = False) -> dict[str, object | None]:
+    def _event_line_cloud_payload_from_row(
+        row,
+        *,
+        include_id: bool = False,
+        include_expected_version: bool = False,
+    ) -> dict[str, object | None]:
         local_id = str(row["id"])
         client_id = str(row["primary_client_id"]).strip() if row["primary_client_id"] else None
         # v2.2 F1.4b 切迁: ClientRepository (L2 共识层)
@@ -15263,6 +15242,8 @@ def create_app(
         }
         if include_id:
             payload["id"] = local_id
+        if include_expected_version:
+            payload["expectedVersion"] = max(int(row["version"] or 1), 1)
         return payload
 
     def _sync_error_text(error: Exception) -> str:
@@ -15385,7 +15366,11 @@ def create_app(
         if pending_action not in {"create", "update", "archive"}:
             pending_action = "update" if cloud_id else "create"
         create_payload = _event_line_cloud_payload_from_row(row, include_id=True)
-        update_payload = _event_line_cloud_payload_from_row(row, include_id=False)
+        update_payload = _event_line_cloud_payload_from_row(
+            row,
+            include_id=False,
+            include_expected_version=True,
+        )
         try:
             if not cloud_id:
                 try:
@@ -15577,12 +15562,86 @@ def create_app(
         )
         return False
 
+    def _resolve_task_cloud_client_dependency(
+        task_id: str,
+        cloud_payload: dict[str, object | None],
+        *,
+        context: ScopedCloudContext,
+    ) -> bool:
+        client_ref = str(cloud_payload.get("clientId") or "").strip()
+        if not client_ref:
+            return True
+        row = state.db.fetchone(
+            """
+            SELECT id, cloud_id, sync_status, pending_sync_action, last_sync_error
+            FROM clients
+            WHERE COALESCE(sandbox_id, '') = ?
+              AND frozen_at IS NULL
+              AND (id = ? OR cloud_id = ?)
+            ORDER BY CASE WHEN cloud_id IS NOT NULL AND cloud_id != '' THEN 0 ELSE 1 END,
+                     updated_at DESC
+            LIMIT 1
+            """,
+            (context.sandbox_id, client_ref, client_ref),
+        )
+        if row is None:
+            state.db.execute(
+                """
+                UPDATE tasks
+                SET sync_status = 'pending',
+                    last_sync_error = ?
+                WHERE id = ?
+                  AND COALESCE(sandbox_id, '') = ?
+                  AND COALESCE(organization_id, '') = ?
+                """,
+                ("等待当前工作空间中的项目恢复后再同步", task_id, context.sandbox_id, context.organization_id),
+            )
+            return False
+        cloud_id = str(row["cloud_id"] or "").strip()
+        if cloud_id:
+            cloud_payload["clientId"] = cloud_id
+            return True
+
+        local_client_id = str(row["id"])
+        _try_cloud_sync_client(local_client_id, "create", context=context)
+        refreshed = state.db.fetchone(
+            """
+            SELECT cloud_id, last_sync_error
+            FROM clients
+            WHERE id = ? AND COALESCE(sandbox_id, '') = ?
+            """,
+            (local_client_id, context.sandbox_id),
+        )
+        cloud_id = str(refreshed["cloud_id"] or "").strip() if refreshed else ""
+        if cloud_id:
+            cloud_payload["clientId"] = cloud_id
+            return True
+        client_error = str(refreshed["last_sync_error"] or "").strip() if refreshed else ""
+        state.db.execute(
+            """
+            UPDATE tasks
+            SET sync_status = 'pending',
+                last_sync_error = ?
+            WHERE id = ?
+              AND COALESCE(sandbox_id, '') = ?
+              AND COALESCE(organization_id, '') = ?
+            """,
+            (
+                f"等待项目先同步到组织云{f'：{client_error}' if client_error else ''}"[:500],
+                task_id,
+                context.sandbox_id,
+                context.organization_id,
+            ),
+        )
+        return False
+
     def _upsert_cloud_task_shadow_local(
         payload: dict[str, object],
         *,
         target_sandbox_id: str | None = None,
         cloud_get: Callable[[str], object] | None = None,
         preserve_local_done_guard: bool = True,
+        hydrate_event_line: bool = True,
     ) -> str | None:
         cloud_id = str(payload.get("id") or "").strip()
         if not cloud_id:
@@ -15780,7 +15839,7 @@ def create_app(
                 active_sandbox_id,
                 preferred_name=raw_payload_client_name,
             )
-        if payload_event_line_id and (cloud_get or get_cloud_token()):
+        if payload_event_line_id and hydrate_event_line and (cloud_get or get_cloud_token()):
             try:
                 event_line_payload = (
                     cloud_get(f"/api/v1/event-lines/{payload_event_line_id}")
@@ -15995,10 +16054,12 @@ def create_app(
         cloud_note = str(payload.get("note")).strip() if isinstance(payload.get("note"), str) else None
         if cloud_note is not None:
             upsert_task_note(local_task_id, cloud_note)
-        _safe_data_center_ingest(
-            "cloud_task",
-            lambda: ingest_task_by_id(state.db, state.data_dir, local_task_id),
-        )
+        # Cloud task pull materializes an authoritative task shadow. Data-center
+        # sources are rebuildable projections and must not be regenerated inside
+        # this mirror loop: on a large registry that work monopolizes the shared
+        # SQLite connection long after the bounded pull has timed out, blocking
+        # the task board and unrelated event-line reads. Explicit task writes and
+        # the projection workers remain responsible for refreshing those views.
         _invalidate_cloud_task_board_cache()
         return local_task_id
 
@@ -16239,7 +16300,12 @@ def create_app(
             for item in payload.get("tasks", []):
                 if not isinstance(item, dict) or not payload_matches_org(item):
                     continue
-                _upsert_cloud_task_shadow_local(item, target_sandbox_id=target_sandbox_id, cloud_get=scoped_get)
+                _upsert_cloud_task_shadow_local(
+                    item,
+                    target_sandbox_id=target_sandbox_id,
+                    cloud_get=scoped_get,
+                    hydrate_event_line=False,
+                )
                 task_id = str(item.get("id") or "").strip()
                 if task_id:
                     cloud_task_ids.add(task_id)
@@ -16988,27 +17054,83 @@ def create_app(
         primary_role = str(session_user.get("primaryRole") or session_user.get("primary_role") or "").strip().lower()
         workspace_user_id = str(workspace_context.user_id or session_user.get("id") or "").strip()
         is_admin = bool(actor_ids and workspace_user_id in actor_ids and primary_role == "admin")
-        managed_owner_ids: frozenset[str] = frozenset()
+        visibility_scope = str(
+            session_user.get("visibilityScope")
+            or session_user.get("visibility_scope")
+            or ""
+        ).strip().lower()
+        department_ids = {
+            str(
+                session_user.get("departmentId")
+                or session_user.get("department_id")
+                or ""
+            ).strip()
+        }
+        is_department_lead = bool(
+            session_user.get("isDepartmentLead")
+            or session_user.get("is_department_lead")
+        )
         if actor_ids and workspace_context.organization_id:
             placeholders = ",".join("?" for _ in actor_ids)
-            rows = state.db.fetchall(
+            actor_rows = state.db.fetchall(
                 f"""
-                SELECT id
+                SELECT department_id, visibility_scope, is_department_lead, is_manager
                 FROM mirror_users
                 WHERE organization_id = ?
-                  AND manager_user_id IN ({placeholders})
+                  AND id IN ({placeholders})
                   AND COALESCE(account_status, 'approved') IN ('', 'approved', 'active')
                   AND COALESCE(membership_status, 'active') IN ('', 'active', 'approved')
                 """,
                 (workspace_context.organization_id, *sorted(actor_ids)),
             )
-            managed_owner_ids = frozenset(str(row["id"] or "").strip() for row in rows if str(row["id"] or "").strip())
+            for actor_row in actor_rows:
+                department_ids.add(str(actor_row["department_id"] or "").strip())
+                if str(actor_row["visibility_scope"] or "").strip() == "organization":
+                    visibility_scope = "organization"
+                is_department_lead = bool(
+                    is_department_lead
+                    or actor_row["is_department_lead"]
+                    or actor_row["is_manager"]
+                )
         return EventLineAccessPolicy(
             sandbox_id=str(workspace_context.sandbox_id or "").strip(),
             organization_id=str(workspace_context.organization_id or "").strip(),
             actor_ids=actor_ids,
             is_admin=is_admin,
-            managed_owner_ids=managed_owner_ids,
+            is_org_manager=is_admin or visibility_scope == "organization",
+            is_department_lead=is_department_lead,
+            department_ids=frozenset(item for item in department_ids if item),
+        )
+
+    def _event_line_viewer_capabilities(
+        row: Any,
+        workspace_context: WorkspaceContext,
+    ) -> EventLineViewerCapabilities:
+        policy = _event_line_access_policy(workspace_context)
+        creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+        is_creator = bool(creator_id and creator_id in policy.actor_ids)
+        participant_ids = {
+            str(item).strip()
+            for item in from_json(row["participant_ids_json"], [])
+            if str(item).strip()
+        }
+        is_participant = bool(
+            participant_ids.intersection(policy.actor_ids)
+        )
+        can_read = policy.can_read(row)
+        can_contribute = policy.can_contribute(row)
+        can_manage = policy.can_manage(row)
+        return EventLineViewerCapabilities(
+            canView=can_read,
+            canContribute=can_contribute,
+            canManageStructure=can_manage,
+            canArchive=can_manage,
+            canReopen=can_manage,
+            canMerge=can_manage,
+            canReparentProject=can_read and is_creator,
+            canAddParticipants=can_read and (is_creator or is_participant),
+            canManageParticipants=can_read and is_creator,
+            canSetMilestone=can_contribute,
         )
 
     def _event_line_row_is_visible(
@@ -17031,6 +17153,8 @@ def create_app(
             "organization_id": str(payload.get("organizationId") or workspace_context.organization_id or "").strip(),
             "visibility_scope": payload.get("visibilityScope"),
             "owner_id": payload.get("ownerId"),
+            "created_by_user_id": payload.get("createdByUserId") or payload.get("ownerId"),
+            "primary_department_id": payload.get("primaryDepartmentId"),
             "participant_ids_json": to_json(raw_participants if isinstance(raw_participants, list) else []),
         }
         return (policy or _event_line_access_policy(workspace_context)).can_read(projected_row)
@@ -17418,15 +17542,19 @@ def create_app(
         project_module_id = str(row["project_module_id"]) if row["project_module_id"] else None
         project_flow_id = str(row["project_flow_id"]) if row["project_flow_id"] else None
         project_module, project_flow = resolve_project_structure_refs(client_id, project_module_id, project_flow_id, strict=False) if client_id else (None, None)
-        project_context = build_task_project_context(
-            client_id,
-            str(row["source_type"]),
-            str(row["source_id"]) if row["source_id"] else None,
-            task_title=str(row["title"]),
-            task_desc=str(row["description"]),
-            project_module_id=project_module.id if project_module else project_module_id,
-            project_flow_id=project_flow.id if project_flow else project_flow_id,
-            sandbox_id=row_sandbox_id,
+        project_context = (
+            build_task_project_context(
+                client_id,
+                str(row["source_type"]),
+                str(row["source_id"]) if row["source_id"] else None,
+                task_title=str(row["title"]),
+                task_desc=str(row["description"]),
+                project_module_id=project_module.id if project_module else project_module_id,
+                project_flow_id=project_flow.id if project_flow else project_flow_id,
+                sandbox_id=row_sandbox_id,
+            )
+            if include_memory_enrichment
+            else None
         )
         event_line_context = _event_line_snapshot_context(
             state.db,
@@ -17466,11 +17594,9 @@ def create_app(
                 event_line_id=event_line_id,
             )
         else:
-            # The task board/list/calendar do not consume the full memory-fact
-            # objects. Keep their authoritative task, participation and scope
-            # projection intact while avoiding an expensive per-task memory
-            # refresh and a large repeated facts payload. Full callers retain
-            # the historical response by default.
+            # The task board/list/calendar do not consume project DNA or full
+            # memory-fact objects. Keep authoritative task, participation and
+            # scope fields intact while detail requests retain the full context.
             memory_hints = []
             background_readiness = None
             linked_facts_preview = []
@@ -17659,6 +17785,104 @@ def create_app(
         missing = [slot_labels[key] for key in slot_weights if not filled[key]]
         return score, status, missing
 
+    def _event_line_capabilities_from_payload(payload: object) -> EventLineViewerCapabilities:
+        if not isinstance(payload, dict):
+            return EventLineViewerCapabilities()
+        return EventLineViewerCapabilities(
+            canView=bool(payload.get("canView", True)),
+            canContribute=bool(payload.get("canContribute", False)),
+            canManageStructure=bool(payload.get("canManageStructure", False)),
+            canArchive=bool(payload.get("canArchive", False)),
+            canReopen=bool(payload.get("canReopen", False)),
+            canMerge=bool(payload.get("canMerge", False)),
+            canReparentProject=bool(payload.get("canReparentProject", False)),
+            canAddParticipants=bool(payload.get("canAddParticipants", False)),
+            canManageParticipants=bool(payload.get("canManageParticipants", False)),
+            canSetMilestone=bool(payload.get("canSetMilestone", False)),
+        )
+
+    def _local_event_line_readiness(row) -> tuple[str, list[str], int, int, int]:
+        event_line_id = str(row["id"])
+        sandbox_id = str(row["sandbox_id"] or "")
+        task_count = int(
+            state.db.scalar(
+                """
+                SELECT COUNT(1)
+                FROM tasks
+                WHERE event_line_id = ? AND COALESCE(sandbox_id, '') = ?
+                """,
+                (event_line_id, sandbox_id),
+            )
+            or 0
+        )
+        activity_rows = state.db.fetchall(
+            """
+            SELECT metadata_json, is_key
+            FROM event_line_activities
+            WHERE event_line_id = ?
+            """,
+            (event_line_id,),
+        )
+        human_milestone_count = 0
+        for activity_row in activity_rows:
+            metadata = from_json(activity_row["metadata_json"], {})
+            metadata = metadata if isinstance(metadata, dict) else {}
+            is_milestone = bool(metadata.get("isMilestone")) or bool(activity_row["is_key"])
+            key_source = str(metadata.get("keySource") or ("human" if activity_row["is_key"] else ""))
+            if is_milestone and key_source == "human":
+                human_milestone_count += 1
+        attachment_count = int(
+            state.db.scalar(
+                "SELECT COUNT(1) FROM event_line_attachments WHERE event_line_id = ?",
+                (event_line_id,),
+            )
+            or 0
+        )
+        attachment_count += int(
+            state.db.scalar(
+                """
+                SELECT COUNT(1)
+                FROM task_attachments
+                WHERE event_line_id = ?
+                  AND task_id IN (
+                      SELECT id FROM tasks
+                      WHERE COALESCE(sandbox_id, '') = ?
+                  )
+                """,
+                (event_line_id, sandbox_id),
+            )
+            or 0
+        )
+        attachment_count += int(
+            state.db.scalar(
+                """
+                SELECT COUNT(1)
+                FROM task_attachments_cloud
+                WHERE event_line_id = ?
+                  AND task_id IN (
+                      SELECT id FROM tasks
+                      WHERE COALESCE(sandbox_id, '') = ?
+                  )
+                """,
+                (event_line_id, sandbox_id),
+            )
+            or 0
+        )
+        missing: list[str] = []
+        if not str(row["primary_client_id"] or "").strip():
+            missing.append("所属项目")
+        if not str(row["intent"] or "").strip():
+            missing.append("目标")
+        if not str(row["summary"] or "").strip():
+            missing.append("背景")
+        if human_milestone_count <= 0:
+            missing.append("人工里程碑")
+        if attachment_count <= 0:
+            missing.append("证据材料")
+        completed = 5 - len(missing)
+        readiness = "substantial" if completed >= 5 else ("general" if completed >= 2 else "incomplete")
+        return readiness, missing, task_count, attachment_count, len(activity_rows)
+
     def build_cloud_event_line(payload: dict[str, object]) -> EventLineRecord:
         normalized_visibility = normalize_event_line_visibility(payload.get("visibilityScope"))
         if normalized_visibility is None:
@@ -17668,6 +17892,14 @@ def create_app(
         cloud_client_name = str(payload.get("primaryClientName")).strip() if payload.get("primaryClientName") else None
         resolved_client_name = (str(client_row["name"]) if client_row else None) or cloud_client_name
         evidence_count = int(payload.get("evidenceCount") or 0)
+        readiness_level = str(payload.get("readinessLevel") or "incomplete")
+        if readiness_level not in {"incomplete", "general", "substantial"}:
+            readiness_level = "incomplete"
+        readiness_missing = (
+            [str(item) for item in payload.get("readinessMissingItems", []) if str(item).strip()]
+            if isinstance(payload.get("readinessMissingItems"), list)
+            else []
+        )
         completeness_score, completeness_status, completeness_missing = _compute_event_line_completeness(
             summary=str(payload.get("summary")) if payload.get("summary") else None,
             stage=str(payload.get("stage")) if payload.get("stage") else None,
@@ -17693,8 +17925,13 @@ def create_app(
             recentDecision=str(payload.get("recentDecision")) if payload.get("recentDecision") else None,
             nextStep=str(payload.get("nextStep")) if payload.get("nextStep") else None,
             evidenceCount=evidence_count,
+            taskCount=int(payload.get("taskCount") or 0),
+            attachmentCount=int(payload.get("attachmentCount") or 0),
+            activityCount=int(payload.get("activityCount") or 0),
             ownerId=str(payload.get("ownerId")) if payload.get("ownerId") else None,
             ownerName=str(payload.get("ownerName")) if payload.get("ownerName") else None,
+            createdByUserId=str(payload.get("createdByUserId")) if payload.get("createdByUserId") else None,
+            createdByName=str(payload.get("createdByName")) if payload.get("createdByName") else None,
             primaryClientId=client_id,
             primaryClientName=resolved_client_name,
             primaryDepartmentId=str(payload.get("primaryDepartmentId")) if payload.get("primaryDepartmentId") else None,
@@ -17709,6 +17946,10 @@ def create_app(
             completenessScore=completeness_score,
             completenessStatus=completeness_status,  # type: ignore[arg-type]
             completenessMissingSlots=completeness_missing,
+            readinessLevel=readiness_level,  # type: ignore[arg-type]
+            readinessMissingItems=readiness_missing,
+            version=max(int(payload.get("version") or 1), 1),
+            viewerCapabilities=_event_line_capabilities_from_payload(payload.get("viewerCapabilities")),
             createdAt=str(payload.get("createdAt", now_iso())),
             updatedAt=str(payload.get("updatedAt", now_iso())),
         )
@@ -17753,6 +17994,10 @@ def create_app(
         activity_count = int(state.db.scalar("SELECT COUNT(1) FROM event_line_activities WHERE event_line_id = ?", (str(row["id"]),)) or 0)
         evidence_count = max(int(row["evidence_count"] or 0), activity_count)
         client_name = str(client_row["name"]) if client_row else (str(row["primary_client_name"]) if row["primary_client_name"] else None)
+        readiness_level, readiness_missing, task_count, attachment_count, readiness_activity_count = (
+            _local_event_line_readiness(row)
+        )
+        workspace_context = _active_workspace_context_snapshot()
         completeness_score, completeness_status, completeness_missing = _compute_event_line_completeness(
             summary=str(row["summary"]) if row["summary"] else None,
             stage=str(row["stage"]) if row["stage"] else None,
@@ -17778,8 +18023,13 @@ def create_app(
             recentDecision=str(row["recent_decision"]) if row["recent_decision"] else None,
             nextStep=str(row["next_step"]) if row["next_step"] else None,
             evidenceCount=evidence_count,
+            taskCount=task_count,
+            attachmentCount=attachment_count,
+            activityCount=readiness_activity_count,
             ownerId=str(row["owner_id"]) if row["owner_id"] else None,
             ownerName=str(row["owner_name"]) if row["owner_name"] else None,
+            createdByUserId=str(row["created_by_user_id"] or row["owner_id"]) if row["created_by_user_id"] or row["owner_id"] else None,
+            createdByName=str(row["owner_name"]) if row["owner_name"] else None,
             primaryClientId=client_id,
             primaryClientName=client_name,
             primaryDepartmentId=str(row["primary_department_id"]) if row["primary_department_id"] else None,
@@ -17794,6 +18044,10 @@ def create_app(
             completenessScore=completeness_score,
             completenessStatus=completeness_status,  # type: ignore[arg-type]
             completenessMissingSlots=completeness_missing,
+            readinessLevel=readiness_level,  # type: ignore[arg-type]
+            readinessMissingItems=readiness_missing,
+            version=max(int(row["version"] or 1), 1),
+            viewerCapabilities=_event_line_viewer_capabilities(row, workspace_context),
             createdAt=str(row["created_at"]),
             updatedAt=str(row["updated_at"]),
         )
@@ -21042,6 +21296,9 @@ def create_app(
             isDataCenterIncluded=is_in_dc,
             isFrozen=str(row["stage"]) == "frozen" or frozen_at_value is not None,
             frozenAt=frozen_at_value,
+            syncStatus=str(row["sync_status"]) if "sync_status" in row.keys() and row["sync_status"] else None,
+            cloudId=str(row["cloud_id"]) if "cloud_id" in row.keys() and row["cloud_id"] else None,
+            lastSyncError=str(row["last_sync_error"]) if "last_sync_error" in row.keys() and row["last_sync_error"] else None,
         )
 
     ORGANIZATION_WORKSPACE_CLIENT_TYPE = "organization_workspace"
@@ -21352,7 +21609,13 @@ def create_app(
         client_name = str(client_row["name"])
         stage = str(client_row["stage"]) if client_row["stage"] else None
         intro = str(client_row["intro"] or "").strip()
-        dna_modules = {module.moduleKey: module for module in list_client_dna_modules(client_id)}
+        dna_modules = {
+            module.moduleKey: module
+            for module in list_client_dna_modules(
+                client_id,
+                include_generated_candidates=False,
+            )
+        }
         business_module = dna_modules.get("business_intro")
         organization_module = dna_modules.get("organization_intro")
         team_module = dna_modules.get("team_intro")
@@ -26784,9 +27047,21 @@ def create_app(
             return None
 
     def _load_strategic_snapshot_row(client_id: str):
-        return state.db.fetchone("SELECT * FROM strategic_cockpit_snapshots WHERE client_id = ?", (client_id,))
+        return state.db.fetchone(
+            """
+            SELECT snapshot.*
+            FROM strategic_cockpit_snapshots snapshot
+            JOIN clients client ON client.id = snapshot.client_id
+            WHERE snapshot.client_id = ?
+              AND COALESCE(client.sandbox_id, '') = ?
+            """,
+            (client_id, active_business_sandbox_id()),
+        )
 
     def _strategic_meeting_event_line_ids(client_id: str, meeting_title: str, *, meeting_id: str | None = None) -> list[str]:
+        # Only explicit task/meeting relationships may select an event line.
+        # Client identity and title keywords are not formal evidence links.
+        del client_id, meeting_title
         line_ids = _strategic_unique_non_empty(
             [
                 *(
@@ -26813,11 +27088,6 @@ def create_app(
                         )
                     ]
                     if meeting_id
-                    else []
-                ),
-                *(
-                    [item.id for item in list_linked_event_lines(state.db, client_id)]
-                    if any(keyword in meeting_title for keyword in STRATEGIC_WEEKLY_MEETING_KEYWORDS)
                     else []
                 ),
             ]
@@ -31991,6 +32261,8 @@ def create_app(
             return
         attempted_mutation_seq = int(task_row["local_mutation_seq"] or 0)
         try:
+            if not _resolve_task_cloud_client_dependency(task_id, cloud_payload, context=sync_context):
+                return
             if not _resolve_task_cloud_event_line_dependency(task_id, cloud_payload, context=sync_context):
                 return
             response = scoped_cloud_request(sync_context, "POST", "/api/v1/tasks", json_body=cloud_payload, timeout=6.0)
@@ -32340,6 +32612,8 @@ def create_app(
                     )
                     continue
 
+                if not _resolve_task_cloud_client_dependency(task_id, cloud_payload, context=sync_context):
+                    continue
                 if not _resolve_task_cloud_event_line_dependency(task_id, cloud_payload, context=sync_context):
                     continue
                 if pending_action == "update":
@@ -43657,6 +43931,30 @@ def create_app(
             return ""
         return str(payload.get("cloudInstanceId") or "").strip()
 
+    def _preflight_legacy_http_cloud_identity(cloud_api_url: str | None) -> str:
+        """Require a cloud identity receipt before credentials cross legacy HTTP."""
+
+        base_url = str(cloud_api_url or "").strip().rstrip("/")
+        if not base_url:
+            return ""
+        parsed = urlparse(base_url)
+        hostname = str(parsed.hostname or "").strip()
+        if parsed.scheme.lower() != "http" or _is_loopback_cloud_host(hostname):
+            return ""
+        try:
+            is_ipv4_literal = ipaddress.ip_address(hostname).version == 4
+        except ValueError:
+            is_ipv4_literal = False
+        if not is_ipv4_literal:
+            raise HTTPException(status_code=400, detail="公网 HTTP 兼容仅支持明确的 IPv4 云端地址")
+        cloud_instance_id = _fetch_cloud_instance_id(base_url)
+        if not cloud_instance_id:
+            raise HTTPException(
+                status_code=502,
+                detail="无法确认该 HTTP 云端的实例身份，已停止发送登录信息",
+            )
+        return cloud_instance_id
+
     def _activate_workspace_for_cloud_user(
         user: SessionUserRecord,
         *,
@@ -43913,6 +44211,7 @@ def create_app(
     @app.post("/api/v1/auth/register", response_model=AuthStateResponse)
     def auth_register(payload: AuthRegisterPayload) -> AuthStateResponse:
         auth_cloud_api_url = normalize_auth_cloud_api_url(payload.cloudApiUrl)
+        _preflight_legacy_http_cloud_identity(auth_cloud_api_url)
         response = cloud_request(
             "POST",
             "/api/v1/auth/register",
@@ -43931,6 +44230,7 @@ def create_app(
     @app.post("/api/v1/auth/login", response_model=AuthStateResponse)
     def auth_login(payload: AuthLoginPayload) -> AuthStateResponse:
         auth_cloud_api_url = normalize_auth_cloud_api_url(payload.cloudApiUrl)
+        _preflight_legacy_http_cloud_identity(auth_cloud_api_url)
         response = cloud_request(
             "POST",
             "/api/v1/auth/login",
@@ -43949,6 +44249,7 @@ def create_app(
     @app.post("/api/v1/auth/select-organization", response_model=AuthStateResponse)
     def auth_select_organization(payload: SelectOrganizationPayload) -> AuthStateResponse:
         auth_cloud_api_url = normalize_auth_cloud_api_url(payload.cloudApiUrl)
+        _preflight_legacy_http_cloud_identity(auth_cloud_api_url)
         response = cloud_request(
             "POST",
             "/api/v1/auth/select-organization",
@@ -43964,6 +44265,7 @@ def create_app(
     @app.post("/api/v1/auth/organizations/create", response_model=AuthStateResponse)
     def auth_create_organization(payload: CreateOrganizationPayload) -> AuthStateResponse:
         auth_cloud_api_url = normalize_auth_cloud_api_url(payload.cloudApiUrl)
+        _preflight_legacy_http_cloud_identity(auth_cloud_api_url)
         response = cloud_request(
             "POST",
             "/api/v1/auth/organizations/create",
@@ -43978,6 +44280,7 @@ def create_app(
     @app.post("/api/v1/auth/organizations/join", response_model=AuthStateResponse)
     def auth_join_organization(payload: JoinOrganizationPayload) -> AuthStateResponse:
         auth_cloud_api_url = normalize_auth_cloud_api_url(payload.cloudApiUrl)
+        _preflight_legacy_http_cloud_identity(auth_cloud_api_url)
         response = cloud_request(
             "POST",
             "/api/v1/auth/organizations/join",
@@ -44592,101 +44895,115 @@ def create_app(
     ) -> EventLineRecord:
         if not _workspace_claim_is_valid(workspace_context):
             raise HTTPException(status_code=404, detail="Workspace not found")
-        if not payload.ownerId:
-            payload = payload.model_copy(
-                update={"ownerId": _event_line_primary_actor_id(workspace_context)}
-            )
-        if payload.visibilityScope == "private" and not _event_line_payload_is_visible(
-            payload.model_dump(mode="python"),
-            workspace_context,
-        ):
-            # private 事件线必须始终有一个已验证当前查看者。没有指定归属时把
-            # 创建者设为权威 owner；明确指定了别人的私密线则拒绝，避免创建后
-            # 当前用户无法再查看或管理的孤儿对象。
-            if payload.ownerId or payload.participantIds:
-                raise HTTPException(status_code=403, detail="私密事件线必须包含当前用户")
+        creator_id = _event_line_primary_actor_id(workspace_context)
+        requested_participants = [
+            *([payload.ownerId] if payload.ownerId and payload.ownerId != creator_id else []),
+            *payload.participantIds,
+        ]
         validated_owner_id, validated_participant_ids, validated_owner_name = _validated_event_line_members(
             workspace_context,
-            owner_id=payload.ownerId,
-            participant_ids=payload.participantIds,
+            owner_id=creator_id,
+            participant_ids=requested_participants,
         )
         payload = payload.model_copy(
             update={
                 "ownerId": validated_owner_id,
-                "participantIds": validated_participant_ids,
+                "participantIds": [
+                    item for item in validated_participant_ids if item != validated_owner_id
+                ],
             }
         )
         timestamp = now_iso()
         event_line_id = (payload.id or "").strip() or new_id("eline")
-        client_id = str(payload.primaryClientId).strip() if payload.primaryClientId else None
-        client_row = require_client_in_workspace(client_id, workspace_context) if client_id else None
+        client_id = str(payload.primaryClientId).strip()
+        client_row = require_client_in_workspace(client_id, workspace_context)
+        if client_row["frozen_at"] or str(client_row["stage"] or "") == "frozen":
+            raise HTTPException(status_code=409, detail="该项目已冷冻，请先恢复项目")
         try:
             sync_context = _scoped_cloud_context_from_workspace(workspace_context)
         except AsyncJobScopeError:
             sync_context = None
-        has_cloud = bool(sync_context)
         sandbox_id = workspace_context.sandbox_id
-        state.db.execute(
-            """
-            INSERT INTO event_lines(
-                id, sandbox_id, organization_id, name, kind, status, visibility_scope, business_category, stage, summary, intent, current_blocker,
-                recent_decision, next_step, evidence_count, owner_id, owner_name, primary_client_id,
-                primary_client_name, primary_department_id, primary_department_name, participant_ids_json,
-                created_at, updated_at, sync_status, cloud_payload_json, pending_sync_action, last_sync_error
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event_line_id,
-                sandbox_id,
-                workspace_context.organization_id or "",
-                payload.name.strip(),
-                payload.kind,
-                payload.status,
-                payload.visibilityScope,
-                payload.businessCategory,
-                payload.stage,
-                payload.summary,
-                payload.intent,
-                payload.currentBlocker,
-                payload.recentDecision,
-                payload.nextStep,
-                _event_line_evidence_count_or_zero(payload.evidenceCount),
-                payload.ownerId,
-                validated_owner_name,
-                client_id,
-                str(client_row["name"]) if client_row else None,
-                payload.primaryDepartmentId,
-                None,
-                to_json(payload.participantIds),
-                timestamp,
-                timestamp,
-                "syncing" if has_cloud else "local",
-                "{}",
-                "create" if has_cloud else "",
-                "",
-            ),
-        )
-        row = state.db.fetchone("SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?", (event_line_id, sandbox_id))
-        if not row:
-            raise HTTPException(status_code=500, detail="Event line creation failed")
-        if has_cloud:
-            cloud_payload = _event_line_cloud_payload_from_row(row, include_id=True)
-            try:
-                assert sync_context is not None
-                response = scoped_cloud_request(
-                    sync_context,
-                    "POST",
-                    "/api/v1/event-lines",
-                    json_body=cloud_payload,
-                    timeout=6.0,
+        row = None
+        if workspace_context.kind == "organization":
+            if sync_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能创建事件线")
+            cloud_client_id = str(client_row["cloud_id"] or "").strip()
+            if not cloud_client_id or str(client_row["sync_status"] or "") != "synced":
+                raise HTTPException(status_code=409, detail="项目尚未同步到组织云，请先同步项目")
+            cloud_payload = payload.model_dump(mode="json")
+            cloud_payload.update({
+                "id": event_line_id,
+                "primaryClientId": cloud_client_id,
+                "ownerId": creator_id,
+                "participantIds": payload.participantIds,
+            })
+            response = scoped_cloud_request(
+                sync_context,
+                "POST",
+                "/api/v1/event-lines",
+                json_body=cloud_payload,
+                timeout=10.0,
+            )
+            if not isinstance(response, dict) or not str(response.get("id") or "").strip():
+                raise HTTPException(status_code=502, detail="组织云未返回有效的事件线创建结果")
+            local_response = dict(response)
+            local_response["primaryClientId"] = client_id
+            local_response["primaryClientName"] = str(client_row["name"] or "")
+            local_id = _upsert_cloud_event_line_shadow_local(
+                local_response,
+                target_sandbox_id=sandbox_id,
+                local_id=event_line_id,
+            )
+            if not local_id:
+                raise HTTPException(status_code=409, detail="组织云返回的事件线不属于当前工作空间")
+            event_line_id = local_id
+            row = _event_line_in_workspace(local_id, workspace_context)
+        else:
+            def _apply(conn) -> None:
+                conn.execute(
+                    """
+                    INSERT INTO event_lines(
+                        id, sandbox_id, organization_id, name, kind, status, visibility_scope,
+                        business_category, stage, summary, intent, current_blocker,
+                        recent_decision, next_step, evidence_count, owner_id, owner_name,
+                        primary_client_id, primary_client_name, primary_department_id,
+                        primary_department_name, participant_ids_json, created_by_user_id,
+                        version, created_at, updated_at, sync_status, cloud_payload_json,
+                        pending_sync_action, last_sync_error
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'local', '{}', '', '')
+                    """,
+                    (
+                        event_line_id,
+                        sandbox_id,
+                        workspace_context.organization_id or "",
+                        payload.name.strip(),
+                        payload.kind,
+                        payload.status,
+                        payload.visibilityScope,
+                        payload.businessCategory,
+                        payload.stage,
+                        payload.summary,
+                        payload.intent,
+                        payload.currentBlocker,
+                        payload.recentDecision,
+                        payload.nextStep,
+                        _event_line_evidence_count_or_zero(payload.evidenceCount),
+                        creator_id,
+                        validated_owner_name,
+                        client_id,
+                        str(client_row["name"] or ""),
+                        payload.primaryDepartmentId,
+                        None,
+                        to_json(payload.participantIds),
+                        creator_id,
+                        timestamp,
+                        timestamp,
+                    ),
                 )
-                if not isinstance(response, dict):
-                    raise HTTPException(status_code=502, detail="Invalid event line payload")
-                _upsert_cloud_event_line_shadow_local(response, target_sandbox_id=sandbox_id, local_id=event_line_id)
-                row = state.db.fetchone("SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?", (event_line_id, sandbox_id))
-            except Exception as error:
-                _mark_event_line_pending(event_line_id, "create", error, cloud_payload)
-                row = state.db.fetchone("SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?", (event_line_id, sandbox_id))
+
+            state.db.run_in_transaction(_apply)
+            row = _event_line_in_workspace(event_line_id, workspace_context)
         _safe_data_center_ingest(
             "event_line_manual_update",
             lambda: ingest_event_line_by_id(state.db, state.data_dir, event_line_id),
@@ -44700,8 +45017,6 @@ def create_app(
             scope_id=event_line_id,
             priority="normal",
         )
-        if not row:
-            raise HTTPException(status_code=500, detail="Event line creation failed")
         return build_event_line(row)
 
     @app.post("/api/v1/event-lines", response_model=EventLineRecord)
@@ -46009,6 +46324,7 @@ def create_app(
         briefs: list[TaskContextBriefRecord] = []
         seen: set[str] = set()
         workspace_context = _active_workspace_context_snapshot()
+        read_only_session = _cloud_session_is_read_only_for_tests()
         for raw_task_id in payload.taskIds[:20]:
             task_id = str(raw_task_id or "").strip()
             if not task_id or task_id in seen:
@@ -46016,28 +46332,29 @@ def create_app(
             seen.add(task_id)
             try:
                 _require_task_capability(task_id, "readDetail", workspace_context)
-                if _cloud_session_is_read_only_for_tests():
-                    record = get_latest_task_context_brief_snapshot(state.db, task_id)
-                    if record is None:
-                        briefs.append(
-                            TaskContextBriefRecord(
-                                taskId=task_id,
-                                shouldDisplay=False,
-                                brief="",
-                                qualityFlags=["read_only_session"],
-                            )
+                # The task board calls this endpoint during workspace bootstrap.
+                # Keep it as a cache-only projection read; material-pack building
+                # belongs to the single-task detail path after the user opens it.
+                record = get_latest_task_context_brief_snapshot(state.db, task_id)
+                if record is None:
+                    briefs.append(
+                        TaskContextBriefRecord(
+                            taskId=task_id,
+                            shouldDisplay=False,
+                            brief="",
+                            qualityFlags=[
+                                "read_only_session" if read_only_session else "not_generated"
+                            ],
                         )
-                    else:
-                        briefs.append(TaskContextBriefRecord.model_validate(record))
-                    continue
-                record = generate_task_context_brief_snapshot(state.db, state.ai, task_id)
-                briefs.append(TaskContextBriefRecord.model_validate(record))
+                    )
+                else:
+                    briefs.append(TaskContextBriefRecord.model_validate(record))
             except HTTPException:
                 continue
             except KeyError:
                 continue
             except Exception:
-                briefs.append(TaskContextBriefRecord(taskId=task_id, shouldDisplay=False, brief="", qualityFlags=["generation_failed"]))
+                briefs.append(TaskContextBriefRecord(taskId=task_id, shouldDisplay=False, brief="", qualityFlags=["cache_read_failed"]))
         return TaskContextBriefBatchResponse(briefs=briefs)
 
     @app.post("/api/v1/tasks/{task_id}/smart-brief-actions/{action_key}/adopt")
@@ -47002,6 +47319,8 @@ def create_app(
         event_line_id: str,
         file: UploadFile = File(...),
         title: str | None = Form(default=None),
+        purpose: str | None = Form(default=None),
+        relatedTaskId: str | None = Form(default=None),
     ) -> dict:
         workspace_context = _active_workspace_context_snapshot()
         row = _event_line_in_workspace(event_line_id, workspace_context)
@@ -47014,12 +47333,18 @@ def create_app(
         if not content:
             raise HTTPException(status_code=400, detail="上传内容为空")
         try:
+            form_fields = {
+                "title": title or file.filename or "事件线附件",
+                "purpose": (purpose or "").strip(),
+            }
+            if (relatedTaskId and relatedTaskId.strip()):
+                form_fields["relatedTaskId"] = relatedTaskId.strip()
             result = cloud_upload_file(
                 f"/api/v1/event-lines/{cloud_event_line_id}/attachments",
                 file_name=file.filename or "attachment",
                 file_content=content,
                 content_type=file.content_type or "application/octet-stream",
-                form_fields={"title": title or file.filename or "事件线附件"},
+                form_fields=form_fields,
             )
             _enqueue_workspace_refresh_safe(
                 client_id=str(row["primary_client_id"]) if row and row["primary_client_id"] else None,
@@ -47130,8 +47455,8 @@ def create_app(
         )
         event_attachment_rows = state.db.fetchall(
             f"""
-            SELECT id, event_line_id, document_id, file_name, file_type,
-                   uploaded_by, uploaded_at, local_path, preview_url
+            SELECT id, event_line_id, document_id, related_task_id, file_name, file_type,
+                   purpose, uploaded_by, uploaded_at, local_path, preview_url
             FROM event_line_attachments
             WHERE {event_attachment_where}
             ORDER BY uploaded_at ASC
@@ -47172,7 +47497,7 @@ def create_app(
             if not normalized_doc_id:
                 return {
                     "documentId": None,
-                    "parseStatus": "missing_document",
+                    "parseStatus": "uploaded",
                     "parsedPreview": "",
                     "chunkCount": 0,
                     "sectionCount": 0,
@@ -47212,12 +47537,12 @@ def create_app(
                 """,
                 (normalized_doc_id, str(scoped_document_client["id"])),
             )
-            parse_status = "unparsed"
+            parse_status = "uploaded"
             preview = ""
             chunk_count = 0
             section_count = 0
             if v2_row:
-                parse_status = str(v2_row["parse_status"] or "unparsed")
+                parse_status = str(v2_row["parse_status"] or "uploaded")
                 chunk_count = int(v2_row["chunk_count"] or 0)
                 section_count = int(v2_row["section_count"] or 0)
                 preview = _compact_preview(v2_row["preview_text"], 520)
@@ -47244,86 +47569,9 @@ def create_app(
             existing = str(att["document_id"] or "").strip() if "document_id" in att.keys() else ""
             if existing:
                 return existing
-            client_id = str(row["primary_client_id"] or "").strip()
-            try:
-                scoped_client = require_client_in_workspace(client_id, workspace_context)
-                client_id = str(scoped_client["id"])
-            except HTTPException:
-                return None
-            raw_path = str(att["local_path"] or "").strip()
-            if not client_id or not raw_path:
-                return None
-            candidate = Path(raw_path)
-            if not candidate.is_absolute():
-                candidate = Path(state.data_dir) / raw_path
-            if not candidate.exists() or not candidate.is_file():
-                return None
-            title = str(att["file_name"] or candidate.name or "事件线附件")
-            kind = str(att["file_type"] or candidate.suffix.lower().lstrip(".") or "file")
-            timestamp = str(att["uploaded_at"] or now_iso())
-            existing_doc = state.db.fetchone(
-                "SELECT id FROM documents WHERE client_id = ? AND path = ? LIMIT 1",
-                (client_id, str(candidate)),
-            )
-            if existing_doc:
-                document_id = str(existing_doc["id"])
-            else:
-                folder_row = state.db.fetchone(
-                    "SELECT id FROM client_folders WHERE client_id = ? AND label = ?",
-                    (client_id, "项目与业务"),
-                )
-                document_id = new_id("doc")
-                fallback_excerpt = f"{title} 已作为事件线附件进入项目资料库，可用于后续检索、问答与事件线证据引用。"
-                state.db.execute(
-                    """
-                    INSERT INTO documents(
-                        id, client_id, folder_id, title, path, original_source_path,
-                        kind, source, excerpt, tags_json, created_at,
-                        lifecycle_status, is_searchable,
-                        content_search_eligible, content_search_reason
-                    )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', 0, 0, 'awaiting_content_assessment')
-                    """,
-                    (
-                        document_id,
-                        client_id,
-                        str(folder_row["id"]) if folder_row else None,
-                        title,
-                        str(candidate),
-                        str(candidate),
-                        kind,
-                        "event_line_attachment",
-                        fallback_excerpt,
-                        to_json(["event_line_attachment", kind]),
-                        timestamp,
-                    ),
-                )
-                ingest_document_knowledge(
-                    state.db,
-                    data_dir=state.data_dir,
-                    background_work_dispatcher=state.data_center_broadcast_dispatcher,
-                    client_id=client_id,
-                    import_id=None,
-                    document_id=document_id,
-                    source_path=candidate,
-                    original_source_path=candidate,
-                    title=title,
-                    kind=kind,
-                    source="event_line_attachment",
-                    fallback_excerpt=fallback_excerpt,
-                    created_at=timestamp,
-                    ai_service=None,
-                    broadcast_ai_service=state.ai,
-                )
-            state.db.execute(
-                """
-                UPDATE event_line_attachments
-                SET document_id = ?
-                WHERE id = ? AND event_line_id = ?
-                """,
-                (document_id, str(att["id"]), event_line_id),
-            )
-            return document_id
+            # Snapshot reads are deliberately side-effect free.  A source file
+            # only becomes a parsed document after the user confirms parsing.
+            return None
 
         attachments: list[dict[str, object]] = []
         for att in task_attachment_rows:
@@ -47366,7 +47614,7 @@ def create_app(
             attachments.append(
                 {
                     "id": str(att["id"]),
-                    "taskId": "",
+                    "taskId": str(att["related_task_id"] or ""),
                     "documentId": parse_info["documentId"],
                     "sourceKind": "event_line_attachment",
                     "title": title,
@@ -47377,6 +47625,7 @@ def create_app(
                     "downloadUrl": str(att["preview_url"] or f"/api/public/task-attachments/{att['id']}"),
                     "openUrl": str(att["preview_url"] or f"/api/public/task-attachments/{att['id']}"),
                     "actorName": str(att["uploaded_by"]) if att["uploaded_by"] else None,
+                    "purpose": str(att["purpose"]) if att["purpose"] else None,
                     "createdAt": str(att["uploaded_at"] or now_iso()),
                     "parseStatus": parse_info["parseStatus"],
                     "parsedPreview": parse_info["parsedPreview"],
@@ -47432,15 +47681,19 @@ def create_app(
         workspace_context: WorkspaceContext,
     ) -> dict[str, object]:
         normalized_doc_id = str(document_id or "").strip()
-        missing_document = {
+        uploaded = {
             "documentId": None,
-            "parseStatus": "missing_document",
+            "parseStatus": "uploaded",
             "parsedPreview": "",
             "chunkCount": 0,
             "sectionCount": 0,
         }
         if not normalized_doc_id:
-            return missing_document
+            return uploaded
+        missing_document = {
+            **uploaded,
+            "parseStatus": "missing_document",
+        }
         document_row = state.db.fetchone(
             "SELECT client_id, excerpt FROM documents WHERE id = ? LIMIT 1",
             (normalized_doc_id,),
@@ -47474,12 +47727,12 @@ def create_app(
             """,
             (normalized_doc_id, scoped_client_id),
         )
-        parse_status = "unparsed"
+        parse_status = "uploaded"
         preview = ""
         chunk_count = 0
         section_count = 0
         if v2_row:
-            parse_status = str(v2_row["parse_status"] or "unparsed")
+            parse_status = str(v2_row["parse_status"] or "uploaded")
             chunk_count = int(v2_row["chunk_count"] or 0)
             section_count = int(v2_row["section_count"] or 0)
             preview = _compact_report_document_preview(v2_row["preview_text"], 520)
@@ -47544,13 +47797,31 @@ def create_app(
         attachment_id = str(attachment.get("id") or "").strip()
         if not attachment_id:
             return None
-        existing = state.db.fetchone(
-            "SELECT * FROM event_line_attachments WHERE id = ? LIMIT 1",
-            (attachment_id,),
-        )
+        source_kind = str(attachment.get("sourceKind") or "event_line_attachment").strip()
+        existing_table = "event_line_attachments"
+        existing = None
+        if source_kind == "task_attachment":
+            for table in ("task_attachments_cloud", "task_attachments"):
+                candidate = state.db.fetchone(
+                    f"SELECT * FROM {table} WHERE id = ? LIMIT 1",
+                    (attachment_id,),
+                )
+                if candidate and _attachment_row_matches_workspace(
+                    table,
+                    candidate,
+                    workspace_context,
+                ):
+                    existing_table = table
+                    existing = candidate
+                    break
+        else:
+            existing = state.db.fetchone(
+                "SELECT * FROM event_line_attachments WHERE id = ? LIMIT 1",
+                (attachment_id,),
+            )
         if existing:
             if not _attachment_row_matches_workspace(
-                "event_line_attachments",
+                existing_table,
                 existing,
                 workspace_context,
             ):
@@ -47560,8 +47831,15 @@ def create_app(
                     workspace_context.sandbox_id,
                 )
                 return None
-            if existing["document_id"]:
-                return str(existing["document_id"])
+            existing_document_id = str(existing["document_id"] or "").strip()
+            existing_path_column = "local_path" if existing_table == "event_line_attachments" else "path"
+            existing_path = str(existing[existing_path_column] or "").strip()
+            if existing_document_id and existing_path:
+                candidate_path = Path(existing_path)
+                if not candidate_path.is_absolute():
+                    candidate_path = Path(state.data_dir) / candidate_path
+                if candidate_path.exists() and candidate_path.is_file():
+                    return existing_document_id
         client_id = _event_line_primary_client_id(
             event_line_id,
             workspace_context=workspace_context,
@@ -47672,56 +47950,84 @@ def create_app(
                     timestamp,
                 ),
             )
-            try:
-                ingest_document_knowledge(
-                    state.db,
-                    data_dir=state.data_dir,
-                    background_work_dispatcher=state.data_center_broadcast_dispatcher,
-                    client_id=client_id,
-                    import_id=None,
-                    document_id=document_id,
-                    source_path=target_path,
-                    original_source_path=target_path,
-                    title=title,
-                    kind=kind,
-                    source="event_line_attachment",
-                    fallback_excerpt=fallback_excerpt,
-                    created_at=timestamp,
-                    ai_service=None,
-                    broadcast_ai_service=state.ai,
-                )
-            except Exception as exc:
-                logger.warning("event line attachment ingest failed: %s", exc)
-        state.db.execute(
-            """
-            INSERT INTO event_line_attachments(
-                id, event_line_id, document_id, file_name, file_type, display_mode,
-                description, uploaded_by, uploaded_at, local_path, preview_url
+        if source_kind == "task_attachment":
+            task_id = str(attachment.get("taskId") or "").strip()
+            task_row = state.db.fetchone(
+                "SELECT id, client_id, event_line_id FROM tasks WHERE id = ? AND sandbox_id = ? LIMIT 1",
+                (task_id, workspace_context.sandbox_id),
             )
-            VALUES(?, ?, ?, ?, ?, 'collapsed', ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                document_id = excluded.document_id,
-                local_path = excluded.local_path,
-                preview_url = excluded.preview_url
-            WHERE event_line_attachments.event_line_id = excluded.event_line_id
-            """,
-            (
-                attachment_id,
-                event_line_id,
-                document_id,
-                title,
-                kind,
-                str(attachment.get("summary") or ""),
-                str(attachment.get("actorName") or ""),
-                timestamp,
-                str(target_path),
-                download_url,
-            ),
-        )
-        persisted_attachment = state.db.fetchone(
-            "SELECT event_line_id, document_id FROM event_line_attachments WHERE id = ? LIMIT 1",
-            (attachment_id,),
-        )
+            if (
+                not task_row
+                or str(task_row["client_id"] or "") != client_id
+                or str(task_row["event_line_id"] or "") != event_line_id
+            ):
+                return None
+            if existing:
+                state.db.execute(
+                    f"UPDATE {existing_table} SET document_id = ?, path = ?, event_line_id = ? WHERE id = ?",
+                    (document_id, str(target_path), event_line_id, attachment_id),
+                )
+            else:
+                existing_table = "task_attachments_cloud"
+                state.db.execute(
+                    """
+                    INSERT INTO task_attachments_cloud(
+                        id, task_id, client_id, event_line_id, document_id, title,
+                        path, kind, source, size_bytes, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'organization_cloud', ?, ?)
+                    """,
+                    (
+                        attachment_id,
+                        task_id,
+                        client_id,
+                        event_line_id,
+                        document_id,
+                        title,
+                        str(target_path),
+                        kind,
+                        int(attachment.get("sizeBytes") or 0),
+                        timestamp,
+                    ),
+                )
+            persisted_attachment = state.db.fetchone(
+                f"SELECT event_line_id, document_id FROM {existing_table} WHERE id = ? LIMIT 1",
+                (attachment_id,),
+            )
+        else:
+            state.db.execute(
+                """
+                INSERT INTO event_line_attachments(
+                    id, event_line_id, document_id, related_task_id, file_name, file_type, display_mode,
+                    description, purpose, uploaded_by, uploaded_at, local_path, preview_url
+                )
+                VALUES(?, ?, ?, ?, ?, ?, 'collapsed', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    document_id = excluded.document_id,
+                    related_task_id = excluded.related_task_id,
+                    purpose = excluded.purpose,
+                    local_path = excluded.local_path,
+                    preview_url = excluded.preview_url
+                WHERE event_line_attachments.event_line_id = excluded.event_line_id
+                """,
+                (
+                    attachment_id,
+                    event_line_id,
+                    document_id,
+                    str(attachment.get("taskId") or "").strip() or None,
+                    title,
+                    kind,
+                    str(attachment.get("summary") or ""),
+                    str(attachment.get("purpose") or ""),
+                    str(attachment.get("actorName") or ""),
+                    timestamp,
+                    str(target_path),
+                    download_url,
+                ),
+            )
+            persisted_attachment = state.db.fetchone(
+                "SELECT event_line_id, document_id FROM event_line_attachments WHERE id = ? LIMIT 1",
+                (attachment_id,),
+            )
         if (
             not persisted_attachment
             or str(persisted_attachment["event_line_id"] or "") != event_line_id
@@ -47734,6 +48040,247 @@ def create_app(
             )
             return None
         return document_id
+
+    def _event_line_attachment_parse_job(
+        attachment_id: str,
+        *,
+        workspace_context: WorkspaceContext,
+    ) -> dict[str, object] | None:
+        rows = state.db.fetchall(
+            """
+            SELECT *
+            FROM knowledge_jobs
+            WHERE sandbox_id = ? AND job_type = 'event_line_attachment_parse'
+            ORDER BY created_at DESC
+            LIMIT 300
+            """,
+            (workspace_context.sandbox_id,),
+        )
+        for row in rows:
+            payload = from_json(str(row["payload_json"] or "{}"), {})
+            if isinstance(payload, dict) and str(payload.get("attachmentId") or "") == attachment_id:
+                return dict(row)
+        return None
+
+    def _prepare_local_event_line_attachment_document(
+        event_line_id: str,
+        attachment: dict,
+        *,
+        workspace_context: WorkspaceContext,
+    ) -> tuple[str, Path] | None:
+        attachment_id = str(attachment.get("id") or "").strip()
+        source_kind = str(attachment.get("sourceKind") or "event_line_attachment").strip()
+        line_row = _event_line_in_workspace(event_line_id, workspace_context)
+        client_id = str(line_row["primary_client_id"] or "").strip()
+        if not attachment_id or not client_id:
+            return None
+        require_client_in_workspace(client_id, workspace_context)
+
+        table = "event_line_attachments"
+        row = None
+        path_column = "local_path"
+        if source_kind == "task_attachment":
+            path_column = "path"
+            for candidate_table in ("task_attachments_cloud", "task_attachments"):
+                candidate = state.db.fetchone(
+                    f"SELECT * FROM {candidate_table} WHERE id = ? LIMIT 1",
+                    (attachment_id,),
+                )
+                if candidate and _attachment_row_matches_workspace(
+                    candidate_table,
+                    candidate,
+                    workspace_context,
+                ):
+                    table = candidate_table
+                    row = candidate
+                    break
+        else:
+            row = state.db.fetchone(
+                "SELECT * FROM event_line_attachments WHERE id = ? AND event_line_id = ? LIMIT 1",
+                (attachment_id, event_line_id),
+            )
+        if not row or str(row["event_line_id"] or "") != event_line_id:
+            return None
+        raw_path = str(row[path_column] or "").strip()
+        if not raw_path:
+            return None
+        source_path = Path(raw_path)
+        if not source_path.is_absolute():
+            source_path = Path(state.data_dir) / source_path
+        if not source_path.exists() or not source_path.is_file():
+            return None
+        document_id = str(row["document_id"] or "").strip()
+        if not document_id:
+            existing_doc = state.db.fetchone(
+                "SELECT id FROM documents WHERE client_id = ? AND path = ? LIMIT 1",
+                (client_id, str(source_path)),
+            )
+            document_id = str(existing_doc["id"]) if existing_doc else new_id("doc")
+            if not existing_doc:
+                title = str(attachment.get("title") or source_path.name or "事件线材料")
+                kind = str(attachment.get("kind") or source_path.suffix.lstrip(".") or "file")
+                folder_row = state.db.fetchone(
+                    "SELECT id FROM client_folders WHERE client_id = ? AND label = ?",
+                    (client_id, "项目与业务"),
+                )
+                state.db.execute(
+                    """
+                    INSERT INTO documents(
+                        id, client_id, folder_id, title, path, original_source_path,
+                        kind, source, excerpt, tags_json, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        document_id,
+                        client_id,
+                        str(folder_row["id"]) if folder_row else None,
+                        title,
+                        str(source_path),
+                        str(source_path),
+                        kind,
+                        source_kind,
+                        f"{title} 已登记为事件线材料，等待用户确认解析。",
+                        to_json([source_kind, kind]),
+                        str(attachment.get("createdAt") or now_iso()),
+                    ),
+                )
+            state.db.execute(
+                f"UPDATE {table} SET document_id = ? WHERE id = ?",
+                (document_id, attachment_id),
+            )
+        return document_id, source_path
+
+    def _enqueue_event_line_attachment_parse(
+        event_line_id: str,
+        attachment: dict,
+        *,
+        workspace_context: WorkspaceContext,
+        cloud_context: ScopedCloudContext | None,
+    ) -> dict[str, object]:
+        attachment_id = str(attachment.get("id") or "").strip()
+        source_kind = str(attachment.get("sourceKind") or "event_line_attachment").strip()
+        if not attachment_id or source_kind not in {"event_line_attachment", "task_attachment"}:
+            raise HTTPException(status_code=409, detail="该材料暂不支持解析")
+        active_job = _event_line_attachment_parse_job(
+            attachment_id,
+            workspace_context=workspace_context,
+        )
+        if active_job and str(active_job.get("status") or "") in {"queued", "running"}:
+            return {
+                "attachmentId": attachment_id,
+                "parseStatus": "parsing" if str(active_job.get("status")) == "running" else "queued",
+                "parseJobId": str(active_job.get("id") or ""),
+                "idempotentReplay": True,
+            }
+
+        prepared = _prepare_local_event_line_attachment_document(
+            event_line_id,
+            attachment,
+            workspace_context=workspace_context,
+        )
+        if prepared is None and cloud_context is not None:
+            document_id = _ensure_cloud_event_attachment_document(
+                event_line_id,
+                attachment,
+                workspace_context=workspace_context,
+                cloud_context=cloud_context,
+            )
+            if document_id:
+                prepared = _prepare_local_event_line_attachment_document(
+                    event_line_id,
+                    attachment,
+                    workspace_context=workspace_context,
+                )
+        if prepared is None:
+            raise HTTPException(status_code=409, detail="无法取得材料原文件，请重新上传后再解析")
+        document_id, source_path = prepared
+        line_row = _event_line_in_workspace(event_line_id, workspace_context)
+        client_id = str(line_row["primary_client_id"] or "").strip()
+        job = enqueue_knowledge_job(
+            client_id,
+            "event_line_attachment_parse",
+            {
+                "eventLineId": event_line_id,
+                "attachmentId": attachment_id,
+                "documentId": document_id,
+                "sourcePath": str(source_path),
+                "sourceKind": source_kind,
+                "title": str(attachment.get("title") or source_path.name or "事件线材料"),
+                "kind": str(attachment.get("kind") or source_path.suffix.lstrip(".") or "file"),
+                "createdAt": str(attachment.get("createdAt") or now_iso()),
+            },
+            total_items=1,
+        )
+        return {
+            "attachmentId": attachment_id,
+            "parseStatus": "queued",
+            "parseJobId": job.id,
+            "idempotentReplay": False,
+        }
+
+    @app.post("/api/v1/event-lines/{event_line_id}/attachments/{attachment_id}/confirm-parse")
+    def confirm_event_line_attachment_parse(event_line_id: str, attachment_id: str) -> dict[str, object]:
+        workspace_context = _active_workspace_context_snapshot()
+        line_row = _event_line_in_workspace(event_line_id, workspace_context)
+        _require_event_line_access(line_row, workspace_context, "contribute")
+        local_event_line_id = str(line_row["id"])
+        cloud_event_line_id = str(line_row["cloud_id"] or line_row["id"])
+        cloud_context = _scoped_cloud_context_from_workspace(workspace_context)
+        attachment: dict | None = None
+        if cloud_context is not None:
+            cloud_snapshot = scoped_cloud_request(
+                cloud_context,
+                "GET",
+                f"/api/v1/event-lines/{cloud_event_line_id}/report-snapshot",
+                timeout=12.0,
+            )
+            cloud_attachments = cloud_snapshot.get("attachments", []) if isinstance(cloud_snapshot, dict) else []
+            attachment = next(
+                (
+                    dict(item)
+                    for item in cloud_attachments
+                    if isinstance(item, dict) and str(item.get("id") or "") == attachment_id
+                ),
+                None,
+            )
+            if attachment is None:
+                raise HTTPException(status_code=404, detail="当前事件线中未找到该材料")
+            source_kind = str(attachment.get("sourceKind") or "event_line_attachment")
+            authorize_path = (
+                f"/api/v1/event-lines/{cloud_event_line_id}/task-attachments/{attachment_id}/confirm-parse"
+                if source_kind == "task_attachment"
+                else f"/api/v1/event-lines/{cloud_event_line_id}/attachments/{attachment_id}/confirm-parse"
+            )
+            cloud_payload = scoped_cloud_request(
+                cloud_context,
+                "POST",
+                authorize_path,
+                json_body={},
+                timeout=12.0,
+            )
+            if isinstance(cloud_payload, dict):
+                attachment = {**attachment, **cloud_payload}
+        if attachment is None:
+            snapshot = _build_local_event_line_report_snapshot(
+                local_event_line_id,
+                workspace_context=workspace_context,
+            )
+            attachment = next(
+                (
+                    dict(item)
+                    for item in snapshot.get("attachments", [])
+                    if isinstance(item, dict) and str(item.get("id") or "") == attachment_id
+                ),
+                None,
+            )
+        if attachment is None:
+            raise HTTPException(status_code=404, detail="当前事件线中未找到该材料")
+        return _enqueue_event_line_attachment_parse(
+            local_event_line_id,
+            attachment,
+            workspace_context=workspace_context,
+            cloud_context=cloud_context,
+        )
 
     def _enrich_report_snapshot_with_local_parse(
         payload: dict,
@@ -47901,13 +48448,6 @@ def create_app(
                     str(attachment.get("id") or "").strip(),
                     workspace_context=workspace_context,
                 )
-            if not document_id and str(attachment.get("sourceKind") or "") == "event_line_attachment":
-                document_id = _ensure_cloud_event_attachment_document(
-                    event_line_id,
-                    attachment,
-                    workspace_context=workspace_context,
-                    cloud_context=cloud_context,
-                ) or ""
             parse_info = _local_report_document_parse_info(
                 document_id,
                 workspace_context=workspace_context,
@@ -47922,10 +48462,25 @@ def create_app(
                     attachment["parsedPreview"] = parsed_preview
             else:
                 attachment.setdefault("documentId", None)
-                attachment.setdefault("parseStatus", "missing_document")
+                attachment.setdefault("parseStatus", "uploaded")
                 attachment.setdefault("parsedPreview", "")
                 attachment.setdefault("chunkCount", 0)
                 attachment.setdefault("sectionCount", 0)
+            parse_job = _event_line_attachment_parse_job(
+                str(attachment.get("id") or "").strip(),
+                workspace_context=workspace_context,
+            )
+            if parse_job:
+                parse_job_status = str(parse_job.get("status") or "")
+                attachment["parseJobStatus"] = parse_job_status
+                attachment["parseJobId"] = str(parse_job.get("id") or "")
+                if parse_job_status == "queued":
+                    attachment["parseStatus"] = "queued"
+                elif parse_job_status == "running":
+                    attachment["parseStatus"] = "parsing"
+                elif parse_job_status == "failed":
+                    attachment["parseStatus"] = "failed"
+                    attachment["parseError"] = str(parse_job.get("last_error") or "解析失败")
             attachment.setdefault("fileName", str(attachment.get("title") or "附件"))
             attachment.setdefault("downloadUrl", f"/api/public/task-attachments/{str(attachment.get('id') or '').strip()}")
             attachment.setdefault("openUrl", attachment.get("downloadUrl"))
@@ -47971,6 +48526,231 @@ def create_app(
             f"/api/v1/event-lines/{cloud_event_line_id}/timeline-narrative/regenerate",
             json_body=payload or {},
             timeout=240.0,
+        )
+
+    def _event_line_ai_ready_or_503() -> None:
+        health = state.ai.get_health()
+        if health.provider == "mock" or not health.ready:
+            raise HTTPException(status_code=503, detail="当前组织 AI 配置未就绪，请同步后重试")
+
+    @app.post(
+        "/api/v1/event-lines/{event_line_id}/goal-polish",
+        response_model=EventLineDraftRecord,
+    )
+    def polish_event_line_goal(
+        event_line_id: str,
+        payload: EventLineGoalPolishPayload,
+    ) -> EventLineDraftRecord:
+        workspace_context = _active_workspace_context_snapshot()
+        _event_line_in_workspace(event_line_id, workspace_context)
+        original = payload.text.strip()
+        if not original:
+            raise HTTPException(status_code=400, detail="请先写下项目目标")
+        _event_line_ai_ready_or_503()
+        try:
+            draft = state.ai.generate_lightweight_text_response(
+                original,
+                (
+                    "只润色用户已经表达的项目目标。不得增加新目标、数字、时间、人员、"
+                    "承诺或成果指标；不得把建议写成事实。保留原意，只输出可编辑文案。"
+                ),
+                timeout_seconds=15.0,
+                max_tokens=360,
+            ).strip()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"AI 润色失败：{exc}") from exc
+        if not draft:
+            raise HTTPException(status_code=502, detail="AI 未返回有效的目标草稿")
+        return EventLineDraftRecord(draft=draft)
+
+    @app.post(
+        "/api/v1/event-lines/{event_line_id}/background-draft",
+        response_model=EventLineDraftRecord,
+    )
+    def draft_event_line_background(
+        event_line_id: str,
+        payload: EventLineBackgroundDraftPayload,
+    ) -> EventLineDraftRecord:
+        workspace_context = _active_workspace_context_snapshot()
+        row = _event_line_in_workspace(event_line_id, workspace_context)
+        snapshot = get_event_line_report_snapshot(str(row["id"]))
+        event_line = snapshot.get("eventLine") if isinstance(snapshot.get("eventLine"), dict) else {}
+        user_background = payload.instruction.strip()
+        goal = str(event_line.get("intent") or "").strip()
+        if not user_background and not goal:
+            raise HTTPException(status_code=409, detail="请先简单写几句背景，或先补充目标")
+        _event_line_ai_ready_or_503()
+        prompt = json.dumps(
+            {
+                "eventLineName": str(event_line.get("name") or "")[:160],
+                "projectName": str(event_line.get("primaryClientName") or "")[:160],
+                "goal": goal[:800],
+                "userBackground": user_background[:1200],
+            },
+            ensure_ascii=False,
+        )
+        try:
+            raw = state.ai.generate_lightweight_text_response(
+                prompt,
+                (
+                    "依据用户写下的背景、目标、事件线名称和项目名称，简要润色项目背景："
+                    "说明为什么做、回应什么现实问题，以及已知意义和约束。不得分析附件，"
+                    "不得新增事实、数字、人物、成果、机遇或挑战；不要输出缺口、建议或待办。"
+                    "输出1至2个短段落、约80至180字，只返回正文。"
+                ),
+                timeout_seconds=12.0,
+                max_tokens=260,
+            ).strip()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"AI 背景草稿生成失败：{exc}") from exc
+        if not raw:
+            raise HTTPException(status_code=502, detail="AI 未返回有效的背景草稿")
+        return EventLineDraftRecord(draft=raw)
+
+    readiness_ai_guard = threading.BoundedSemaphore(value=1)
+
+    @app.post(
+        "/api/v1/event-lines/{event_line_id}/readiness-analysis",
+        response_model=EventLineReadinessAnalysisRecord,
+    )
+    def analyze_event_line_readiness(event_line_id: str) -> EventLineReadinessAnalysisRecord:
+        workspace_context = _active_workspace_context_snapshot()
+        _event_line_in_workspace(event_line_id, workspace_context)
+        snapshot = get_event_line_report_snapshot(event_line_id)
+        event_line = snapshot.get("eventLine") if isinstance(snapshot.get("eventLine"), dict) else {}
+        tasks = snapshot.get("tasks") if isinstance(snapshot.get("tasks"), list) else []
+        activities = snapshot.get("activities") if isinstance(snapshot.get("activities"), list) else []
+        attachments = snapshot.get("attachments") if isinstance(snapshot.get("attachments"), list) else []
+        deterministic_missing = [
+            str(item).strip()
+            for item in event_line.get("completenessMissingSlots", [])
+            if str(item).strip()
+        ] if isinstance(event_line.get("completenessMissingSlots"), list) else []
+        milestone_ids = {
+            str(activity.get("sourceId") or "")
+            for activity in activities
+            if isinstance(activity, dict)
+            and str(activity.get("sourceType") or "") == "task_activity"
+            and bool(
+                activity.get("isKey")
+                or (
+                    (activity.get("metadata") or {}).get("isKey")
+                    if isinstance(activity.get("metadata"), dict)
+                    else False
+                )
+            )
+        }
+        milestone_tasks = [
+            task for task in tasks
+            if isinstance(task, dict) and str(task.get("id") or "") in milestone_ids
+        ]
+
+        def fallback() -> EventLineReadinessAnalysisRecord:
+            findings = [
+                EventLineReadinessFindingRecord(
+                    title=item[:8] or "待补内容",
+                    reason=f"当前仍缺少{item}"[:80],
+                    suggestion=f"补充与{item}直接相关的记录或材料"[:80],
+                )
+                for item in deterministic_missing[:4]
+            ]
+            if not milestone_tasks and len(findings) < 4:
+                findings.append(EventLineReadinessFindingRecord(
+                    title="关键节点",
+                    reason="尚未确定人工里程碑",
+                    suggestion="从关联任务中标记关键节点",
+                ))
+            if not attachments and len(findings) < 4:
+                findings.append(EventLineReadinessFindingRecord(
+                    title="证据材料",
+                    reason="当前没有报告材料",
+                    suggestion="为关键节点补会议或成果材料",
+                ))
+            return EventLineReadinessAnalysisRecord(
+                summary="先补关键内容，再生成正式主线和报告。" if findings else "基础要素已具备。",
+                findings=findings,
+                deterministicMissingItems=deterministic_missing,
+                analyzedAt=now_iso(),
+            )
+
+        _event_line_ai_ready_or_503()
+        if not readiness_ai_guard.acquire(blocking=False):
+            return fallback()
+        result: dict[str, object] = {}
+        done = threading.Event()
+
+        def run_analysis() -> None:
+            try:
+                compact_input = {
+                    "eventLine": {
+                        "name": str(event_line.get("name") or ""),
+                        "goal": str(event_line.get("intent") or "")[:400],
+                        "background": str(event_line.get("summary") or "")[:500],
+                        "missing": deterministic_missing,
+                    },
+                    "milestones": [
+                        str(task.get("title") or "")[:100]
+                        for task in milestone_tasks[:5]
+                    ],
+                    "attachments": [
+                        {
+                            "name": str(item.get("fileName") or item.get("title") or "")[:100],
+                            "status": str(item.get("parseStatus") or ""),
+                        }
+                        for item in attachments[:6]
+                        if isinstance(item, dict)
+                    ],
+                }
+                result["raw"] = state.ai.generate_lightweight_text_response(
+                    json.dumps(compact_input, ensure_ascii=False),
+                    (
+                        "快速判断项目报告最值得优先补的1至4项。只依据输入，不得编造。"
+                        "title用2至8字关键词，reason和suggestion各不超过24字。"
+                        '只返回JSON：{"summary":"一句总评","findings":'
+                        '[{"title":"关键词","reason":"原因","suggestion":"下一步"}]}'
+                    ),
+                    timeout_seconds=8.0,
+                    max_tokens=220,
+                ).strip()
+            except Exception as exc:
+                result["error"] = exc
+            finally:
+                readiness_ai_guard.release()
+                done.set()
+
+        Thread(
+            target=run_analysis,
+            name=f"event-line-readiness-{event_line_id}",
+            daemon=True,
+        ).start()
+        if not done.wait(timeout=6.5) or result.get("error"):
+            return fallback()
+        try:
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(result.get("raw") or ""))
+            parsed = json.loads(cleaned)
+        except (TypeError, ValueError):
+            return fallback()
+        if not isinstance(parsed, dict):
+            return fallback()
+        findings: list[EventLineReadinessFindingRecord] = []
+        raw_findings = parsed.get("findings") if isinstance(parsed.get("findings"), list) else []
+        for item in raw_findings[:4]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            reason = str(item.get("reason") or "").strip()
+            suggestion = str(item.get("suggestion") or "").strip()
+            if title and (reason or suggestion):
+                findings.append(EventLineReadinessFindingRecord(
+                    title=title[:24],
+                    reason=reason[:80],
+                    suggestion=suggestion[:80],
+                ))
+        return EventLineReadinessAnalysisRecord(
+            summary=str(parsed.get("summary") or "已完成快速分析")[:100],
+            findings=findings or fallback().findings,
+            deterministicMissingItems=deterministic_missing,
+            analyzedAt=now_iso(),
         )
 
     @app.get(
@@ -48191,6 +48971,27 @@ def create_app(
                     )
                 if not isinstance(payload, dict):
                     raise HTTPException(status_code=502, detail="Invalid report snapshot payload")
+                cloud_line = payload.get("eventLine")
+                if isinstance(cloud_line, dict):
+                    _upsert_cloud_event_line_shadow_local(
+                        cloud_line,
+                        target_sandbox_id=workspace_context.sandbox_id,
+                        local_id=local_event_line_id,
+                    )
+                cloud_tasks = payload.get("tasks")
+                if isinstance(cloud_tasks, list):
+                    for cloud_task in cloud_tasks:
+                        if not isinstance(cloud_task, dict):
+                            continue
+                        task_payload = dict(cloud_task)
+                        if str(task_payload.get("eventLineId") or "") == cloud_event_line_id:
+                            task_payload["eventLineId"] = local_event_line_id
+                        _upsert_cloud_task_shadow_local(
+                            task_payload,
+                            target_sandbox_id=workspace_context.sandbox_id,
+                            preserve_local_done_guard=True,
+                            hydrate_event_line=False,
+                        )
                 return _enrich_report_snapshot_with_local_parse(
                     payload,
                     local_event_line_id,
@@ -48212,996 +49013,10 @@ def create_app(
 
     @app.post("/api/v1/event-lines/{event_line_id}/export-word")
     def export_event_line_word(event_line_id: str, draft: dict = Body(...)) -> dict:
-        from docx.shared import Pt, Cm, Inches, RGBColor
-        from docx.enum.text import WD_ALIGN_PARAGRAPH
-        from docx.oxml.ns import qn
-
-        workspace_context = _active_workspace_context_snapshot()
-        guarded_event_line = _event_line_in_workspace(event_line_id, workspace_context)
-        event_line_id = str(guarded_event_line["id"])
-        for list_field in (
-            "participantNames",
-            "activities",
-            "attachments",
-            "tasks",
-            "timelineNodes",
-            "expandedAttachmentIds",
-            "docsExpandedActivityIds",
-            "imagesExpandedActivityIds",
-        ):
-            value = draft.get(list_field, [])
-            if value is not None and not isinstance(value, list):
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"{list_field} must be an array",
-                )
-        canonical_export_input = json.dumps(
-            {
-                "eventLineId": event_line_id,
-                "eventLineVersion": str(guarded_event_line["updated_at"] or ""),
-                "draft": {**draft, "eventLineName": str(guarded_event_line["name"] or "")},
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        if len(canonical_export_input) > 16 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="事件线汇报内容过大，无法导出")
-        input_sha256 = hashlib.sha256(canonical_export_input).hexdigest()
-        doc = WordDocument()
-
-        event_line_kind_labels = {
-            "project_line": "项目线",
-            "issue_line": "议题线",
-            "coordination_line": "协同线",
-            "case_line": "案例线",
-            "custom": "事件线",
-        }
-        event_line_status_labels = {
-            "active": "推进中",
-            "blocked": "存在阻点",
-            "paused": "暂缓中",
-            "done": "已完成",
-            "archived": "已归档",
-        }
-
-        def _clean_text(value: object | None) -> str:
-            return " ".join(str(value or "").split()).strip()
-
-        def _truncate_text(value: object | None, limit: int) -> str:
-            normalized = _clean_text(value)
-            if not normalized:
-                return ""
-            if len(normalized) <= limit:
-                return normalized
-            return f"{normalized[: max(0, limit - 1)].rstrip()}…"
-
-        def _format_doc_date(value: object | None) -> str:
-            normalized = _clean_text(value)
-            if not normalized:
-                return "待补充"
-            return normalized[:10].replace("-", ".")
-
-        def _activity_title(activity: dict) -> str:
-            return _clean_text(activity.get("editedTitle") or activity.get("title") or "未命名活动")
-
-        def _activity_summary(activity: dict) -> str:
-            return _clean_text(activity.get("editedSummary") or activity.get("summary") or "")
-
-        def _is_key(activity: dict) -> bool:
-            if activity.get("isKey") is not None:
-                return bool(activity["isKey"])
-            source_type = str(activity.get("sourceType", ""))
-            if source_type in ("manual_note", "attachment"):
-                return True
-            metadata = activity.get("metadata") or {}
-            if source_type == "task_activity" and isinstance(metadata, dict) and metadata.get("eventType") == "created":
-                return True
-            return False
-
-        def _is_bootstrap_activity(activity: dict) -> bool:
-            source_type = str(activity.get("sourceType", ""))
-            metadata = activity.get("metadata") or {}
-            event_type = str(metadata.get("eventType", "")).lower() if isinstance(metadata, dict) else ""
-            if source_type == "task_activity" and event_type == "created":
-                return True
-            if event_type in {"event_line_created", "line_created"}:
-                return True
-            text = f"{_activity_title(activity)} {_activity_summary(activity)}".lower()
-            return "创建事件线" in text or "created event line" in text
-
-        def _attachment_family_label(att: dict) -> str:
-            mime = str(att.get("mimeType") or att.get("mime_type") or "")
-            title = str(att.get("title") or "")
-            lower_title = title.lower()
-            if mime.startswith("image/") or lower_title.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")):
-                return "图像证据"
-            if lower_title.endswith(".pdf"):
-                return "PDF 资料"
-            if lower_title.endswith((".doc", ".docx")):
-                return "Word 文档"
-            if lower_title.endswith((".xls", ".xlsx")):
-                return "表格资料"
-            if lower_title.endswith((".ppt", ".pptx")):
-                return "汇报材料"
-            return "补充资料"
-
-        def _dedupe_texts(items: list[str]) -> list[str]:
-            seen: set[str] = set()
-            results: list[str] = []
-            for item in items:
-                normalized = _clean_text(item)
-                if not normalized or normalized in seen:
-                    continue
-                seen.add(normalized)
-                results.append(normalized)
-            return results
-
-        def _build_core_judgment(
-            blocker_text: str,
-            decision_text: str,
-            next_step_text: str,
-            latest_signals: list[str],
-        ) -> str:
-            if decision_text and next_step_text:
-                return f"已形成“{_truncate_text(decision_text, 28)}”，当前要把“{_truncate_text(next_step_text, 28)}”继续推进到明确结果。"
-            if blocker_text and next_step_text:
-                return f"当前卡点是“{_truncate_text(blocker_text, 28)}”，需要围绕“{_truncate_text(next_step_text, 28)}”继续收束责任人与时间点。"
-            if decision_text:
-                return f"最近已经形成“{_truncate_text(decision_text, 34)}”，下一步重点是确认这个判断是否真正带动了后续推进。"
-            if next_step_text:
-                return f"当前最需要盯住的是“{_truncate_text(next_step_text, 34)}”，确保这一步不再停留在口头判断。"
-            if len(latest_signals) >= 2:
-                return f"最近的关键推进集中在“{_truncate_text(latest_signals[0], 26)}”和“{_truncate_text(latest_signals[1], 26)}”。"
-            if len(latest_signals) == 1:
-                return f"目前最值得关注的进展是“{_truncate_text(latest_signals[0], 40)}”。"
-            return "当前资料不足，建议先补活动记录、阶段判断或附件材料，再生成对外汇报。"
-
-        # ── Page setup ──
-        section = doc.sections[0]
-        section.page_width = Cm(21)
-        section.page_height = Cm(29.7)
-        section.top_margin = Cm(2.5)
-        section.bottom_margin = Cm(2)
-        section.left_margin = Cm(2.5)
-        section.right_margin = Cm(2.5)
-
-        # The report title is authority-owned. Editable report prose may come
-        # from the draft, but a caller cannot relabel another stable event-line
-        # identity by changing the request body.
-        event_line_name = str(guarded_event_line["name"] or "事件线汇报")
-        summary = str(draft.get("summary", ""))
-        participants = draft.get("participantNames", [])
-        snapshot_at = str(draft.get("snapshotAt", now_iso()))
-
-        # ── Gather cover data ──
-        el_row = guarded_event_line
-        client_name = ""
-        owner_name = ""
-        stage = ""
-        created_at = ""
-        event_line_status = "archived"
-        event_line_kind = "custom"
-        event_line_intent = ""
-        event_line_summary = ""
-        current_blocker = ""
-        recent_decision = ""
-        next_step = ""
-        if el_row:
-            client_name = str(el_row["primary_client_name"] or "")
-            owner_name = str(el_row["owner_name"] or "")
-            stage = str(el_row["stage"] or "")
-            created_at = str(el_row["created_at"] or "")[:10]
-            event_line_status = str(el_row["status"] or "archived")
-            event_line_kind = str(el_row["kind"] or "custom")
-            event_line_intent = str(el_row["intent"] or "")
-            event_line_summary = str(el_row["summary"] or "")
-            current_blocker = str(el_row["current_blocker"] or "")
-            recent_decision = str(el_row["recent_decision"] or "")
-            next_step = str(el_row["next_step"] or "")
-
-        activities = draft.get("activities", [])
-        visible_activities = [a for a in activities if not a.get("hidden")]
-        attachments: list[dict] = []
-        authorized_attachment_refs: dict[str, _ScopedAttachmentRef] = {}
-        for attachment in draft.get("attachments", []):
-            if not isinstance(attachment, dict):
-                raise HTTPException(status_code=404, detail="Attachment not found")
-            attachment_id = str(attachment.get("id") or "").strip()
-            attachment_scope = _require_attachment_in_workspace(
-                attachment_id,
-                workspace_context,
-            )
-            if attachment_scope.event_line_id != event_line_id:
-                raise HTTPException(status_code=404, detail="Attachment not found")
-            authorized_attachment_refs[attachment_id] = attachment_scope
-            attachments.append(attachment)
-        tasks = draft.get("tasks", [])
-        timeline_nodes = [item for item in draft.get("timelineNodes", []) if isinstance(item, dict)]
-        if not timeline_nodes:
-            try:
-                snapshot_payload = get_event_line_report_snapshot(event_line_id)
-                if isinstance(snapshot_payload, dict):
-                    timeline_nodes = [
-                        item
-                        for item in snapshot_payload.get("timelineNodes", [])
-                        if isinstance(item, dict)
-                    ]
-            except Exception as exc:
-                logger.warning("event line export timeline fallback failed: %s", exc)
-
-        sorted_visible_activities = sorted(visible_activities, key=lambda item: str(item.get("happenedAt", "")))
-        meaningful_activities = [item for item in sorted_visible_activities if not _is_bootstrap_activity(item)]
-        key_activities = [item for item in meaningful_activities if _is_key(item)]
-        milestone_source = key_activities or meaningful_activities
-        latest_milestone = milestone_source[-1] if milestone_source else None
-        latest_milestone_signal = (_activity_summary(latest_milestone) or _activity_title(latest_milestone)) if latest_milestone else ""
-        latest_signals = [
-            (_activity_summary(item) or _activity_title(item))
-            for item in reversed(milestone_source[-2:])
-        ]
-        kind_label = event_line_kind_labels.get(event_line_kind, "事件线")
-        status_label = event_line_status_labels.get(event_line_status, event_line_status or "已归档")
-        report_subtitle = f"{client_name} · {kind_label}汇报" if _clean_text(client_name) else f"{kind_label}汇报"
-        task_count = len(tasks)
-        attachment_count = len(attachments)
-        has_narrative_evidence = any(
-            len(_clean_text(value)) >= 6
-            for value in [
-                event_line_intent,
-                summary,
-                event_line_summary,
-                current_blocker,
-                recent_decision,
-                next_step,
-            ]
+        raise HTTPException(
+            status_code=410,
+            detail="请先在“报告骨架”生成正文并保存，再到“项目报告”下载。",
         )
-        has_renderable_content = (
-            len(timeline_nodes) > 0
-            or len(meaningful_activities) >= 2
-            or (len(meaningful_activities) >= 1 and (attachment_count > 0 or task_count > 0))
-            or has_narrative_evidence
-            or attachment_count > 0
-            or task_count >= 2
-        )
-        event_line_name = _clean_text(event_line_name or (str(el_row["name"]) if el_row else "")) or "事件线汇报"
-        summary_fallback = "当前资料不足，暂无法生成模拟汇报。请先补充活动说明、阶段判断或附件材料。"
-        summary_source = (
-            _clean_text(event_line_intent)
-            or _clean_text(summary)
-            or _clean_text(event_line_summary)
-            or (latest_milestone_signal if has_renderable_content else "")
-        )
-        summary = _truncate_text(
-            summary_source or summary_fallback,
-            180,
-        ) or summary_fallback
-        core_judgment = _build_core_judgment(
-            _clean_text(current_blocker),
-            _clean_text(recent_decision),
-            _clean_text(next_step),
-            latest_signals,
-        )
-        core_judgment_note = " · ".join(_dedupe_texts([
-            f"最近决策：{_truncate_text(recent_decision, 28)}" if _clean_text(recent_decision) else "",
-            f"当前阻点：{_truncate_text(current_blocker, 28)}" if _clean_text(current_blocker) else "",
-            f"下一步：{_truncate_text(next_step, 28)}" if _clean_text(next_step) else "",
-            f"最近关键活动 {len(milestone_source)} 条" if milestone_source else "",
-        ])[:2]) or "当前仅能基于已有快照生成基础判断，建议继续补充活动说明与附件。"
-        completed_task_count = sum(1 for task in tasks if str(task.get("status", "")) == "done")
-        pending_task_count = sum(1 for task in tasks if str(task.get("status", "")) not in {"done", "rejected"})
-
-        family_counts: dict[str, int] = {}
-        for attachment in attachments:
-            family = _attachment_family_label(attachment)
-            family_counts[family] = family_counts.get(family, 0) + 1
-        family_entries = sorted(family_counts.items(), key=lambda item: (-item[1], item[0]))
-        family_summary = "、".join([f"{label}{count}份" for label, count in family_entries[:3]]) if family_entries else "暂无附件材料"
-
-        # Count by source type
-        source_counts: dict[str, int] = {}
-        for a in visible_activities:
-            st = str(a.get("sourceType", ""))
-            source_counts[st] = source_counts.get(st, 0) + 1
-
-        source_labels_cn = {
-            "task_activity": "任务动态",
-            "meeting": "会议纪要",
-            "support_request": "支持请求",
-            "review": "复核审批",
-            "attachment": "文档附件",
-            "manual_note": "工作备注",
-        }
-        category_parts = [f"{source_labels_cn.get(k, k)} {v}" for k, v in source_counts.items() if v > 0]
-
-        export_date = snapshot_at[:10]
-        start_date = str(sorted_visible_activities[0].get("happenedAt", ""))[:10] if sorted_visible_activities else (created_at or export_date)
-        end_date = str(sorted_visible_activities[-1].get("happenedAt", ""))[:10] if sorted_visible_activities else export_date
-        review_window = f"{_format_doc_date(start_date)} - {_format_doc_date(end_date)}"
-        stage_badge = " · ".join([part for part in [_clean_text(stage), status_label] if part]) or kind_label
-        content_scale_value = f"节点 {len(timeline_nodes)} / 活动 {len(sorted_visible_activities)}" if timeline_nodes else f"关键 {len(milestone_source)} / 活动 {len(sorted_visible_activities)}"
-        content_scale_note = f"附件 {attachment_count} · 任务 {task_count}"
-        org_model_profile = _load_org_model_profile_safe()
-        organization_label = ""
-        if org_model_profile:
-            organization_label = _clean_text(org_model_profile.organization.name)
-        if not organization_label:
-            organization_label = _clean_text(client_name) or "当前组织"
-
-        # Days span
-        try:
-            from datetime import datetime as _dt
-            d1 = _dt.fromisoformat(start_date)
-            d2 = _dt.fromisoformat(end_date)
-            days_span = max((d2 - d1).days, 1)
-        except Exception:
-            days_span = 0
-
-        brand_color = RGBColor(0x5B, 0x7B, 0xFE)
-        dark_color = RGBColor(0x1A, 0x1A, 0x1A)
-        mid_gray = RGBColor(0x6B, 0x72, 0x80)
-        light_gray = RGBColor(0x9C, 0xA3, 0xAF)
-
-        # ══════════════════════════════════════════════
-        #  COVER PAGE
-        # ══════════════════════════════════════════════
-
-        # ── Top line: 组织名 · 事件线汇报 ──
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        run = p.add_run(organization_label)
-        run.font.size = Pt(11)
-        run.font.color.rgb = brand_color
-        run.font.bold = True
-        run = p.add_run("  ·  事件线汇报")
-        run.font.size = Pt(11)
-        run.font.color.rgb = light_gray
-
-        # ── Brand color thin line ──
-        p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(4)
-        p.paragraph_format.space_after = Pt(0)
-        pPr = p._p.get_or_add_pPr()
-        pBdr = pPr.makeelement(qn("w:pBdr"), {})
-        bottom = pBdr.makeelement(qn("w:bottom"), {
-            qn("w:val"): "single",
-            qn("w:sz"): "4",
-            qn("w:space"): "1",
-            qn("w:color"): "5B7BFE",
-        })
-        pBdr.append(bottom)
-        pPr.append(pBdr)
-
-        # ── Spacer ──
-        for _ in range(3):
-            sp = doc.add_paragraph()
-            sp.paragraph_format.space_before = Pt(0)
-            sp.paragraph_format.space_after = Pt(0)
-            sp.add_run(" ").font.size = Pt(6)
-
-        # ── Subtitle ──
-        if report_subtitle:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            p.paragraph_format.space_after = Pt(4)
-            run = p.add_run(report_subtitle)
-            run.font.size = Pt(12)
-            run.font.color.rgb = mid_gray
-
-        # ── Main title ──
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        p.paragraph_format.space_before = Pt(4)
-        p.paragraph_format.space_after = Pt(8)
-        run = p.add_run(event_line_name)
-        run.font.size = Pt(36)
-        run.font.bold = True
-        run.font.color.rgb = dark_color
-
-        # ── Stage badge ──
-        if stage_badge:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            p.paragraph_format.space_after = Pt(12)
-            run = p.add_run(f"  {stage_badge}  ")
-            run.font.size = Pt(10)
-            run.font.bold = True
-            run.font.color.rgb = brand_color
-            # Use shading as badge background
-            shd = run._r.get_or_add_rPr().makeelement(qn("w:shd"), {
-                qn("w:val"): "clear",
-                qn("w:color"): "auto",
-                qn("w:fill"): "E8EEFF",
-            })
-            run._r.get_or_add_rPr().append(shd)
-
-        # ── Summary (max 3 lines) ──
-        if summary:
-            lines = summary.strip().split("\n")[:3]
-            display_summary = "\n".join(lines)
-            if len(summary.strip().split("\n")) > 3:
-                display_summary += "……"
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            p.paragraph_format.space_after = Pt(20)
-            run = p.add_run(display_summary[:200])
-            run.font.size = Pt(12)
-            run.font.color.rgb = mid_gray
-
-        # ── Current judgment ──
-        if core_judgment:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            p.paragraph_format.space_after = Pt(6)
-            run = p.add_run(core_judgment)
-            run.font.size = Pt(20)
-            run.font.bold = True
-            run.font.color.rgb = dark_color
-
-        if core_judgment_note:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            p.paragraph_format.space_after = Pt(14)
-            run = p.add_run(core_judgment_note[:180])
-            run.font.size = Pt(10)
-            run.font.color.rgb = light_gray
-
-        # ── Spacer before stats ──
-        for _ in range(2):
-            sp = doc.add_paragraph()
-            sp.paragraph_format.space_before = Pt(0)
-            sp.paragraph_format.space_after = Pt(0)
-            sp.add_run(" ").font.size = Pt(6)
-
-        # ── Thin line before stats ──
-        p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(0)
-        p.paragraph_format.space_after = Pt(12)
-        pPr = p._p.get_or_add_pPr()
-        pBdr = pPr.makeelement(qn("w:pBdr"), {})
-        top_line = pBdr.makeelement(qn("w:top"), {
-            qn("w:val"): "single",
-            qn("w:sz"): "4",
-            qn("w:space"): "1",
-            qn("w:color"): "5B7BFE",
-        })
-        pBdr.append(top_line)
-        pPr.append(pBdr)
-
-        # ── Stats row — 3 columns table ──
-        stat_items = [
-            ("汇报类型", "事件线汇报", f"{kind_label} · {status_label}"),
-            ("时间范围", review_window, f"快照日期 {_format_doc_date(snapshot_at)}"),
-            ("内容规模", content_scale_value, content_scale_note),
-        ]
-        stats_table = doc.add_table(rows=3, cols=3)
-        stats_table.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        for i, (label, value, note) in enumerate(stat_items):
-            cell = stats_table.cell(0, i)
-            cell.text = ""
-            p = cell.paragraphs[0]
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run = p.add_run(label)
-            run.font.size = Pt(9)
-            run.font.bold = True
-            run.font.color.rgb = light_gray
-
-            cell = stats_table.cell(1, i)
-            cell.text = ""
-            p = cell.paragraphs[0]
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run = p.add_run(value)
-            run.font.size = Pt(18)
-            run.font.bold = True
-            run.font.color.rgb = dark_color
-
-            cell = stats_table.cell(2, i)
-            cell.text = ""
-            p = cell.paragraphs[0]
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run = p.add_run(note)
-            run.font.size = Pt(9)
-            run.font.color.rgb = light_gray
-        # Style: remove borders, add light background
-        for row in stats_table.rows:
-            for cell in row.cells:
-                tc = cell._tc
-                tcPr = tc.get_or_add_tcPr()
-                # Light blue background
-                shd = tcPr.makeelement(qn("w:shd"), {
-                    qn("w:val"): "clear",
-                    qn("w:color"): "auto",
-                    qn("w:fill"): "F0F3FF",
-                })
-                tcPr.append(shd)
-                # Remove borders
-                tcBorders = tcPr.makeelement(qn("w:tcBorders"), {})
-                for edge in ("top", "left", "bottom", "right"):
-                    border = tcBorders.makeelement(qn(f"w:{edge}"), {
-                        qn("w:val"): "none", qn("w:sz"): "0", qn("w:space"): "0", qn("w:color"): "auto",
-                    })
-                    tcBorders.append(border)
-                tcPr.append(tcBorders)
-
-        # ── Category breakdown ──
-        if category_parts:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.space_before = Pt(8)
-            run = p.add_run(" · ".join(category_parts))
-            run.font.size = Pt(9)
-            run.font.color.rgb = light_gray
-
-        # ── Spacer before bottom ──
-        for _ in range(4):
-            sp = doc.add_paragraph()
-            sp.paragraph_format.space_before = Pt(0)
-            sp.paragraph_format.space_after = Pt(0)
-            sp.add_run(" ").font.size = Pt(6)
-
-        # ── Bottom info bar ──
-        bottom_parts = []
-        if owner_name:
-            bottom_parts.append(f"负责人：{owner_name}")
-        bottom_parts.append(f"时间范围：{review_window}")
-        bottom_parts.append(f"导出日期：{_format_doc_date(export_date)}")
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p.paragraph_format.space_after = Pt(16)
-        run = p.add_run("  |  ".join(bottom_parts))
-        run.font.size = Pt(9)
-        run.font.color.rgb = light_gray
-
-        # ── Bottom brand ──
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run(f"— {organization_label} —")
-        run.font.size = Pt(10)
-        run.font.color.rgb = brand_color
-        run.font.bold = True
-
-        # ── Page break after cover ──
-        doc.add_page_break()
-
-        # ══════════════════════════════════════════════
-        #  CONTENT PAGES — mirrors the preview exactly
-        # ══════════════════════════════════════════════
-
-        from io import BytesIO as _BytesIO
-
-        source_labels_word = {
-            "task_activity": "任务",
-            "meeting": "会议",
-            "support_request": "支持请求",
-            "review": "复核",
-            "attachment": "附件",
-            "manual_note": "备注",
-        }
-
-        def _file_type_label(filename: str) -> str:
-            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-            return {"doc": "Word", "docx": "Word", "xls": "Excel", "xlsx": "Excel",
-                    "ppt": "PPT", "pptx": "PPT", "pdf": "PDF", "txt": "TXT", "md": "TXT",
-                    "jpg": "JPG", "jpeg": "JPEG", "png": "PNG", "gif": "GIF", "webp": "WEBP"}.get(ext, ext.upper() or "文件")
-
-        def _size_label(size_bytes: int) -> str:
-            if size_bytes < 1024:
-                return f"{size_bytes} B"
-            if size_bytes < 1024 * 1024:
-                return f"{size_bytes // 1024} KB"
-            return f"{size_bytes / (1024 * 1024):.1f} MB"
-
-        def _styled_para(text: str, size: int = 11, bold: bool = False, color: RGBColor = dark_color,
-                         space_before: int = 0, space_after: int = 4, align: int | None = None):
-            p = doc.add_paragraph()
-            if align is not None:
-                p.alignment = align
-            p.paragraph_format.space_before = Pt(space_before)
-            p.paragraph_format.space_after = Pt(space_after)
-            run = p.add_run(text)
-            run.font.size = Pt(size)
-            run.font.bold = bold
-            run.font.color.rgb = color
-            return p
-
-        def _add_thin_border_para():
-            p = doc.add_paragraph()
-            p.paragraph_format.space_before = Pt(6)
-            p.paragraph_format.space_after = Pt(6)
-            pPr = p._p.get_or_add_pPr()
-            pBdr = pPr.makeelement(qn("w:pBdr"), {})
-            b = pBdr.makeelement(qn("w:bottom"), {
-                qn("w:val"): "single", qn("w:sz"): "2", qn("w:space"): "1", qn("w:color"): "E5E7EB",
-            })
-            pBdr.append(b)
-            pPr.append(pBdr)
-
-        # Read preview display state
-        show_system = bool(draft.get("showSystemTraces", False))
-        docs_expanded_ids = set(draft.get("docsExpandedActivityIds", []))
-        images_expanded_ids = set(draft.get("imagesExpandedActivityIds", []))
-
-        # Build task lookup
-        task_map: dict[str, dict] = {}
-        for t in tasks:
-            tid = str(t.get("id", ""))
-            if tid:
-                task_map[tid] = t
-
-        # Build attachment lookup by activity (same logic as frontend)
-        att_by_activity: dict[str, list[dict]] = {}
-        for att in attachments:
-            att_task_id = str(att.get("taskId", ""))
-            matched_activity_id = ""
-            for a in activities:
-                meta = a.get("metadata") or {}
-                if isinstance(meta, dict):
-                    if meta.get("taskId") and str(meta["taskId"]) == att_task_id:
-                        matched_activity_id = str(a.get("id", ""))
-                        break
-                    if meta.get("attachmentId") and str(meta["attachmentId"]) == str(att.get("id", "")):
-                        matched_activity_id = str(a.get("id", ""))
-                        break
-                if a.get("sourceType") == "attachment" and str(a.get("sourceId", "")) == str(att.get("id", "")):
-                    matched_activity_id = str(a.get("id", ""))
-                    break
-            if matched_activity_id:
-                att_by_activity.setdefault(matched_activity_id, []).append(att)
-
-        # ── Content header ──
-        _styled_para(event_line_name, size=20, bold=True, space_before=0, space_after=8)
-        if summary:
-            _styled_para(summary, size=11, color=mid_gray, space_after=4)
-        meta_parts_str = f"导出时间：{snapshot_at[:16].replace('T', ' ')}"
-        if participants:
-            meta_parts_str += f"  |  参与者：{', '.join(str(n) for n in participants)}"
-        _styled_para(meta_parts_str, size=9, color=light_gray, space_after=12)
-
-        timeline_kind_labels = {
-            "project_start": "项目启动",
-            "material_intake": "材料入库",
-            "project_review": "项目复盘",
-            "continuing_task": "持续推进",
-            "admin_archive": "行政归档",
-            "needs_review": "待确认",
-            "system_trace": "系统痕迹",
-            "project_milestone": "里程碑",
-            "task_bundle": "任务节点",
-            "meeting_material": "会议材料",
-            "attachment_bundle": "附件材料",
-            "admin_material": "行政材料",
-            "system": "系统痕迹",
-        }
-        sorted_timeline_nodes = sorted(
-            [item for item in timeline_nodes if show_system or str(item.get("kind") or "") != "system_trace"],
-            key=lambda item: str(item.get("time") or ""),
-        )
-        if sorted_timeline_nodes:
-            _styled_para("关键时间线", size=14, bold=True, space_before=4, space_after=8)
-            for index, node in enumerate(sorted_timeline_nodes, start=1):
-                node_title = _clean_text(node.get("title")) or f"节点 {index}"
-                node_kind = str(node.get("kind") or "")
-                node_time = str(node.get("time") or "")[:16].replace("T", " ")
-                node_summary = _clean_text(node.get("summary"))
-                node_evidence = _clean_text(node.get("evidenceSummary"))
-                node_tags = [str(item) for item in node.get("tags", []) if str(item).strip()] if isinstance(node.get("tags"), list) else []
-                node_warnings = [str(item) for item in node.get("warnings", []) if str(item).strip()] if isinstance(node.get("warnings"), list) else []
-                node_attachments = [item for item in node.get("attachments", []) if isinstance(item, dict)] if isinstance(node.get("attachments"), list) else []
-
-                _styled_para(f"{index:02d}  {node_title}", size=12, bold=True, space_before=10, space_after=2)
-                meta_parts = [timeline_kind_labels.get(node_kind, node_kind or "节点")]
-                if node_time:
-                    meta_parts.append(node_time)
-                owner = _clean_text(node.get("ownerName") or node.get("actorName"))
-                if owner:
-                    meta_parts.append(f"负责人/记录人：{owner}")
-                if node_tags:
-                    meta_parts.append("、".join(node_tags[:4]))
-                _styled_para("  |  ".join(meta_parts), size=9, color=light_gray, space_after=4)
-                if node_summary:
-                    _styled_para(node_summary, size=10, color=mid_gray, space_after=4)
-                if node_evidence:
-                    _styled_para(f"解析依据：{node_evidence}", size=9, color=mid_gray, space_before=2, space_after=4)
-                if node_warnings:
-                    _styled_para(f"待确认：{'；'.join(node_warnings[:3])}", size=9, color=RGBColor(0xB4, 0x53, 0x09), space_after=4)
-                if node_attachments:
-                    _styled_para(f"附件 {len(node_attachments)} 份", size=9, bold=True, color=brand_color, space_before=2, space_after=2)
-                    for att in node_attachments[:12]:
-                        att_title = _clean_text(att.get("title")) or "未命名附件"
-                        type_label = _file_type_label(att_title)
-                        size_str = _size_label(int(att.get("sizeBytes") or 0))
-                        parse_label = ""
-                        if att.get("parseStatus"):
-                            parse_label = " · 已解析" if str(att.get("parseStatus")) == "ready" else " · 待解析"
-                        preview = _truncate_text(att.get("parsedPreview"), 120)
-                        line = f"[{type_label}] {att_title}（{size_str}{parse_label}）"
-                        if preview:
-                            line += f"：{preview}"
-                        _styled_para(line, size=9, color=mid_gray, space_after=1)
-                    if len(node_attachments) > 12:
-                        _styled_para(f"另有 {len(node_attachments) - 12} 份附件未在正文展开。", size=9, color=light_gray, space_after=2)
-                _add_thin_border_para()
-
-        # Determine which activities to show (matching preview filter)
-        def _is_key(act: dict) -> bool:
-            if act.get("isKey") is not None:
-                return bool(act["isKey"])
-            st = str(act.get("sourceType", ""))
-            if st in ("manual_note", "attachment"):
-                return True
-            if st == "task_activity":
-                meta = act.get("metadata") or {}
-                if isinstance(meta, dict) and meta.get("eventType") == "created":
-                    return True
-            return False
-
-        display_activities = [] if sorted_timeline_nodes else [a for a in activities if not a.get("hidden") and (show_system or _is_key(a))]
-
-        if not sorted_timeline_nodes and not display_activities:
-            _styled_para("（无活动记录）", size=11, color=light_gray)
-
-        for activity in display_activities:
-            activity_id = str(activity.get("id", ""))
-            title = str(activity.get("editedTitle") or activity.get("title", ""))
-            summary_text = str(activity.get("editedSummary") or activity.get("summary", ""))
-            happened_at = str(activity.get("happenedAt", ""))[:16].replace("T", " ")
-            actor = str(activity.get("actorName", ""))
-            source_type = str(activity.get("sourceType", ""))
-            label = source_labels_word.get(source_type, source_type)
-
-            # ── Activity title (bold) ──
-            _styled_para(title, size=12, bold=True, space_before=10, space_after=2)
-
-            # ── Type badge + time + actor ──
-            meta_line = f"[{label}]  {happened_at}"
-            if actor:
-                meta_line += f"  — {actor}"
-            _styled_para(meta_line, size=9, color=light_gray, space_after=4)
-
-            # ── Summary ──
-            if summary_text:
-                _styled_para(summary_text, size=10, color=mid_gray, space_after=4)
-
-            # ── Task detail (if linked) ──
-            task_id = activity.get("sourceId", "") if source_type == "task_activity" else ""
-            if not task_id:
-                meta = activity.get("metadata") or {}
-                if isinstance(meta, dict):
-                    task_id = str(meta.get("taskId", ""))
-            linked_task = task_map.get(task_id) if task_id else None
-            if linked_task:
-                task_desc = str(linked_task.get("desc") or linked_task.get("description") or "")
-                if task_desc:
-                    # Shaded box for task detail
-                    p = doc.add_paragraph()
-                    p.paragraph_format.space_before = Pt(2)
-                    p.paragraph_format.space_after = Pt(2)
-                    # Indent to visually distinguish
-                    p.paragraph_format.left_indent = Cm(0.5)
-                    run = p.add_run(str(linked_task.get("title", "")))
-                    run.font.size = Pt(10)
-                    run.font.bold = True
-                    run.font.color.rgb = mid_gray
-                    shd = run._r.get_or_add_rPr().makeelement(qn("w:shd"), {
-                        qn("w:val"): "clear", qn("w:color"): "auto", qn("w:fill"): "F8FAFC",
-                    })
-                    run._r.get_or_add_rPr().append(shd)
-                    p2 = doc.add_paragraph()
-                    p2.paragraph_format.space_before = Pt(0)
-                    p2.paragraph_format.space_after = Pt(6)
-                    p2.paragraph_format.left_indent = Cm(0.5)
-                    run2 = p2.add_run(task_desc[:500])
-                    run2.font.size = Pt(9)
-                    run2.font.color.rgb = light_gray
-
-            # ── Attachments for this activity ──
-            activity_atts = att_by_activity.get(activity_id, [])
-            is_docs_expanded = activity_id in docs_expanded_ids
-            is_images_expanded = activity_id in images_expanded_ids
-
-            if activity_atts:
-                for att in activity_atts:
-                    att_title = str(att.get("title", ""))
-                    att_id = str(att.get("id", ""))
-                    mime = str(att.get("mimeType") or "").lower()
-                    is_image = mime.startswith("image/") or att_title.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp"))
-                    is_doc_file = att_title.lower().endswith((".docx", ".doc", ".md", ".txt", ".pdf", ".xlsx", ".xls", ".pptx", ".ppt"))
-                    attachment_ref = authorized_attachment_refs.get(att_id)
-                    trusted_attachment_path = (
-                        f"/api/public/task-attachments/{quote(att_id, safe='')}"
-                        if attachment_ref is not None
-                        else ""
-                    )
-                    attachment_cloud_context = (
-                        attachment_ref.cloud_context
-                        if attachment_ref is not None
-                        else None
-                    )
-
-                    if is_image and is_images_expanded:
-                        # Show image inline (like preview expanded)
-                        try:
-                            if trusted_attachment_path and attachment_cloud_context is not None:
-                                img_resp = _scoped_cloud_raw_response(
-                                    attachment_cloud_context,
-                                    "GET",
-                                    trusted_attachment_path,
-                                    timeout=15.0,
-                                )
-                                if img_resp.status_code == 200:
-                                    img_stream = _BytesIO(img_resp.content)
-                                    doc.add_picture(img_stream, width=Inches(4.5))
-                                    _styled_para(att_title, size=9, color=light_gray, space_after=6)
-                            elif trusted_attachment_path:
-                                _styled_para(f"（图片加载失败：{att_title}）", size=9, color=light_gray)
-                        except Exception:
-                            _styled_para(f"（图片加载失败：{att_title}）", size=9, color=light_gray)
-
-                    elif is_doc_file and is_docs_expanded:
-                        # Show file card with summary (like preview expanded DocContentViewer)
-                        type_label = _file_type_label(att_title)
-                        size_str = _size_label(int(att.get("sizeBytes", 0)))
-                        p = doc.add_paragraph()
-                        p.paragraph_format.space_before = Pt(4)
-                        p.paragraph_format.space_after = Pt(2)
-                        run = p.add_run(f"[{type_label}]  ")
-                        run.font.size = Pt(9)
-                        run.font.bold = True
-                        run.font.color.rgb = brand_color
-                        run = p.add_run(f"{att_title}  ({size_str})")
-                        run.font.size = Pt(10)
-                        run.font.color.rgb = dark_color
-
-                        # Fetch document summary
-                        doc_text = ""
-                        try:
-                            if attachment_cloud_context is not None:
-                                text_resp = _scoped_cloud_raw_response(
-                                    attachment_cloud_context,
-                                    "GET",
-                                    f"{trusted_attachment_path}/text-content",
-                                    timeout=15.0,
-                                )
-                                if text_resp.status_code == 200:
-                                    text_data = text_resp.json()
-                                    raw = str(text_data.get("text", "")).strip()
-                                    if raw and "提取失败" not in raw and "No module" not in raw:
-                                        doc_text = raw
-                            if doc_text:
-                                _styled_para(doc_text, size=9, color=mid_gray, space_after=6)
-                            else:
-                                _styled_para("（暂无文档摘要）", size=9, color=light_gray, space_after=6)
-                        except Exception:
-                            _styled_para("（文档摘要加载失败）", size=9, color=light_gray, space_after=6)
-
-                    else:
-                        # Collapsed — just show file type + full name (like preview)
-                        type_label = _file_type_label(att_title)
-                        p = doc.add_paragraph()
-                        p.paragraph_format.space_before = Pt(1)
-                        p.paragraph_format.space_after = Pt(1)
-                        run = p.add_run(f"[{type_label}] ")
-                        run.font.size = Pt(9)
-                        run.font.bold = True
-                        run.font.color.rgb = brand_color
-                        run = p.add_run(att_title)
-                        run.font.size = Pt(9)
-                        run.font.color.rgb = mid_gray
-
-            # ── Separator between activities ──
-            _add_thin_border_para()
-
-        import tempfile
-        safe_name = safe_filename(f"{event_line_name[:30]}_汇报.docx")
-        export_id = new_id("elx")
-        generated_at = now_iso()
-        event_line_scope_component = hashlib.sha256(
-            event_line_id.encode("utf-8")
-        ).hexdigest()[:32]
-        durable_directory = (
-            Path(state.data_dir)
-            / "exports"
-            / "event-line-word"
-            / event_line_scope_component
-            / export_id
-        )
-        staging_root = Path(tempfile.gettempdir()) / "yiyu_exports"
-        staging_directory = staging_root / export_id
-        durable_path = durable_directory / safe_name
-        staging_path = staging_directory / safe_name
-        try:
-            durable_directory.mkdir(parents=True, mode=0o700, exist_ok=False)
-            staging_root.mkdir(parents=True, mode=0o700, exist_ok=True)
-            staging_directory.mkdir(mode=0o700, exist_ok=False)
-            doc.save(durable_path)
-            os.chmod(durable_path, 0o600)
-            output_sha256 = hashlib.sha256(durable_path.read_bytes()).hexdigest()
-
-            # Rendering can fetch attachments and take long enough for access
-            # or object bindings to change. Publish no path until the same
-            # frozen workspace can still read the line and every attachment.
-            current_event_line = _event_line_in_workspace(
-                event_line_id,
-                workspace_context,
-            )
-            if str(current_event_line["updated_at"] or "") != str(
-                guarded_event_line["updated_at"] or ""
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="事件线在导出期间已更新，请刷新预览后重试",
-                )
-            for attachment_id in authorized_attachment_refs:
-                current_attachment = _require_attachment_in_workspace(
-                    attachment_id,
-                    workspace_context,
-                )
-                if current_attachment.event_line_id != event_line_id:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="事件线附件在导出期间已变更，请刷新预览后重试",
-                    )
-
-            shutil.copyfile(durable_path, staging_path)
-            os.chmod(staging_path, 0o600)
-            relative_artifact_path = str(
-                durable_path.relative_to(Path(state.data_dir))
-            )
-            state.db.execute(
-                """
-                INSERT INTO event_line_activities(
-                    id, event_line_id, source_type, source_id, happened_at,
-                    actor_id, actor_name, title, summary, metadata_json,
-                    is_key, created_at
-                ) VALUES(?, ?, 'export', ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    export_id,
-                    event_line_id,
-                    export_id,
-                    generated_at,
-                    str(workspace_context.user_id or "").strip() or None,
-                    _workspace_actor_name(workspace_context),
-                    f"导出 Word：{safe_name}",
-                    "已生成固定版本的事件线汇报快照。",
-                    to_json(
-                        {
-                            "eventType": "report_export",
-                            "contract": "yiyu.event-line-export-receipt.v1",
-                            "exportReceiptId": export_id,
-                            "sandboxId": workspace_context.sandbox_id,
-                            "organizationId": workspace_context.organization_id,
-                            "eventLineId": event_line_id,
-                            "eventLineVersion": str(
-                                guarded_event_line["updated_at"] or ""
-                            ),
-                            "inputSha256": input_sha256,
-                            "outputSha256": output_sha256,
-                            "format": "docx",
-                            "fileName": safe_name,
-                            "artifactPath": relative_artifact_path,
-                            "generatedAt": generated_at,
-                        }
-                    ),
-                    generated_at,
-                ),
-            )
-        except Exception:
-            shutil.rmtree(staging_directory, ignore_errors=True)
-            shutil.rmtree(durable_directory, ignore_errors=True)
-            raise
-        return {
-            "filePath": str(staging_path),
-            "fileName": safe_name,
-            "exportReceiptId": export_id,
-            "eventLineId": event_line_id,
-            "eventLineVersion": str(guarded_event_line["updated_at"] or ""),
-            "sandboxId": workspace_context.sandbox_id,
-            "organizationId": workspace_context.organization_id,
-            "inputSha256": input_sha256,
-            "outputSha256": output_sha256,
-            "generatedAt": generated_at,
-        }
 
     @app.patch("/api/v1/event-lines/{event_line_id}", response_model=EventLineRecord)
     def update_event_line(event_line_id: str, payload: EventLineUpdatePayload) -> EventLineRecord:
@@ -49209,214 +49024,118 @@ def create_app(
         row = _event_line_in_workspace(event_line_id, workspace_context)
         local_event_line_id = str(row["id"])
         updates = payload.model_dump(exclude_unset=True)
-        management_fields = {
-            "ownerId",
-            "participantIds",
-            "primaryClientId",
-            "primaryDepartmentId",
-            "syncLinkedTaskClientIds",
-        }
+        management_fields = {"ownerId", "participantIds"}
         _require_event_line_access(
             row,
             workspace_context,
             "manage" if management_fields.intersection(updates) else "edit",
         )
-        previous_client_id = str(row["primary_client_id"]).strip() if row["primary_client_id"] else None
-        previous_client_name = str(row["primary_client_name"]).strip() if row["primary_client_name"] else None
-        next_client_id = str(updates.get("primaryClientId")).strip() if updates.get("primaryClientId") else (str(row["primary_client_id"]) if row["primary_client_id"] else None)
-        client_row = require_client_in_active_sandbox(next_client_id) if next_client_id else None
-        next_client_name = str(client_row["name"]).strip() if client_row and client_row["name"] else (str(row["primary_client_name"]).strip() if row["primary_client_name"] else None)
-        should_sync_linked_task_client_ids = (
-            bool(updates.get("syncLinkedTaskClientIds"))
-            and bool(next_client_id)
-            and next_client_id != previous_client_id
-        )
-        participant_ids = updates.get("participantIds")
-        requested_owner_id = str(updates.get("ownerId", row["owner_id"]) or "").strip()
-        requested_participants = {
-            str(item).strip()
-            for item in (
-                participant_ids
-                if participant_ids is not None
-                else from_json(row["participant_ids_json"], [])
+        if {"primaryClientId", "syncLinkedTaskClientIds"}.intersection(updates):
+            raise HTTPException(status_code=409, detail="项目改挂必须使用“管理事件线”中的预览与确认操作")
+        if "status" in updates and str(updates["status"] or "") != str(row["status"] or ""):
+            raise HTTPException(status_code=409, detail="请使用“结束并归档”或“继续推进”操作")
+        if "visibilityScope" in updates and str(updates["visibilityScope"] or "") != str(row["visibility_scope"] or ""):
+            raise HTTPException(status_code=403, detail="事件线可见范围由创建时的归属规则确定，当前不支持修改")
+        if "primaryDepartmentId" in updates and str(updates["primaryDepartmentId"] or "") != str(row["primary_department_id"] or ""):
+            raise HTTPException(status_code=409, detail="事件线归属部门在创建时冻结，不能随人员调整而迁移")
+
+        expected_version = int(payload.expectedVersion or row["version"] or 1)
+        if workspace_context.kind == "organization":
+            cloud_context = _scoped_cloud_context_from_workspace(workspace_context)
+            if cloud_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能保存事件线")
+            cloud_event_line_id = str(row["cloud_id"] or "").strip()
+            if not cloud_event_line_id:
+                raise HTTPException(status_code=409, detail="事件线尚未同步到组织云，暂不能修改")
+            cloud_payload = dict(updates)
+            cloud_payload["expectedVersion"] = expected_version
+            response = scoped_cloud_request(
+                cloud_context,
+                "PATCH",
+                f"/api/v1/event-lines/{quote(cloud_event_line_id)}",
+                json_body=cloud_payload,
+                timeout=10.0,
             )
-            if str(item).strip()
-        }
-        policy = _event_line_access_policy(workspace_context)
-        if (
-            normalize_event_line_visibility(row["visibility_scope"]) == "private"
-            and not policy.is_admin
-            and requested_owner_id not in policy.actor_ids
-            and not requested_participants.intersection(policy.actor_ids)
-        ):
-            raise HTTPException(status_code=403, detail="私密事件线必须保留当前用户的查看权限")
-        next_owner_id, next_participants, next_owner_name = _validated_event_line_members(
-            workspace_context,
-            owner_id=requested_owner_id,
-            participant_ids=sorted(requested_participants),
-        )
-        if normalize_event_line_visibility(row["visibility_scope"]) == "private" and not next_owner_id:
-            raise HTTPException(status_code=400, detail="私密事件线必须指定当前组织内的负责人")
-        updated_at = now_iso()
-        state.db.execute(
-            """
-            UPDATE event_lines
-            SET name = ?, kind = ?, status = ?, business_category = ?, stage = ?, summary = ?, intent = ?,
-                current_blocker = ?, recent_decision = ?, next_step = ?, evidence_count = ?, owner_id = ?, owner_name = ?,
-                primary_client_id = ?, primary_client_name = ?, primary_department_id = ?, primary_department_name = ?,
-                participant_ids_json = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                updates.get("name", row["name"]),
-                updates.get("kind", row["kind"]),
-                updates.get("status", row["status"]),
-                updates.get("businessCategory", row["business_category"]),
-                updates.get("stage", row["stage"]),
-                updates.get("summary", row["summary"]),
-                updates.get("intent", row["intent"]),
-                updates.get("currentBlocker", row["current_blocker"]),
-                updates.get("recentDecision", row["recent_decision"]),
-                updates.get("nextStep", row["next_step"]),
-                _event_line_evidence_count_or_zero(
-                    updates["evidenceCount"] if "evidenceCount" in updates else row["evidence_count"],
-                    default=int(row["evidence_count"] or 0),
-                ),
-                next_owner_id,
-                next_owner_name,
-                next_client_id,
-                str(client_row["name"]) if client_row else (updates.get("primaryClientName", row["primary_client_name"])),
-                updates.get("primaryDepartmentId", row["primary_department_id"]),
-                updates.get("primaryDepartmentName", row["primary_department_name"]),
-                to_json(next_participants),
-                updated_at,
-                local_event_line_id,
-            ),
-        )
-        if should_sync_linked_task_client_ids:
-            state.db.execute(
-                """
-                UPDATE tasks
-                SET client_id = ?, updated_at = ?
-                WHERE event_line_id = ?
-                  AND COALESCE(sandbox_id, '') = ?
-                  AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
-                """,
-                (next_client_id, updated_at, local_event_line_id, active_business_sandbox_id()),
+            if not isinstance(response, dict) or not str(response.get("id") or "").strip():
+                raise HTTPException(status_code=502, detail="组织云未返回有效的事件线保存结果")
+            local_id = _upsert_cloud_event_line_shadow_local(
+                response,
+                target_sandbox_id=workspace_context.sandbox_id,
+                local_id=local_event_line_id,
             )
-            task_rows = state.db.fetchall(
-                """
-                SELECT id
-                FROM tasks
-                WHERE event_line_id = ?
-                  AND COALESCE(sandbox_id, '') = ?
-                  AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
-                """,
-                (local_event_line_id, active_business_sandbox_id()),
+            if not local_id:
+                raise HTTPException(status_code=409, detail="组织云返回的事件线不属于当前工作空间")
+            updated_row = _event_line_in_workspace(local_id, workspace_context)
+        else:
+            if int(row["version"] or 1) != expected_version:
+                raise HTTPException(status_code=409, detail="事件线已更新，请刷新后重试")
+            creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+            existing_participants = {
+                str(item).strip()
+                for item in from_json(row["participant_ids_json"], [])
+                if str(item).strip()
+            }
+            requested_participants = {
+                str(item).strip()
+                for item in updates.get("participantIds", existing_participants)
+                if str(item).strip() and str(item).strip() != creator_id
+            }
+            legacy_owner_id = str(updates.get("ownerId") or "").strip()
+            if legacy_owner_id and legacy_owner_id != creator_id:
+                requested_participants.add(legacy_owner_id)
+            _, next_participants, _ = _validated_event_line_members(
+                workspace_context,
+                owner_id=creator_id or None,
+                participant_ids=sorted(requested_participants),
             )
-            attachment_workspace_context = _active_workspace_context_snapshot()
-            for task_row in task_rows:
-                task_id = str(task_row["id"])
-                _sync_task_attachment_scope(
-                    state.db,
-                    state.data_dir,
-                    build_task_attachment,
-                    build_attachment_event_line_activity,
-                    ensure_standard_client_folders,
-                    task_id,
-                    next_client_id,
-                    local_event_line_id,
-                    cloud=False,
-                    attachment_scope_predicate=lambda table_name, attachment_row: _attachment_row_matches_workspace(
-                        table_name,
-                        attachment_row,
-                        attachment_workspace_context,
-                    ),
-                    target_scope_predicate=lambda target_client_id, target_event_line_id: _attachment_targets_match_workspace(
-                        target_client_id,
-                        target_event_line_id,
-                        attachment_workspace_context,
+            updated_at = now_iso()
+
+            def _apply(conn) -> None:
+                cursor = conn.execute(
+                    """
+                    UPDATE event_lines
+                    SET name = ?, kind = ?, business_category = ?, summary = ?, intent = ?,
+                        current_blocker = ?, recent_decision = ?, next_step = ?, evidence_count = ?,
+                        owner_id = ?, participant_ids_json = ?, updated_at = ?, version = version + 1
+                    WHERE id = ? AND COALESCE(sandbox_id, '') = ? AND version = ?
+                    """,
+                    (
+                        updates.get("name", row["name"]),
+                        updates.get("kind", row["kind"]),
+                        updates.get("businessCategory", row["business_category"]),
+                        updates.get("summary", row["summary"]),
+                        updates.get("intent", row["intent"]),
+                        updates.get("currentBlocker", row["current_blocker"]),
+                        updates.get("recentDecision", row["recent_decision"]),
+                        updates.get("nextStep", row["next_step"]),
+                        _event_line_evidence_count_or_zero(
+                            updates["evidenceCount"] if "evidenceCount" in updates else row["evidence_count"],
+                            default=int(row["evidence_count"] or 0),
+                        ),
+                        creator_id or None,
+                        to_json(next_participants),
+                        updated_at,
+                        local_event_line_id,
+                        workspace_context.sandbox_id,
+                        expected_version,
                     ),
                 )
-                _sync_task_attachment_scope(
-                    state.db,
-                    state.data_dir,
-                    build_task_attachment,
-                    build_attachment_event_line_activity,
-                    ensure_standard_client_folders,
-                    task_id,
-                    next_client_id,
-                    local_event_line_id,
-                    cloud=True,
-                    attachment_scope_predicate=lambda table_name, attachment_row: _attachment_row_matches_workspace(
-                        table_name,
-                        attachment_row,
-                        attachment_workspace_context,
-                    ),
-                    target_scope_predicate=lambda target_client_id, target_event_line_id: _attachment_targets_match_workspace(
-                        target_client_id,
-                        target_event_line_id,
-                        attachment_workspace_context,
-                    ),
-                )
-            _sync_event_line_client_scope_records(
-                state.db,
-                event_line_id=local_event_line_id,
-                client_id=next_client_id,
-                client_name=next_client_name,
-                updated_at=updated_at,
-            )
-            if previous_client_id and next_client_name:
-                rehome_event_line_memory(
-                    state.data_dir,
-                    previous_client_id,
-                    next_client_id,
-                    local_event_line_id,
-                    str(updates.get("name", row["name"])),
-                    next_client_name,
-                )
-            for affected_client_id in {previous_client_id, next_client_id}:
-                if affected_client_id:
-                    refresh_organization_notebook_snapshot(state.db, affected_client_id)
-            refresh_event_line_memory_snapshot(state.db, local_event_line_id)
-            _invalidate_event_line_snapshot_cache(local_event_line_id)
-        updated_row = state.db.fetchone(
-            "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
-            (local_event_line_id, active_business_sandbox_id()),
-        )
-        if not updated_row:
-            raise HTTPException(status_code=500, detail="Event line update failed")
-        if get_cloud_token():
-            action = "update" if updated_row["cloud_id"] else "create"
-            state.db.execute(
-                """
-                UPDATE event_lines
-                SET sync_status = 'syncing',
-                    pending_sync_action = ?,
-                    cloud_payload_json = ?,
-                    last_sync_error = ''
-                WHERE id = ?
-                """,
-                (action, to_json(_event_line_cloud_payload_from_row(updated_row, include_id=action == "create")), local_event_line_id),
-            )
-            updated_row = state.db.fetchone(
-                "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
-                (local_event_line_id, active_business_sandbox_id()),
-            )
-            if updated_row:
-                _sync_event_line_row_to_cloud(updated_row, forced_action=action)
-                updated_row = state.db.fetchone(
-                    "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
-                    (local_event_line_id, active_business_sandbox_id()),
-                )
-        if not updated_row:
-            raise HTTPException(status_code=500, detail="Event line update failed")
+                if cursor.rowcount != 1:
+                    raise ValueError("事件线已更新，请刷新后重试")
+
+            try:
+                state.db.run_in_transaction(_apply)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            updated_row = _event_line_in_workspace(local_event_line_id, workspace_context)
+
+        _invalidate_event_line_snapshot_cache(local_event_line_id)
         _safe_data_center_ingest(
             "event_line_manual_update",
             lambda: ingest_event_line_by_id(state.db, state.data_dir, local_event_line_id),
         )
         _enqueue_workspace_refresh_safe(
-            client_id=next_client_id or previous_client_id,
+            client_id=str(updated_row["primary_client_id"] or "") or None,
             source_type="event_line_update",
             source_id=local_event_line_id,
             reason="event_line_updated",
@@ -49426,117 +49145,310 @@ def create_app(
         )
         return build_event_line(updated_row)
 
-    def _event_line_dependency_counts(event_line_id: str) -> dict[str, int]:
-        task_count = state.db.fetchone(
-            """
-            SELECT COUNT(1) AS cnt
-            FROM tasks
-            WHERE event_line_id = ?
-              AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'
-            """,
-            (event_line_id,),
+    def _event_line_reparent_target(
+        workspace_context: WorkspaceContext,
+        target_client_id: str,
+    ):
+        target = require_client_in_workspace(target_client_id, workspace_context)
+        if target["frozen_at"] or str(target["stage"] or "") == "frozen":
+            raise HTTPException(status_code=409, detail="该项目已冷冻，请先恢复项目")
+        if workspace_context.kind == "organization" and (
+            str(target["sync_status"] or "") != "synced"
+            or not str(target["cloud_id"] or "").strip()
+        ):
+            raise HTTPException(status_code=409, detail="项目尚未同步到组织云，请先同步项目后再继续")
+        return target
+
+    def _require_event_line_creator(row, workspace_context: WorkspaceContext) -> None:
+        creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+        actor_id = str(
+            workspace_context.user_id
+            or _local_session_user_id()
+            or current_operator_row()["id"]
+            or ""
+        ).strip()
+        if creator_id and actor_id == creator_id:
+            return
+        _require_event_line_access(row, workspace_context, "read")
+        raise HTTPException(status_code=403, detail="只有事件线创建人可以更改所属项目")
+
+    def _local_event_line_reparent_preview(row, target) -> EventLineReparentPreviewRecord:
+        event_line_id = str(row["id"])
+        sandbox_id = str(row["sandbox_id"] or "")
+        return EventLineReparentPreviewRecord(
+            eventLineId=event_line_id,
+            eventLineName=str(row["name"] or ""),
+            currentClientId=str(row["primary_client_id"] or "") or None,
+            currentClientName=str(row["primary_client_name"] or "") or None,
+            targetClientId=str(target["id"]),
+            targetClientName=str(target["name"] or ""),
+            taskCount=int(state.db.scalar(
+                "SELECT COUNT(1) FROM tasks WHERE COALESCE(sandbox_id, '') = ? AND event_line_id = ? AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'",
+                (sandbox_id, event_line_id),
+            ) or 0),
+            taskAttachmentCount=int(state.db.scalar(
+                "SELECT COUNT(1) FROM task_attachments WHERE event_line_id = ? OR task_id IN (SELECT id FROM tasks WHERE COALESCE(sandbox_id, '') = ? AND event_line_id = ?)",
+                (event_line_id, sandbox_id, event_line_id),
+            ) or 0),
+            eventLineAttachmentCount=int(state.db.scalar(
+                "SELECT COUNT(1) FROM event_line_attachments WHERE event_line_id = ?",
+                (event_line_id,),
+            ) or 0),
+            reportCount=int(state.db.scalar(
+                "SELECT COUNT(1) FROM report_runs WHERE COALESCE(sandbox_id, '') = ? AND event_line_id = ?",
+                (sandbox_id, event_line_id),
+            ) or 0),
         )
-        activity_count = state.db.fetchone("SELECT COUNT(1) AS cnt FROM event_line_activities WHERE event_line_id = ?", (event_line_id,))
-        attachment_count = state.db.fetchone("SELECT COUNT(1) AS cnt FROM event_line_attachments WHERE event_line_id = ?", (event_line_id,))
-        memory_count = state.db.fetchone("SELECT COUNT(1) AS cnt FROM event_line_memory_snapshots WHERE event_line_id = ?", (event_line_id,))
-        weekly_count = state.db.fetchone("SELECT COUNT(1) AS cnt FROM event_line_weekly_snapshots WHERE event_line_id = ?", (event_line_id,))
-        approval_count = state.db.fetchone("SELECT COUNT(1) AS cnt FROM event_line_approval_nodes WHERE event_line_id = ?", (event_line_id,))
-        return {
-            "tasks": int(task_count["cnt"] if task_count else 0),
-            "activities": int(activity_count["cnt"] if activity_count else 0),
-            "attachments": int(attachment_count["cnt"] if attachment_count else 0),
-            "memorySnapshots": int(memory_count["cnt"] if memory_count else 0),
-            "weeklySnapshots": int(weekly_count["cnt"] if weekly_count else 0),
-            "approvalNodes": int(approval_count["cnt"] if approval_count else 0),
-        }
+
+    @app.get("/api/v1/event-lines/{event_line_id}/reparent-preview", response_model=EventLineReparentPreviewRecord)
+    def preview_event_line_reparent(
+        event_line_id: str,
+        targetClientId: str = Query(min_length=1),
+    ) -> EventLineReparentPreviewRecord:
+        workspace_context = _active_workspace_context_snapshot()
+        row = _event_line_in_workspace(event_line_id, workspace_context)
+        _require_event_line_creator(row, workspace_context)
+        target = _event_line_reparent_target(workspace_context, targetClientId)
+        cloud_context = _scoped_cloud_context_from_workspace(workspace_context)
+        if workspace_context.kind == "organization":
+            if cloud_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能预览项目改挂")
+            cloud_event_line_id = str(row["cloud_id"] or "").strip()
+            cloud_target_id = str(target["cloud_id"] or "").strip()
+            if not cloud_event_line_id or not cloud_target_id:
+                raise HTTPException(status_code=409, detail="事件线或项目尚未同步到组织云")
+            response = scoped_cloud_request(
+                cloud_context,
+                "GET",
+                f"/api/v1/event-lines/{quote(cloud_event_line_id)}/reparent-preview?targetClientId={quote(cloud_target_id)}",
+                timeout=8.0,
+            )
+            if not isinstance(response, dict):
+                raise HTTPException(status_code=502, detail="组织云返回的项目改挂预览不完整")
+            response.update({
+                "eventLineId": str(row["id"]),
+                "currentClientId": str(row["primary_client_id"] or "") or None,
+                "currentClientName": str(row["primary_client_name"] or "") or None,
+                "targetClientId": str(target["id"]),
+                "targetClientName": str(target["name"] or ""),
+            })
+            return EventLineReparentPreviewRecord(**response)
+        return _local_event_line_reparent_preview(row, target)
+
+    @app.post("/api/v1/event-lines/{event_line_id}/reparent", response_model=EventLineRecord)
+    def reparent_event_line(
+        event_line_id: str,
+        payload: EventLineReparentPayload,
+    ) -> EventLineRecord:
+        workspace_context = _active_workspace_context_snapshot()
+        row = _event_line_in_workspace(event_line_id, workspace_context)
+        _require_event_line_creator(row, workspace_context)
+        target = _event_line_reparent_target(workspace_context, payload.targetClientId)
+        expected_version = int(payload.expectedVersion)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已更新，请刷新后重试")
+        local_event_line_id = str(row["id"])
+        target_client_id = str(target["id"])
+        target_client_name = str(target["name"] or "")
+        cloud_context = _scoped_cloud_context_from_workspace(workspace_context)
+        cloud_response: dict[str, object] | None = None
+        if workspace_context.kind == "organization":
+            if cloud_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能改挂事件线项目")
+            cloud_event_line_id = str(row["cloud_id"] or "").strip()
+            cloud_target_id = str(target["cloud_id"] or "").strip()
+            if not cloud_event_line_id or not cloud_target_id:
+                raise HTTPException(status_code=409, detail="事件线或项目尚未同步到组织云")
+            response = scoped_cloud_request(
+                cloud_context,
+                "POST",
+                f"/api/v1/event-lines/{quote(cloud_event_line_id)}/reparent",
+                json_body={"targetClientId": cloud_target_id, "expectedVersion": expected_version},
+                timeout=10.0,
+            )
+            if not isinstance(response, dict):
+                raise HTTPException(status_code=502, detail="组织云未返回有效的事件线数据")
+            cloud_response = response
+        timestamp = now_iso()
+        next_version = int(cloud_response.get("version") or expected_version + 1) if cloud_response else expected_version + 1
+
+        def _apply(conn) -> None:
+            updated = conn.execute(
+                """
+                UPDATE event_lines
+                SET primary_client_id = ?, primary_client_name = ?, updated_at = ?,
+                    version = ?, sync_status = ?, pending_sync_action = '', last_sync_error = ''
+                WHERE id = ? AND COALESCE(sandbox_id, '') = ? AND version = ?
+                """,
+                (
+                    target_client_id,
+                    target_client_name,
+                    timestamp,
+                    next_version,
+                    "synced" if cloud_response else str(row["sync_status"] or "local"),
+                    local_event_line_id,
+                    workspace_context.sandbox_id,
+                    expected_version,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("事件线已更新，请刷新后重试")
+            conn.execute(
+                "UPDATE tasks SET client_id = ?, updated_at = ? WHERE COALESCE(sandbox_id, '') = ? AND event_line_id = ? AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'",
+                (target_client_id, timestamp, workspace_context.sandbox_id, local_event_line_id),
+            )
+            for table in ("task_attachments", "task_attachments_cloud"):
+                conn.execute(
+                    f"""
+                    UPDATE {table} SET client_id = ?
+                    WHERE event_line_id = ? OR task_id IN (
+                        SELECT id FROM tasks WHERE COALESCE(sandbox_id, '') = ? AND event_line_id = ?
+                    )
+                    """,
+                    (target_client_id, local_event_line_id, workspace_context.sandbox_id, local_event_line_id),
+                )
+            conn.execute(
+                "UPDATE report_runs SET client_id = ?, updated_at = ? WHERE COALESCE(sandbox_id, '') = ? AND event_line_id = ?",
+                (target_client_id, timestamp, workspace_context.sandbox_id, local_event_line_id),
+            )
+
+        try:
+            state.db.run_in_transaction(_apply)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _sync_event_line_client_scope_records(
+            state.db,
+            event_line_id=local_event_line_id,
+            client_id=target_client_id,
+            client_name=target_client_name,
+            updated_at=timestamp,
+        )
+        _invalidate_event_line_snapshot_cache(local_event_line_id)
+        return build_event_line(_event_line_in_workspace(local_event_line_id, workspace_context))
 
     @app.post("/api/v1/event-lines/{event_line_id}/close")
-    def close_event_line(event_line_id: str) -> dict:
+    def close_event_line(
+        event_line_id: str,
+        payload: EventLineVersionMutationPayload | None = Body(default=None),
+    ) -> dict:
         workspace_context = _active_workspace_context_snapshot()
         row = _event_line_in_workspace(event_line_id, workspace_context)
         _require_event_line_access(row, workspace_context, "manage")
         local_event_line_id = str(row["id"])
-        was_open = str(row["status"] or "") not in ("done", "archived")
-        has_cloud = bool(get_cloud_token())
+        expected_version = int((payload.expectedVersion if payload else None) or row["version"] or 1)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已更新，请刷新后重试")
+        if str(row["status"] or "") in ("done", "archived"):
+            return {"status": str(row["status"]), "version": expected_version}
+        cloud_context = _scoped_cloud_context_from_workspace(workspace_context)
+        cloud_response: dict[str, object] | None = None
+        if workspace_context.kind == "organization":
+            if cloud_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能归档事件线")
+            cloud_event_line_id = str(row["cloud_id"] or "").strip()
+            if not cloud_event_line_id:
+                raise HTTPException(status_code=409, detail="事件线尚未同步到组织云，暂不能归档")
+            response = scoped_cloud_request(
+                cloud_context,
+                "POST",
+                f"/api/v1/event-lines/{quote(cloud_event_line_id)}/close",
+                json_body={"expectedVersion": expected_version},
+                timeout=8.0,
+            )
+            if not isinstance(response, dict) or str(response.get("status") or "") not in {"done", "archived"}:
+                raise HTTPException(status_code=502, detail="组织云未返回有效的归档结果")
+            cloud_response = response
         timestamp = now_iso()
-        state.db.execute(
-            """
-            UPDATE event_lines
-            SET status = 'archived',
-                closed_at = COALESCE(closed_at, ?),
-                closed_by_user_id = COALESCE(NULLIF(closed_by_user_id, ''), ?),
-                sync_status = CASE WHEN ? THEN 'syncing' ELSE 'pending' END,
-                pending_sync_action = 'archive',
-                last_sync_error = '',
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                timestamp,
-                current_operator_name(),
-                1 if has_cloud else 0,
-                timestamp,
-                local_event_line_id,
-            ),
-        )
-        if was_open:
-            _enqueue_workspace_refresh_safe(
-                client_id=str(row["primary_client_id"] or "").strip() or None,
-                source_type="event_line_close",
-                source_id=local_event_line_id,
-                reason="event_line_closed",
-                scope_type="event_line",
-                scope_id=local_event_line_id,
-                priority="normal",
+        next_version = int(cloud_response.get("version") or expected_version + 1) if cloud_response else expected_version + 1
+        def _apply(conn) -> None:
+            updated = conn.execute(
+                """
+                UPDATE event_lines
+                SET status = 'archived', closed_at = ?, closed_by_user_id = ?,
+                    sync_status = ?, pending_sync_action = '', last_sync_error = '',
+                    updated_at = ?, version = ?
+                WHERE id = ? AND COALESCE(sandbox_id, '') = ? AND version = ?
+                """,
+                (
+                    timestamp,
+                    workspace_context.user_id or current_operator_name(),
+                    "synced" if cloud_response else str(row["sync_status"] or "local"),
+                    timestamp,
+                    next_version,
+                    local_event_line_id,
+                    workspace_context.sandbox_id,
+                    expected_version,
+                ),
             )
-        if has_cloud:
-            updated_row = state.db.fetchone(
-                "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
-                (local_event_line_id, active_business_sandbox_id()),
-            )
-            if updated_row:
-                _sync_event_line_row_to_cloud(updated_row, forced_action="archive")
-        return {"status": "archived"}
+            if updated.rowcount != 1:
+                raise ValueError("事件线已更新，请刷新后重试")
+
+        try:
+            state.db.run_in_transaction(_apply)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _invalidate_event_line_snapshot_cache(local_event_line_id)
+        return {"status": "archived", "version": next_version}
 
     @app.post("/api/v1/event-lines/{event_line_id}/reopen")
-    def reopen_event_line(event_line_id: str) -> dict:
+    def reopen_event_line(
+        event_line_id: str,
+        payload: EventLineVersionMutationPayload | None = Body(default=None),
+    ) -> dict:
         workspace_context = _active_workspace_context_snapshot()
         row = _event_line_in_workspace(event_line_id, workspace_context)
         _require_event_line_access(row, workspace_context, "manage")
         local_event_line_id = str(row["id"])
-        has_cloud = bool(get_cloud_token())
-        timestamp = now_iso()
-        state.db.execute(
-            """
-            UPDATE event_lines
-            SET status = 'active',
-                closed_at = NULL,
-                closed_by_user_id = NULL,
-                sync_status = CASE WHEN ? THEN 'syncing' ELSE 'pending' END,
-                pending_sync_action = CASE WHEN cloud_id IS NULL OR cloud_id = '' THEN 'create' ELSE 'update' END,
-                last_sync_error = '',
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (1 if has_cloud else 0, timestamp, local_event_line_id),
-        )
-        _enqueue_workspace_refresh_safe(
-            client_id=str(row["primary_client_id"] or "").strip() or None,
-            source_type="event_line_reopen",
-            source_id=local_event_line_id,
-            reason="event_line_reopened",
-            scope_type="event_line",
-            scope_id=local_event_line_id,
-            priority="normal",
-        )
-        if has_cloud:
-            updated_row = state.db.fetchone(
-                "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
-                (local_event_line_id, active_business_sandbox_id()),
+        expected_version = int((payload.expectedVersion if payload else None) or row["version"] or 1)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已更新，请刷新后重试")
+        cloud_context = _scoped_cloud_context_from_workspace(workspace_context)
+        cloud_response: dict[str, object] | None = None
+        if workspace_context.kind == "organization":
+            if cloud_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能恢复事件线")
+            cloud_event_line_id = str(row["cloud_id"] or "").strip()
+            if not cloud_event_line_id:
+                raise HTTPException(status_code=409, detail="事件线尚未同步到组织云，暂不能恢复")
+            response = scoped_cloud_request(
+                cloud_context,
+                "POST",
+                f"/api/v1/event-lines/{quote(cloud_event_line_id)}/reopen",
+                json_body={"expectedVersion": expected_version},
+                timeout=8.0,
             )
-            if updated_row:
-                _sync_event_line_row_to_cloud(updated_row, forced_action="update" if updated_row["cloud_id"] else "create")
-        return {"status": "active"}
+            if not isinstance(response, dict) or str(response.get("status") or "") != "active":
+                raise HTTPException(status_code=502, detail="组织云未返回有效的恢复结果")
+            cloud_response = response
+        timestamp = now_iso()
+        next_version = int(cloud_response.get("version") or expected_version + 1) if cloud_response else expected_version + 1
+        def _apply(conn) -> None:
+            updated = conn.execute(
+                """
+                UPDATE event_lines
+                SET status = 'active', closed_at = NULL, closed_by_user_id = NULL,
+                    sync_status = ?, pending_sync_action = '', last_sync_error = '',
+                    updated_at = ?, version = ?
+                WHERE id = ? AND COALESCE(sandbox_id, '') = ? AND version = ?
+                """,
+                (
+                    "synced" if cloud_response else str(row["sync_status"] or "local"),
+                    timestamp,
+                    next_version,
+                    local_event_line_id,
+                    workspace_context.sandbox_id,
+                    expected_version,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("事件线已更新，请刷新后重试")
+
+        try:
+            state.db.run_in_transaction(_apply)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _invalidate_event_line_snapshot_cache(local_event_line_id)
+        return {"status": "active", "version": next_version}
 
     # 事件线合并：把 sourceIds 列出的事件线全部并入 target。
     # 16 张引用 event_line_id 的子表全部 UPDATE，事务原子。
@@ -49635,6 +49547,9 @@ def create_app(
         except AsyncJobScopeError as exc:
             raise HTTPException(status_code=409, detail="工作空间云端身份与登录会话不一致") from exc
         target_id = str(target_row["id"])
+        expected_version = int(payload.expectedVersion or target_row["version"] or 1)
+        if int(target_row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="目标事件线已更新，请刷新后重试")
         target_client_id = str(target_row["primary_client_id"] or "").strip()
 
         source_ids: list[str] = []
@@ -49674,41 +49589,31 @@ def create_app(
         timestamp = now_iso()
         operator_name = _workspace_actor_name(workspace_context)
 
-        has_cloud = cloud_context is not None
-
-        # Cloud-first：优先让云端做合并的真实事务，这样 B 端 / 手机端 pull 后能拿到一致状态。
-        # 多端协作的关键修正：之前只在本地 merge + 写 tombstone 兜底，B 端永远看不到。
-        # 现在云端有 POST /event-lines/{id}/merge endpoint（cloud_backend），权限走
-        # _can_manage_event_line（事件线创建者 / 上级 / 管理员），不再卡 admin-only。
-        # 云端 502/不可达 → 降级回本地+tombstone，保持单机仍能跑通。
-        cloud_merge_succeeded = False
         target_cloud_id = str(target_row["cloud_id"] or "").strip()
         source_cloud_ids = [
             str(row["cloud_id"] or "").strip()
             for row in source_rows
             if str(row["cloud_id"] or "").strip()
         ]
-        merge_tombstone_scope = _event_line_tombstone_scope_from_workspace(
-            workspace_context
-        )
-        if cloud_context is not None and target_cloud_id and source_cloud_ids:
-            try:
-                cloud_resp = scoped_cloud_request(
-                    cloud_context,
-                    "POST",
-                    f"/api/v1/event-lines/{target_cloud_id}/merge",
-                    json_body={"sourceIds": source_cloud_ids},
-                    timeout=15.0,
-                )
-                if isinstance(cloud_resp, dict) and cloud_resp.get("id"):
-                    cloud_merge_succeeded = True
-            except HTTPException as exc:
-                # 云端拒绝（403/404/400）—— 业务错误必须传递给用户，不降级
-                if exc.status_code in (400, 403, 404, 409):
-                    raise
-                logger.warning("cloud merge %s unavailable (%s)，降级本地", target_cloud_id, exc.status_code)
-            except Exception as exc:
-                logger.warning("cloud merge %s 网络失败，降级本地：%s", target_cloud_id, exc)
+        cloud_resp: dict[str, object] | None = None
+        if workspace_context.kind == "organization":
+            if cloud_context is None:
+                raise HTTPException(status_code=409, detail="该组织需要重新登录后才能合并事件线")
+            if not target_cloud_id or len(source_cloud_ids) != len(source_rows):
+                raise HTTPException(status_code=409, detail="目标或源事件线尚未同步到组织云")
+            response = scoped_cloud_request(
+                cloud_context,
+                "POST",
+                f"/api/v1/event-lines/{target_cloud_id}/merge",
+                json_body={
+                    "sourceIds": source_cloud_ids,
+                    "expectedVersion": expected_version,
+                },
+                timeout=15.0,
+            )
+            if not isinstance(response, dict) or not str(response.get("id") or "").strip():
+                raise HTTPException(status_code=502, detail="组织云未返回有效的事件线合并结果")
+            cloud_resp = response
 
         # 单事务：删 source snapshot → 迁移子表 → 重算 target → 删 source 主行 → 写一条 activity
         # 注意：必须用 db.run_in_transaction(callback)，不能手写 `state.db.execute("BEGIN")`
@@ -49736,51 +49641,39 @@ def create_app(
                 UPDATE event_lines
                 SET evidence_count = ?,
                     updated_at = ?,
-                    sync_status = CASE WHEN ? THEN 'syncing' ELSE sync_status END,
-                    pending_sync_action = CASE WHEN ? THEN CASE WHEN cloud_id IS NULL OR cloud_id = '' THEN 'create' ELSE 'update' END ELSE pending_sync_action END,
-                    last_sync_error = CASE WHEN ? THEN '' ELSE last_sync_error END
-                WHERE id = ?
+                    sync_status = CASE WHEN ? THEN 'synced' ELSE sync_status END,
+                    pending_sync_action = '',
+                    last_sync_error = '',
+                    version = ?
+                WHERE id = ? AND COALESCE(sandbox_id, '') = ? AND version = ?
                 """,
-                (new_evidence_count, timestamp, 1 if has_cloud else 0, 1 if has_cloud else 0, 1 if has_cloud else 0, target_id),
+                (
+                    new_evidence_count,
+                    timestamp,
+                    1 if cloud_resp else 0,
+                    int(cloud_resp.get("version") or expected_version + 1) if cloud_resp else expected_version + 1,
+                    target_id,
+                    workspace_context.sandbox_id,
+                    expected_version,
+                ),
             )
             conn.execute(
-                f"DELETE FROM event_lines WHERE id IN ({placeholders})",
-                tuple(source_ids),
+                f"""
+                UPDATE event_lines
+                SET status = 'archived', closed_at = ?, closed_by_user_id = ?,
+                    updated_at = ?, sync_status = CASE WHEN ? THEN 'synced' ELSE sync_status END,
+                    pending_sync_action = '', last_sync_error = '', version = version + 1
+                WHERE id IN ({placeholders}) AND COALESCE(sandbox_id, '') = ?
+                """,
+                (
+                    timestamp,
+                    workspace_context.user_id or operator_name,
+                    timestamp,
+                    1 if cloud_resp else 0,
+                    *source_ids,
+                    workspace_context.sandbox_id,
+                ),
             )
-            # Tombstone：阻止云端 GET /event-lines 把刚删的源 event_line 反向写回本地。
-            # 云端 DELETE /event-lines/{id} 限定 admin（cloud_backend:12663），merge 时
-            # 不调云端；下次 _upsert_cloud_event_line_shadow_local 会先查这张表，跳过写回。
-            # merged_to_id 进一步告诉 _upsert_cloud_task_shadow_local：从云端拉回 task 时
-            # 如果 eventLineId 指向源（已合并），自动重定向到这条 target，避免任务数缩水。
-            if merge_tombstone_scope is not None:
-                for source_row in source_rows:
-                    source_cloud_id = str(source_row["cloud_id"] or "").strip()
-                    if not source_cloud_id:
-                        continue
-                    source_local_id = str(source_row["id"] or "").strip()
-                    conn.execute(
-                        """
-                        INSERT INTO event_line_delete_tombstones(
-                            sandbox_id, organization_id, cloud_instance_id, cloud_id,
-                            local_id, deleted_at, merged_to_id, last_sync_error
-                        )
-                        VALUES(?, ?, ?, ?, ?, ?, ?, '')
-                        ON CONFLICT(
-                            sandbox_id, organization_id, cloud_instance_id, cloud_id
-                        ) DO UPDATE SET
-                            local_id = excluded.local_id,
-                            deleted_at = excluded.deleted_at,
-                            merged_to_id = excluded.merged_to_id,
-                            last_sync_error = ''
-                        """,
-                        (
-                            *merge_tombstone_scope,
-                            source_cloud_id,
-                            source_local_id,
-                            timestamp,
-                            target_id,
-                        ),
-                    )
             # 一条追溯记录，方便事后审计
             conn.execute(
                 """
@@ -49828,22 +49721,6 @@ def create_app(
             scope_id=target_id,
             priority="high",
         )
-        if has_cloud and (
-            not cloud_merge_succeeded or len(source_cloud_ids) != len(source_rows)
-        ):
-            # 云端 merge 不可达，或本次还包含没有 cloud_id 的纯本地源时，把本地合并后的
-            # 目标再 push 一次，确保 evidence_count 等目标字段不会停在云端旧值。
-            refreshed = state.db.fetchone(
-                "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
-                (target_id, workspace_context.sandbox_id),
-            )
-            if refreshed:
-                _sync_event_line_row_to_cloud(
-                    refreshed,
-                    forced_action="update" if refreshed["cloud_id"] else "create",
-                    context=cloud_context,
-                )
-
         final_row = state.db.fetchone(
             "SELECT * FROM event_lines WHERE id = ? AND COALESCE(sandbox_id, '') = ?",
             (target_id, workspace_context.sandbox_id),
@@ -49888,6 +49765,13 @@ def create_app(
 
     @app.delete("/api/v1/event-lines/{event_line_id}")
     def delete_event_line(event_line_id: str) -> dict:
+        del event_line_id
+        raise HTTPException(
+            status_code=410,
+            detail="事件线不再支持永久删除，请使用“结束并归档”。",
+        )
+        # Legacy purge code remains temporarily for audit comparison only.
+        # The unconditional 410 above keeps it out of the runtime lifecycle.
         workspace_context = _active_workspace_context_snapshot()
         _require_event_line_workspace_authorization(workspace_context)
         row = _event_line_in_workspace(event_line_id, workspace_context)
@@ -53466,6 +53350,44 @@ def create_app(
             response_body=result.model_dump(mode="json"),
         )
         return result
+
+    @app.post("/api/v1/clients/{client_id}/sync", response_model=ClientSummary)
+    def sync_client_now(client_id: str) -> ClientSummary:
+        workspace_context = _active_workspace_context_snapshot()
+        require_client_in_workspace(client_id, workspace_context)
+        scoped_context = _scoped_cloud_context_from_workspace(workspace_context)
+        if scoped_context is None:
+            return build_client_summary(client_id, workspace_context=workspace_context)
+        row = state.db.fetchone(
+            """
+            SELECT cloud_id, pending_sync_action
+            FROM clients
+            WHERE id = ? AND COALESCE(sandbox_id, '') = ?
+            """,
+            (client_id, workspace_context.sandbox_id),
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        action: Literal["create", "update"] = (
+            "update" if str(row["cloud_id"] or "").strip() else "create"
+        )
+        _try_cloud_sync_client(client_id, action, context=scoped_context)
+        updated = state.db.fetchone(
+            """
+            SELECT sync_status, last_sync_error
+            FROM clients
+            WHERE id = ? AND COALESCE(sandbox_id, '') = ?
+            """,
+            (client_id, workspace_context.sandbox_id),
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if str(updated["sync_status"] or "") != "synced":
+            raise HTTPException(
+                status_code=503,
+                detail=str(updated["last_sync_error"] or "项目尚未同步到组织云"),
+            )
+        return build_client_summary(client_id, workspace_context=workspace_context)
 
     @app.put("/api/v1/clients/{client_id}", response_model=ClientSummary)
     def update_client(client_id: str, payload: ClientMutationPayload) -> ClientSummary:
@@ -62652,7 +62574,26 @@ def create_app(
 
     @app.get("/api/v1/clients/{client_id}/goals", response_model=list[GoalRecord])
     def list_client_goals(client_id: str) -> list[GoalRecord]:
-        return workspace_for_client(client_id).goals
+        # Goals are an authoritative client-scoped fact.  Loading them must not
+        # construct the full client workspace (documents, cards, chat history,
+        # analyses, memory and jobs).  Weekly-review startup asks for at most a
+        # few goals per linked client; the former full-workspace dependency
+        # could turn that read into a source-registry-wide authority scan.
+        build_client_summary(client_id)
+        return [
+            GoalRecord(
+                id=str(row["id"]),
+                clientId=str(row["client_id"]),
+                title=str(row["title"]),
+                quarter=str(row["quarter"]),
+                progress=int(row["progress"]),
+                ownerName=str(row["owner_name"]),
+            )
+            for row in state.db.fetchall(
+                "SELECT * FROM goal_records WHERE client_id = ? ORDER BY updated_at DESC",
+                (client_id,),
+            )
+        ]
 
     @app.post("/api/v1/clients/{client_id}/goals", response_model=GoalRecord)
     def create_goal(client_id: str, payload: GoalPayload) -> GoalRecord:
@@ -72536,40 +72477,21 @@ def create_app(
         syncMode: str = Query("background"),
         projection: Literal["full", "summary"] = Query("full"),
     ) -> TaskBoardResponse:
-        # Opportunistically sync pending tasks when user views task board
-        Thread(target=sync_pending_tasks_if_due, daemon=True).start()
         _restore_local_completed_task_statuses()
         _repair_completed_task_collaboration_state()
-        # If cloud user, pull cloud tasks into local in BACKGROUND (non-blocking).
-        # 顾源源 6/7: 原本同步调用 _pull_cloud_tasks_to_local() 会让每次 /tasks 阻塞到云端
-        # /tasks 返回(N+1 慢查询可达 34s, 且 >30s TTL 时首尾相接拖垮后端, 组织设置等一起卡)。
-        # 改后台线程: 本地数据秒回, 云端异步拉, 下轮刷新。_pull 自带 in_flight+TTL 守卫, 不会风暴。
         pull_context = _capture_cloud_task_pull_context()
-        if pull_context:
-            if syncMode == "blocking":
-                finished = Event()
+        if pull_context and syncMode == "blocking":
+            # Workspace transitions intentionally wait for one complete authority
+            # pull. Keep it in this request instead of racing a background writer
+            # against the local read on the shared SQLite connection.
+            _pull_cloud_tasks_to_local(pull_context)
+            _restore_local_completed_task_statuses()
+            _repair_completed_task_collaboration_state()
 
-                def run_blocking_pull(ctx: ScopedCloudContext) -> None:
-                    try:
-                        _pull_cloud_tasks_to_local(ctx)
-                    finally:
-                        finished.set()
-
-                pull_thread = Thread(target=lambda ctx=pull_context: run_blocking_pull(ctx), daemon=True)
-                pull_thread.start()
-                pull_thread.join(timeout=12.0)
-                if not finished.is_set():
-                    logger.warning(
-                        "[CLOUD-TASK-PULL] bounded blocking sync timed out sandbox=%s organization=%s; continuing in background",
-                        pull_context.sandbox_id,
-                        pull_context.organization_id,
-                    )
-                _restore_local_completed_task_statuses()
-                _repair_completed_task_collaboration_state()
-            else:
-                Thread(target=lambda ctx=pull_context: _pull_cloud_tasks_to_local(ctx), daemon=True).start()
-        # LOCAL IS PRIMARY — always read from local SQLite
-        return TaskBoardResponse(
+        # LOCAL IS PRIMARY — build the visible response before starting any
+        # opportunistic background writers. Otherwise a slow cloud retry can take
+        # the shared SQLite lock first and make a purely local task-board read hang.
+        response = TaskBoardResponse(
             tasks=fetch_tasks(
                 "t.source_type != ?",
                 (AGENT_AUTO_SOURCE_TYPE,),
@@ -72578,6 +72500,10 @@ def create_app(
             lists=task_lists(),
             tags=task_tags(),
         )
+        Thread(target=sync_pending_tasks_if_due, daemon=True).start()
+        if pull_context and syncMode != "blocking":
+            Thread(target=lambda ctx=pull_context: _pull_cloud_tasks_to_local(ctx), daemon=True).start()
+        return response
 
     @app.get("/api/v1/tasks/{task_id}/detail", response_model=TaskRecord)
     def get_task_detail(task_id: str) -> TaskRecord:
@@ -74213,7 +74139,7 @@ def create_app(
             sync_context = None
         existing_scope_row = state.db.fetchone(
             """
-            SELECT id, client_id, event_line_id, project_module_id, project_flow_id,
+            SELECT id, scope_mode, client_id, event_line_id, project_module_id, project_flow_id,
                    last_client_mutation_session, last_client_mutation_order
             FROM tasks
             WHERE (id = ? OR cloud_id = ?)
@@ -74228,6 +74154,42 @@ def create_app(
             (task_id, task_id),
         ):
             raise HTTPException(status_code=404, detail="Task not found")
+        if existing_scope_row is not None and requested_fields.intersection(
+            {"clientId", "eventLineId", "scopeMode"}
+        ):
+            next_scope_mode_for_validation = (
+                payload.scopeMode
+                if "scopeMode" in requested_fields
+                else str(existing_scope_row["scope_mode"] or "COLLAB_SHARED")
+            )
+            if next_scope_mode_for_validation == "PERSONAL_ONLY":
+                next_client_for_validation = None
+                next_event_line_for_validation = None
+            else:
+                next_client_for_validation = (
+                    payload.clientId
+                    if "clientId" in requested_fields
+                    else (
+                        str(existing_scope_row["client_id"])
+                        if existing_scope_row["client_id"]
+                        else None
+                    )
+                )
+                next_event_line_for_validation = (
+                    payload.eventLineId
+                    if "eventLineId" in requested_fields
+                    else (
+                        str(existing_scope_row["event_line_id"])
+                        if existing_scope_row["event_line_id"]
+                        else None
+                    )
+                )
+            _normalize_task_client_and_event_line_refs(
+                next_client_for_validation,
+                next_event_line_for_validation,
+                workspace_context=workspace_context,
+                cloud_context=sync_context,
+            )
         try:
             client_mutation_order = max(0, int(str(client_mutation_order_header or "0").strip() or "0"))
         except ValueError:
@@ -74807,6 +74769,8 @@ def create_app(
         try:
             if not sync_context:
                 raise HTTPException(status_code=503, detail="当前组织需要重新登录")
+            if not _resolve_task_cloud_client_dependency(local_task_id, cloud_update_payload, context=sync_context):
+                raise HTTPException(status_code=409, detail="等待项目先同步到组织云")
             if not _resolve_task_cloud_event_line_dependency(local_task_id, cloud_update_payload, context=sync_context):
                 raise HTTPException(status_code=409, detail="等待事件线先同步到云端")
             response = scoped_cloud_request(
@@ -76118,6 +76082,57 @@ def create_app(
             raise HTTPException(status_code=404, detail="Task not found")
         return tasks[0]
 
+    def _delete_task_shadow_after_cloud_authority(
+        task_id: str,
+        workspace_context: WorkspaceContext,
+    ) -> None:
+        # The organization cloud already committed the authoritative delete.
+        # Remove only the matching sandbox mirror and rebuildable local projections.
+        state.db.begin_transaction()
+        try:
+            state.db.execute(
+                "DELETE FROM activity_logs WHERE entity_type = 'task' AND entity_id = ?",
+                (task_id,),
+            )
+            state.db.execute(
+                "DELETE FROM event_line_activities WHERE source_type = 'task_activity' AND source_id = ?",
+                (task_id,),
+            )
+            state.db.execute(
+                """
+                DELETE FROM memory_facts
+                WHERE ((scope_type = 'task' AND scope_id = ?) OR (source_type = 'task' AND source_id = ?))
+                  AND COALESCE(sandbox_id, '') = ?
+                """,
+                (task_id, task_id, workspace_context.sandbox_id),
+            )
+            state.db.execute(
+                "DELETE FROM task_context_brief_snapshots WHERE task_id = ?",
+                (task_id,),
+            )
+            state.db.execute(
+                "DELETE FROM task_understanding_cache WHERE task_id = ?",
+                (task_id,),
+            )
+            state.db.execute(
+                """
+                DELETE FROM tasks
+                WHERE id = ?
+                  AND COALESCE(sandbox_id, '') = ?
+                  AND (? = '' OR COALESCE(organization_id, '') = ?)
+                """,
+                (
+                    task_id,
+                    workspace_context.sandbox_id,
+                    workspace_context.organization_id,
+                    workspace_context.organization_id,
+                ),
+            )
+            state.db.commit_transaction()
+        except Exception:
+            state.db.rollback_transaction()
+            raise
+
     def _require_task_capability(
         task_id: str,
         capability: str,
@@ -76393,13 +76408,15 @@ def create_app(
             workspace_context,
             local_task_id,
             cloud_task_id,
-            _is_cloud_backed_task,
+            is_cloud_backed_task,
             cloud_context,
             session_user,
         ) = _resolve_task_action_scope(task_id)
         _require_task_capability(local_task_id, "return", workspace_context)
         actor_id = _task_action_actor_id(workspace_context, session_user)
-        if cloud_context and session_user is not None:
+        if cloud_context:
+            if session_user is None:
+                raise HTTPException(status_code=401, detail="当前工作区缺少有效的组织用户身份")
             try:
                 response = scoped_cloud_request(
                     cloud_context,
@@ -76407,7 +76424,12 @@ def create_app(
                     f"/api/v1/tasks/{cloud_task_id}/collaborators/{session_user.id}/return",
                     json_body={"reason": payload.reason},
                 )
-                _upsert_task_note_in_workspace(local_task_id, payload.reason, workspace_context)
+                if not isinstance(response, dict):
+                    raise HTTPException(status_code=502, detail="云端协作退回返回了无效数据")
+                deleted_cloud_id = str(response.get("deletedTaskId") or "").strip()
+                receipt = response.get("receipt")
+                if deleted_cloud_id != cloud_task_id or not isinstance(receipt, dict):
+                    raise HTTPException(status_code=502, detail="云端协作退回回执不完整")
                 _log_task_activity_in_workspace(
                     "task.reject",
                     local_task_id,
@@ -76415,15 +76437,26 @@ def create_app(
                     workspace_context,
                     session_user,
                 )
-                if isinstance(response, dict):
-                    with persisted_async_workspace_scope(workspace_context):
-                        _upsert_cloud_task_shadow_local(
-                            response,
-                            target_sandbox_id=workspace_context.sandbox_id,
-                        )
-                    return _task_record_in_workspace(local_task_id, workspace_context)
-            except Exception:
-                pass  # cloud down — reject locally
+                with persisted_async_workspace_scope(workspace_context):
+                    _delete_task_shadow_after_cloud_authority(local_task_id, workspace_context)
+                    receipt_local_id = _upsert_cloud_task_shadow_local(
+                        receipt,
+                        target_sandbox_id=workspace_context.sandbox_id,
+                    )
+                if not receipt_local_id:
+                    raise HTTPException(status_code=502, detail="任务已退回，但本机未能保存退回通知，请刷新重试")
+                _invalidate_cloud_task_board_cache()
+                return _task_record_in_workspace(receipt_local_id, workspace_context)
+            except HTTPException as error:
+                detail = error.detail or "未知错误"
+                raise HTTPException(
+                    status_code=error.status_code,
+                    detail=f"云端协作退回失败：{detail}",
+                ) from error
+            except Exception as error:
+                raise HTTPException(status_code=502, detail=f"云端协作退回失败：{error}") from error
+        if is_cloud_backed_task:
+            raise HTTPException(status_code=401, detail="当前组织需要重新登录后才能退回协作任务")
         timestamp = now_iso()
         # AUDIT-20260518-003 修复: 旧 fallback 把整条任务设为 rejected, 对多人协作过于粗暴 —
         # 一个协作者退回会让整条任务被拒绝/隐藏, 影响发起人和其他协作者. 与云端 ACL 语义不一致.
@@ -80989,6 +81022,97 @@ def create_app(
             "organization_id": workspace_context.organization_id,
         }
 
+    def _report_formal_mainline_snapshot(
+        event_line_row: Any,
+        workspace_context: WorkspaceContext,
+    ) -> dict[str, Any]:
+        """Return the current cloud-authoritative formal mainline for report work."""
+        cloud_event_line_id = str(
+            event_line_row["cloud_id"] or event_line_row["id"] or ""
+        ).strip()
+        if not cloud_event_line_id or not get_cloud_token():
+            raise HTTPException(
+                status_code=409,
+                detail="请先同步事件线并生成正式主线，再制作项目报告",
+            )
+        payload = cloud_request(
+            "GET",
+            f"/api/v1/event-lines/{cloud_event_line_id}/timeline-narrative",
+            timeout=15.0,
+        )
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="请先在“主线还原”中生成正式主线",
+            )
+        if str(payload.get("eventLineId") or "").strip() != cloud_event_line_id:
+            raise HTTPException(status_code=409, detail="正式主线与当前事件线不匹配")
+        if (
+            str(payload.get("outputKind") or "") != "formal_mainline"
+            or bool(payload.get("isStale"))
+            or str(payload.get("availabilityStatus") or "ready") != "ready"
+        ):
+            reason = str(payload.get("availabilityReason") or "").strip()
+            raise HTTPException(
+                status_code=409,
+                detail=reason or "正式主线已过期或尚未完成，请重新生成",
+            )
+        fingerprint = str(payload.get("inputFingerprint") or "").strip()
+        narrative_rev = int(payload.get("rev") or 0)
+        if not fingerprint or narrative_rev <= 0:
+            raise HTTPException(status_code=409, detail="正式主线缺少可验证的输入版本")
+        return payload
+
+    def _report_mainline_prompt(snapshot: dict[str, Any]) -> str:
+        lines: list[str] = []
+        headline = str(snapshot.get("headline") or "").strip()
+        opening = str(snapshot.get("opening") or "").strip()
+        closing = str(snapshot.get("closing") or "").strip()
+        if headline:
+            lines.append(f"- 主线概括：{headline}")
+        if opening:
+            lines.append(f"- 起因与背景：{opening}")
+        for index, raw_node in enumerate(snapshot.get("nodes") or [], start=1):
+            if not isinstance(raw_node, dict):
+                continue
+            node_time = str(raw_node.get("time") or "").strip()
+            title = str(raw_node.get("title") or "").strip() or f"节点 {index}"
+            narrative = str(raw_node.get("narrative") or "").strip()
+            prefix = f"{index}. {node_time} · " if node_time else f"{index}. "
+            lines.append(f"{prefix}{title}")
+            if narrative:
+                lines.append(f"   {narrative}")
+        if closing:
+            lines.append(f"- 当前进展与下一步：{closing}")
+        return "\n".join(lines)
+
+    def _require_report_run_current_mainline(
+        run_row: Any,
+        event_line_row: Any,
+        workspace_context: WorkspaceContext,
+    ) -> dict[str, Any]:
+        stored_rev = int(run_row["narrative_rev"] or 0)
+        stored_fingerprint = str(run_row["input_fingerprint"] or "").strip()
+        if stored_rev <= 0 or not stored_fingerprint:
+            raise HTTPException(
+                status_code=409,
+                detail="该历史生成记录没有正式主线版本，请重新生成报告骨架",
+            )
+        snapshot = _report_formal_mainline_snapshot(
+            event_line_row,
+            workspace_context,
+        )
+        if (
+            int(snapshot.get("rev") or 0) != stored_rev
+            or str(snapshot.get("inputFingerprint") or "").strip()
+            != stored_fingerprint
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="目标、里程碑或证据已经变化，请重新生成正式主线和报告骨架",
+            )
+        return snapshot
+
     def _report_output_directory(report_run_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", report_run_id):
             raise HTTPException(status_code=404, detail="报告任务不存在")
@@ -81053,6 +81177,29 @@ def create_app(
                     raw_path,
                 )
 
+    def _publish_report_output_path(
+        report_run_id: str,
+        file_format: Literal["docx", "pdf", "md"],
+        raw_path: object,
+    ) -> Path:
+        source = _validated_report_output_path(
+            raw_path,
+            report_run_id=report_run_id,
+            file_format=file_format,
+            require_exists=True,
+        )
+        marker = f".unpublished.{file_format}"
+        if not source.name.endswith(marker):
+            return source
+        target = _validated_report_output_path(
+            source.with_name(f"{source.name[:-len(marker)]}.{file_format}"),
+            report_run_id=report_run_id,
+            file_format=file_format,
+            require_exists=False,
+        )
+        os.replace(source, target)
+        return target
+
     _report_render_locks_guard = Lock()
     _report_render_locks: dict[str, Lock] = {}
 
@@ -81105,18 +81252,18 @@ def create_app(
         if not event_line_id:
             raise HTTPException(
                 status_code=400,
-                detail="共享报告必须选择一条明确的项目公开事件线",
+                detail="项目报告必须选择一条明确的事件线",
             )
         event_line_row = _event_line_in_workspace(event_line_id, workspace_context)
         _require_event_line_access(event_line_row, workspace_context, "contribute")
-        if not event_line_is_shared_memory_eligible(event_line_row):
-            raise HTTPException(
-                status_code=409,
-                detail="私密事件线不能直接生成共享报告",
-            )
+        output_scope = (
+            "shared"
+            if event_line_is_shared_memory_eligible(event_line_row)
+            else "private"
+        )
         event_client_id = str(event_line_row["primary_client_id"] or "").strip()
         if not event_client_id:
-            raise HTTPException(status_code=400, detail="事件线未绑定客户")
+            raise HTTPException(status_code=400, detail="事件线未绑定项目")
         event_client_row = require_client_in_workspace(event_client_id, workspace_context)
         canonical_client_id = str(event_client_row["id"] or "").strip()
         if client_id:
@@ -81124,10 +81271,14 @@ def create_app(
             if str(requested_client_row["id"] or "").strip() != canonical_client_id:
                 raise HTTPException(
                     status_code=400,
-                    detail="报告客户与事件线绑定客户不一致",
+                    detail="报告项目与事件线绑定项目不一致",
                 )
         client_id = canonical_client_id
         event_line_id = str(event_line_row["id"] or "").strip()
+        formal_mainline = _report_formal_mainline_snapshot(
+            event_line_row,
+            workspace_context,
+        )
 
         try:
             context = build_report_prompt_context(
@@ -81140,6 +81291,7 @@ def create_app(
                 intent_hint=intent_hint,
                 audience_hint=audience_hint,
                 tone_hint=tone_hint,
+                formal_mainline_context=_report_mainline_prompt(formal_mainline),
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -81150,10 +81302,11 @@ def create_app(
             """
             INSERT INTO report_runs (
                 id, client_id, event_line_id, sandbox_id, organization_id,
-                created_by, output_scope, period_start, period_end,
+                created_by, output_scope, narrative_rev, input_fingerprint,
+                period_start, period_end,
                 intent_hint, audience_hint, tone_hint, status,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'shared', ?, ?, ?, ?, ?,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                       'blueprint_pending', ?, ?)
             """,
             (
@@ -81163,6 +81316,9 @@ def create_app(
                 workspace_context.sandbox_id,
                 workspace_context.organization_id,
                 actor_id,
+                output_scope,
+                int(formal_mainline["rev"]),
+                str(formal_mainline["inputFingerprint"]),
                 period_start or None,
                 period_end or None,
                 intent_hint or None,
@@ -81239,8 +81395,13 @@ def create_app(
         )
 
         workspace_context = _active_workspace_context_snapshot()
-        run_row, _event_line_row, _client_row = _require_report_run_access(
+        run_row, event_line_row, _client_row = _require_report_run_access(
             report_run_id, workspace_context, "contribute",
+        )
+        formal_mainline = _require_report_run_current_mainline(
+            run_row,
+            event_line_row,
+            workspace_context,
         )
         if not run_row["blueprint_json"]:
             raise HTTPException(
@@ -81289,6 +81450,7 @@ def create_app(
                 intent_hint=run_row["intent_hint"] or "",
                 audience_hint=run_row["audience_hint"] or "",
                 tone_hint=run_row["tone_hint"] or "",
+                formal_mainline_context=_report_mainline_prompt(formal_mainline),
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -81310,8 +81472,13 @@ def create_app(
         def _run_background() -> None:
             def _background_can_write() -> bool:
                 try:
-                    _require_report_run_access(
+                    current_run, current_event_line, _ = _require_report_run_access(
                         report_run_id, workspace_context, "contribute",
+                    )
+                    _require_report_run_current_mainline(
+                        current_run,
+                        current_event_line,
+                        workspace_context,
                     )
                     return True
                 except HTTPException:
@@ -81429,8 +81596,13 @@ def create_app(
         )
 
         workspace_context = _active_workspace_context_snapshot()
-        run_row, _event_line_row, client_row = _require_report_run_access(
+        run_row, event_line_row, client_row = _require_report_run_access(
             report_run_id, workspace_context, "contribute",
+        )
+        _require_report_run_current_mainline(
+            run_row,
+            event_line_row,
+            workspace_context,
         )
         if not run_row["blueprint_json"]:
             raise HTTPException(
@@ -81641,18 +81813,42 @@ def create_app(
         # Rendering can be slow enough for membership or event-line authority to
         # change. Never publish the artifact path without a fresh authorization.
         try:
-            _require_report_run_access(report_run_id, workspace_context, "contribute")
+            current_run, current_event_line, _ = _require_report_run_access(
+                report_run_id,
+                workspace_context,
+                "contribute",
+            )
+            _require_report_run_current_mainline(
+                current_run,
+                current_event_line,
+                workspace_context,
+            )
         except Exception:
             _cleanup_unpublished_report_outputs(report_run_id, unpublished_paths)
             raise
+        keep_published = str(run_row["status"] or "") == "published"
+        if keep_published:
+            if docx_path is not None:
+                docx_path = _publish_report_output_path(
+                    report_run_id, "docx", docx_path,
+                )
+            if pdf_path is not None:
+                pdf_path = _publish_report_output_path(
+                    report_run_id, "pdf", pdf_path,
+                )
+            if md_path is not None:
+                md_path = _publish_report_output_path(
+                    report_run_id, "md", md_path,
+                )
         now_ts = datetime.utcnow().isoformat(timespec="seconds") + "Z"
         state.db.execute(
             "UPDATE report_runs SET docx_path=?, pdf_path=?, md_path=?, "
-            "status='rendered', error_message=NULL, updated_at=? WHERE id=?",
+            "status=?, error_message=NULL, updated_at=? WHERE id=?",
             (
                 str(docx_path) if docx_path else None,
                 str(pdf_path) if pdf_path else None,
                 str(md_path) if md_path else None,
+                "published" if keep_published else "rendered",
                 now_ts,
                 report_run_id,
             ),
@@ -81665,6 +81861,89 @@ def create_app(
             previous_unpublished_paths - current_paths,
         )
 
+        return get_report_run(report_run_id)
+
+    @app.post("/api/v1/reports/{report_run_id}/publish", response_model=ReportRunSummary)
+    def report_publish(report_run_id: str) -> ReportRunSummary:
+        """Confirm one rendered run as the saved report without creating a second truth."""
+        workspace_context = _active_workspace_context_snapshot()
+        row, event_line_row, _client_row = _require_report_run_access(
+            report_run_id, workspace_context, "contribute",
+        )
+        status = str(row["status"] or "")
+        if status == "published":
+            return _build_report_run_summary(row)
+        if status != "rendered":
+            raise HTTPException(status_code=409, detail="请先完成报告正文和文件生成")
+        _require_report_run_current_mainline(
+            row,
+            event_line_row,
+            workspace_context,
+        )
+
+        published_paths: dict[str, str | None] = {}
+        renamed: list[tuple[Path, Path]] = []
+        try:
+            for file_format in ("docx", "pdf", "md"):
+                raw_path = row[f"{file_format}_path"]
+                if not raw_path:
+                    published_paths[file_format] = None
+                    continue
+                source = _validated_report_output_path(
+                    raw_path,
+                    report_run_id=report_run_id,
+                    file_format=file_format,  # type: ignore[arg-type]
+                    require_exists=True,
+                )
+                target = _publish_report_output_path(
+                    report_run_id,
+                    file_format,  # type: ignore[arg-type]
+                    source,
+                )
+                if target != source:
+                    renamed.append((source, target))
+                published_paths[file_format] = str(target)
+            if not any(published_paths.values()):
+                raise HTTPException(status_code=409, detail="请先生成至少一种报告文件")
+            current_run, current_event_line, _ = _require_report_run_access(
+                report_run_id, workspace_context, "contribute",
+            )
+            _require_report_run_current_mainline(
+                current_run,
+                current_event_line,
+                workspace_context,
+            )
+            now_ts = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+            with state.db.transaction() as conn:
+                updated = conn.execute(
+                    """
+                    UPDATE report_runs
+                    SET docx_path = ?, pdf_path = ?, md_path = ?,
+                        status = 'published', error_message = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'rendered'
+                    """,
+                    (
+                        published_paths["docx"],
+                        published_paths["pdf"],
+                        published_paths["md"],
+                        now_ts,
+                        report_run_id,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise HTTPException(status_code=409, detail="报告状态已变化，请刷新后重试")
+        except Exception:
+            for source, target in reversed(renamed):
+                try:
+                    if target.exists() and not source.exists():
+                        os.replace(target, source)
+                except OSError:
+                    logger.exception(
+                        "Failed to roll back report publish path run=%s target=%s",
+                        report_run_id,
+                        target,
+                    )
+            raise
         return get_report_run(report_run_id)
 
     @app.get("/api/v1/reports/{report_run_id}/files/{file_format}")
@@ -81680,6 +81959,8 @@ def create_app(
         row, _event_line_row, _client_row = _require_report_run_access(
             report_run_id, workspace_context, "read",
         )
+        if str(row["status"] or "") != "published":
+            raise HTTPException(status_code=409, detail="请先保存报告，再下载文件")
         path_str = row[f"{file_format}_path"]
         if not path_str:
             raise HTTPException(
@@ -81737,6 +82018,8 @@ def create_app(
             id=str(row["id"]),
             client_id=str(row["client_id"]),
             event_line_id=row["event_line_id"],
+            narrative_rev=int(row["narrative_rev"] or 0),
+            input_fingerprint=str(row["input_fingerprint"] or ""),
             period_start=row["period_start"],
             period_end=row["period_end"],
             intent_hint=row["intent_hint"],

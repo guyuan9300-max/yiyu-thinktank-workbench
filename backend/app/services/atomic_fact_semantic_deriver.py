@@ -2,11 +2,10 @@
 
 服务: docs/V2.4_MASTER_PLAN.md § 阶段 1
 
-把 atomic_facts (第 3 层原料) 自动派生到 4 张语义表 (第 5/6 层):
+把 atomic_facts (第 3 层原料) 自动派生到可重建语义投影 (第 5/6 层):
 
   atomic_facts 中的内容           → 派生到                       → 故事卡段
   ─────────────────────────────────────────────────────────────────────
-  attribute 含日期 / time_anchor  → event_line_activities         → 段 4 时间线
   attribute 含'风险'/'卡点'/'担忧' → risk_signals                  → 段 8 风险
   attribute 含'承诺'/'下一步'/'交付' → commitments                  → 段 9 下一步
   attribute 含'判断'/'核心判断'/'用户判断' → strategic_thought_insights → 段 6 关键判断
@@ -74,86 +73,12 @@ def _attr_indicates_timeline(attr: str, value: str) -> bool:
 
 
 def derive_event_line_activities(db: _DbLike, client_id: str) -> int:
-    """atomic_facts → event_line_activities.
+    """Deprecated compatibility hook that never writes formal event-line facts.
 
-    策略:
-      1. 找 client 下所有 event_lines
-      2. 找 atomic_facts 中:
-         · time_anchor 非空, OR
-         · attribute / value 含日期标记
-      3. 用 source_fingerprint=atomic_fact_id 去重
-      4. 写入 event_line_activities
+    Atomic facts are AI-derived projections. A user-confirmed task, meeting or
+    attachment command must establish an event-line relationship.
     """
-    # 找 client 的 event_line (没有就跳过)
-    el_rows = db.fetchall(
-        "SELECT id FROM event_lines WHERE primary_client_id = ? LIMIT 1",
-        (client_id,),
-    )
-    if not el_rows:
-        logger.debug("派生时间线: client %s 无 event_line, 跳过", client_id)
-        return 0
-    event_line_id = dict(el_rows[0])["id"]
-
-    # 拉 atomic_facts
-    fact_rows = db.fetchall(
-        """SELECT id, subject_text, attribute, value_text, source_type,
-                  time_anchor, evidence_text, created_at
-           FROM atomic_facts
-           WHERE client_id = ? AND status = 'active'""",
-        (client_id,),
-    )
-    facts = [dict(r) for r in fact_rows]
-
-    # 已派生过的 source_id (用 source_id 字段 = atomic_fact_id)
-    existing_rows = db.fetchall(
-        """SELECT source_id FROM event_line_activities
-           WHERE event_line_id = ? AND source_type = 'atomic_fact'""",
-        (event_line_id,),
-    )
-    existing_ids = {dict(r)["source_id"] for r in existing_rows}
-
-    new_count = 0
-    for f in facts:
-        # 必须有时间锚 OR 文本含日期
-        has_time = f["time_anchor"] or _attr_indicates_timeline(f["attribute"], f["value_text"])
-        if not has_time:
-            continue
-        if f["id"] in existing_ids:
-            continue
-
-        happened_at = f["time_anchor"] or _extract_date_from_text(
-            f"{f['attribute']} {f['value_text']}"
-        ) or f["created_at"]
-
-        title = f"{f['subject_text']} · {f['attribute']}"[:200]
-        summary = (f["value_text"] or "")[:500]
-
-        actor_name = f["subject_text"][:80] if "李" in (f["subject_text"] or "") or \
-                     "王" in (f["subject_text"] or "") or "陈" in (f["subject_text"] or "") else "sys"
-
-        try:
-            db.execute(
-                """INSERT INTO event_line_activities (
-                    id, event_line_id, source_type, source_id, happened_at,
-                    actor_id, actor_name, title, summary, metadata_json,
-                    is_key, created_at
-                ) VALUES (?, ?, 'atomic_fact', ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
-                (
-                    f"ela_{uuid.uuid4().hex[:24]}",
-                    event_line_id, f["id"], happened_at,
-                    None, actor_name, title, summary,
-                    json.dumps({
-                        "source_type": f["source_type"],
-                        "atomic_fact_subject": f["subject_text"],
-                        "atomic_fact_attribute": f["attribute"],
-                    }, ensure_ascii=False),
-                    _now_iso(),
-                ),
-            )
-            new_count += 1
-        except Exception as exc:
-            logger.warning("派生 event_line_activities 失败 fact=%s: %s", f["id"], exc)
-    return new_count
+    return 0
 
 
 def _extract_date_from_text(text: str) -> str | None:
@@ -403,12 +328,7 @@ def derive_strategic_insights(db: _DbLike, client_id: str) -> int:
 
 
 def derive_all(db: _DbLike, client_id: str) -> DeriveResult:
-    """一次跑全部 4 个派生函数."""
-    try:
-        ela = derive_event_line_activities(db, client_id)
-    except Exception as exc:
-        logger.exception("derive_event_line_activities 失败: %s", exc)
-        ela = 0
+    """派生风险、承诺和判断等可重建投影，不写正式事件线."""
     try:
         risk = derive_risk_signals(db, client_id)
     except Exception as exc:
@@ -425,7 +345,7 @@ def derive_all(db: _DbLike, client_id: str) -> DeriveResult:
         logger.exception("derive_strategic_insights 失败: %s", exc)
         insight = 0
     return DeriveResult(
-        event_line_activities_new=ela,
+        event_line_activities_new=0,
         risk_signals_new=risk,
         commitments_new=com,
         strategic_insights_new=insight,

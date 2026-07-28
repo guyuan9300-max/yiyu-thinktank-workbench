@@ -778,6 +778,7 @@ def test_event_line_transfer_syncs_linked_task_client_ids_in_cloud():
             "title": "继续推进意向沟通",
             "priority": "high",
             "listId": "list-0",
+            "clientId": "client_demo_yellow_river",
             "eventLineId": event_line_id,
         },
         headers=headers,
@@ -805,11 +806,11 @@ def test_event_line_transfer_syncs_linked_task_client_ids_in_cloud():
     assert upload.status_code == 200, upload.text
     attachment_id = upload.json()["attachments"][0]["id"]
 
-    updated = client.patch(
-        f"/api/v1/event-lines/{event_line_id}",
+    updated = client.post(
+        f"/api/v1/event-lines/{event_line_id}/reparent",
         json={
-            "primaryClientId": target_client["id"],
-            "syncLinkedTaskClientIds": True,
+            "targetClientId": target_client["id"],
+            "expectedVersion": created.json()["version"],
         },
         headers=headers,
     )

@@ -652,8 +652,8 @@ class IngestPipeline:
                 from app.services.atomic_fact_semantic_deriver import derive_all
                 d = derive_all(self._db, client_id)
                 logger.info(
-                    "V2.5 auto-derive client=%s: ela+%d risk+%d com+%d insight+%d",
-                    client_id, d.event_line_activities_new,
+                    "V2.5 auto-derive client=%s: risk+%d com+%d insight+%d",
+                    client_id,
                     d.risk_signals_new, d.commitments_new, d.strategic_insights_new,
                 )
             except Exception as exc:

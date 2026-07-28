@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +15,10 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from app import main as app_main  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.services import local_memory  # noqa: E402
+from app.services.sandbox_registry import (  # noqa: E402
+    get_active_sandbox_id,
+    get_sandbox_setting,
+)
 from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
 
 
@@ -80,17 +86,48 @@ def _create_client_record(client: TestClient) -> str:
 
 
 def _create_private_event_line(client: TestClient, client_id: str) -> str:
-    response = client.post(
-        "/api/v1/event-lines",
-        json={
-            "name": "仅负责人可写的私密事件线",
-            "kind": "project_line",
-            "primaryClientId": client_id,
-            "visibilityScope": "private",
-        },
+    state = client.app.state.app_state
+    sandbox_id = get_active_sandbox_id(state.db)
+    sandbox = state.db.fetchone(
+        "SELECT organization_id FROM sandboxes WHERE id = ?",
+        (sandbox_id,),
     )
-    assert response.status_code == 200, response.text
-    return str(response.json()["id"])
+    assert sandbox is not None
+    session = json.loads(
+        get_sandbox_setting(
+            state.db,
+            sandbox_id,
+            "cloud_session_user_snapshot",
+            "{}",
+        )
+        or "{}"
+    )
+    actor_id = str(session.get("id") or "")
+    event_line_id = f"event_{uuid4().hex}"
+    now = datetime.now().isoformat()
+    state.db.execute(
+        """
+        INSERT INTO event_lines(
+            id, sandbox_id, organization_id, cloud_id, name, kind, status,
+            primary_client_id, owner_id, created_by_user_id,
+            participant_ids_json, visibility_scope, version, sync_status,
+            created_at, updated_at
+        ) VALUES(?, ?, ?, ?, '仅负责人可写的私密事件线', 'project_line',
+                 'active', ?, ?, ?, '[]', 'private', 1, 'synced', ?, ?)
+        """,
+        (
+            event_line_id,
+            sandbox_id,
+            str(sandbox["organization_id"] or ""),
+            event_line_id,
+            client_id,
+            actor_id,
+            actor_id,
+            now,
+            now,
+        ),
+    )
+    return event_line_id
 
 
 def _create_task(client: TestClient, client_id: str, event_line_id: str) -> str:
@@ -269,12 +306,14 @@ def test_attachment_preprocess_reauthorizes_before_file_ai_or_memory_access(
 
         db = client.app.state.app_state.db
         if boundary_change == "permission_revoked":
-            db.execute(
-                """
-                UPDATE event_lines
-                SET owner_id = 'replacement_owner', participant_ids_json = ?
-                WHERE id = ?
-                """,
+                db.execute(
+                    """
+                    UPDATE event_lines
+                    SET owner_id = 'replacement_owner',
+                        created_by_user_id = 'replacement_owner',
+                        participant_ids_json = ?
+                    WHERE id = ?
+                    """,
                 (json.dumps([]), event_line_id),
             )
         else:

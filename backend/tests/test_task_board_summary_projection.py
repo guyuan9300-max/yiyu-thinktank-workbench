@@ -27,13 +27,24 @@ def _insert_visible_task(client: TestClient, task_id: str, actor_id: str) -> Non
     db = client.app.state.app_state.db
     timestamp = now_iso()
     sandbox_id = get_active_sandbox_id(db)
+    client_id = f"client-{task_id}"
+    db.execute(
+        """
+        INSERT INTO clients(
+            id, sandbox_id, name, alias, domain, type, intro, stage,
+            created_at, updated_at
+        )
+        VALUES(?, ?, ?, '', '', 'project', '', 'active', ?, ?)
+        """,
+        (client_id, sandbox_id, f"{task_id}-project", timestamp, timestamp),
+    )
     db.execute(
         """
         INSERT INTO tasks(
             id, sandbox_id, organization_id, title, description, status, priority,
-            list_id, creator_id, owner_id, owner_name, ddl, source_type, tags_json,
+            list_id, client_id, creator_id, owner_id, owner_name, ddl, source_type, tags_json,
             created_at, updated_at
-        ) VALUES(?, ?, '', ?, ?, 'todo', 'normal', 'list-0', ?, ?, ?, '待确认',
+        ) VALUES(?, ?, '', ?, ?, 'todo', 'normal', 'list-0', ?, ?, ?, ?, '待确认',
                  'manual', '[]', ?, ?)
         """,
         (
@@ -41,6 +52,7 @@ def _insert_visible_task(client: TestClient, task_id: str, actor_id: str) -> Non
             sandbox_id,
             f"{task_id}-title",
             f"{task_id}-description",
+            client_id,
             "creator-other",
             actor_id,
             "当前操作者",
@@ -92,7 +104,7 @@ def _fake_memory_enrichment(call_ids: list[str]):
     return fake
 
 
-def test_summary_projection_skips_only_memory_enrichment_and_keeps_authority_contract(
+def test_summary_projection_skips_heavy_context_and_keeps_authority_contract(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -108,6 +120,7 @@ def test_summary_projection_skips_only_memory_enrichment_and_keeps_authority_con
         full_payload = full_response.json()
         full_task = next(task for task in full_payload["tasks"] if task["id"] == "summary-authority-task")
         assert "summary-authority-task" in calls
+        assert full_task["projectContext"] is not None
         assert full_task["memoryHints"] == ["深度背景提示"]
         assert full_task["backgroundReadiness"]["level"] == "high"
         assert full_task["linkedFactsPreview"][0]["factValue"] == "完整事实内容"
@@ -118,6 +131,7 @@ def test_summary_projection_skips_only_memory_enrichment_and_keeps_authority_con
         summary_payload = summary_response.json()
         summary_task = next(task for task in summary_payload["tasks"] if task["id"] == "summary-authority-task")
         assert calls == []
+        assert summary_task["projectContext"] is None
         assert summary_task["memoryHints"] == []
         assert summary_task["backgroundReadiness"] is None
         assert summary_task["linkedFactsPreview"] == []

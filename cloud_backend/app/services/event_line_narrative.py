@@ -12,6 +12,7 @@ LLM 失败时返回 stub 兜底, 不阻塞用户。
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import sqlite3
 import time
@@ -50,6 +51,8 @@ class NarrativeNodeOutput:
     linkedTaskIds: list[str]
     linkedActivityIds: list[str]
     linkedAttachmentIds: list[str]
+    evidenceSummary: str = ""
+    evidenceGaps: list[str] | None = None
 
 
 @dataclass
@@ -65,6 +68,12 @@ class TimelineNarrativeOutput:
     modelName: str
     updatedAt: str
     triggeredByDisplayName: str = ""
+    outputKind: str = "material_overview"
+    inputFingerprint: str = ""
+    isStale: bool = False
+    availabilityStatus: str = "ready"
+    availabilityReason: str = ""
+    missingRequirements: list[str] | None = None
 
 
 def _strip_to_json(raw: str) -> str:
@@ -86,7 +95,8 @@ def _collect_context(db, organization_id: str, event_line_id: str) -> dict[str, 
     # event_line_activities 云端没有 actor_name / is_key 字段
     activities = db.fetchall(
         """
-        SELECT id, source_type, source_id, happened_at, actor_id, title, summary
+        SELECT id, source_type, source_id, happened_at, actor_id, title, summary,
+               metadata_json
         FROM event_line_activities
         WHERE event_line_id=?
         ORDER BY happened_at ASC
@@ -98,7 +108,7 @@ def _collect_context(db, organization_id: str, event_line_id: str) -> dict[str, 
     tasks = db.fetchall(
         """
         SELECT id, title, description, progress_status, due_date, owner_id,
-               current_blocker, next_action, recent_decision
+               current_blocker, next_action, recent_decision, updated_at
         FROM tasks
         WHERE event_line_id=? AND organization_id=?
         ORDER BY created_at ASC
@@ -127,8 +137,91 @@ def _collect_context(db, organization_id: str, event_line_id: str) -> dict[str, 
         "attachments": [dict(r) for r in attachments],
     }
 
+def _normalized_input_state(ctx: dict[str, Any]) -> dict[str, Any]:
+    event_line = ctx["event_line"]
+    milestone_task_ids: list[str] = []
+    activity_state: list[dict[str, Any]] = []
+    for activity in ctx["activities"]:
+        try:
+            metadata = json.loads(activity.get("metadata_json") or "{}")
+        except (TypeError, ValueError):
+            metadata = {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if (
+            activity.get("source_type") == "task_activity"
+            and metadata.get("associationStatus") != "revoked"
+            and bool(metadata.get("isMilestone"))
+        ):
+            milestone_task_ids.append(str(activity.get("source_id") or ""))
+        activity_state.append(
+            {
+                "id": str(activity.get("id") or ""),
+                "sourceType": str(activity.get("source_type") or ""),
+                "sourceId": str(activity.get("source_id") or ""),
+                "happenedAt": str(activity.get("happened_at") or ""),
+                "summary": str(activity.get("summary") or ""),
+                "associationStatus": str(metadata.get("associationStatus") or ""),
+                "isMilestone": bool(metadata.get("isMilestone")),
+            }
+        )
+    tasks = [
+        {
+            "id": str(task.get("id") or ""),
+            "updatedAt": str(task.get("updated_at") or ""),
+            "title": str(task.get("title") or ""),
+            "description": str(task.get("description") or ""),
+        }
+        for task in ctx["tasks"]
+    ]
+    attachments = [
+        {
+            "id": str(item.get("id") or ""),
+            "taskId": str(item.get("task_id") or ""),
+            "title": str(item.get("title") or ""),
+            "summary": str(item.get("summary") or ""),
+        }
+        for item in ctx["attachments"]
+    ]
+    return {
+        "eventLine": {
+            "id": str(event_line.get("id") or ""),
+            "version": int(event_line.get("version") or 1),
+            "status": str(event_line.get("status") or ""),
+            "intent": str(event_line.get("intent") or "").strip(),
+            "summary": str(event_line.get("summary") or "").strip(),
+        },
+        "milestoneTaskIds": sorted(set(filter(None, milestone_task_ids))),
+        "activities": activity_state,
+        "tasks": tasks,
+        "attachments": attachments,
+    }
 
-def _build_user_prompt(ctx: dict[str, Any]) -> str:
+
+def _input_contract(ctx: dict[str, Any]) -> tuple[str, str, list[str], list[str]]:
+    state = _normalized_input_state(ctx)
+    missing: list[str] = []
+    if not state["eventLine"]["intent"]:
+        missing.append("目标")
+    milestone_task_ids = list(state["milestoneTaskIds"])
+    if not milestone_task_ids:
+        missing.append("人工里程碑")
+    fingerprint = hashlib.sha256(
+        json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return (
+        fingerprint,
+        "formal_mainline" if not missing else "material_overview",
+        missing,
+        milestone_task_ids,
+    )
+
+
+def _build_user_prompt(
+    ctx: dict[str, Any],
+    *,
+    output_kind: str,
+    milestone_task_ids: list[str],
+) -> str:
     el = ctx["event_line"]
     parts: list[str] = []
     parts.append(f"# 事件线本体")
@@ -201,6 +294,14 @@ def _build_user_prompt(ctx: dict[str, Any]) -> str:
             indent=2,
         )
     )
+    if output_kind == "formal_mainline":
+        parts.append(
+            "\n# 人工确认的里程碑\n"
+            + "\n".join(f"- [task:{task_id}]" for task_id in milestone_task_ids)
+            + "\n正式主线必须逐一覆盖这些里程碑，不得遗漏、替换或新增虚构里程碑。"
+        )
+    else:
+        parts.append("\n# 输出限制\n当前输入未达到正式主线条件，只能整理素材概览，不得冒充正式项目主线。")
     return "\n".join(parts)
 
 
@@ -259,6 +360,9 @@ def _stub_output(event_line_id: str, reason: str) -> TimelineNarrativeOutput:
         generator="stub",
         modelName="",
         updatedAt=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        availabilityStatus="blocked",
+        availabilityReason=reason,
+        missingRequirements=[],
     )
 
 
@@ -275,13 +379,21 @@ def regenerate_timeline_narrative(
     ai_model: str = "",
 ) -> TimelineNarrativeOutput:
     ctx = _collect_context(db, organization_id, event_line_id)
+    input_fingerprint, output_kind, missing_requirements, milestone_task_ids = _input_contract(ctx)
 
     if not ai_api_key or not ai_base_url or not ai_model:
         out = _stub_output(event_line_id, "当前组织 AI 配置未提供")
+        out.outputKind = output_kind
+        out.inputFingerprint = input_fingerprint
+        out.missingRequirements = missing_requirements
         _write_version(db, organization_id, out, triggered_by_user_id, triggered_by_display_name, trigger)
         return out
 
-    user_prompt = _build_user_prompt(ctx)
+    user_prompt = _build_user_prompt(
+        ctx,
+        output_kind=output_kind,
+        milestone_task_ids=milestone_task_ids,
+    )
     try:
         parsed = _call_llm(
             user_prompt,
@@ -291,11 +403,17 @@ def regenerate_timeline_narrative(
         )
     except Exception as exc:
         out = _stub_output(event_line_id, f"LLM 调用失败: {type(exc).__name__}: {exc}")
+        out.outputKind = output_kind
+        out.inputFingerprint = input_fingerprint
+        out.missingRequirements = missing_requirements
         _write_version(db, organization_id, out, triggered_by_user_id, triggered_by_display_name, trigger)
         return out
 
     if not isinstance(parsed, dict):
         out = _stub_output(event_line_id, "LLM 返回格式不合法")
+        out.outputKind = output_kind
+        out.inputFingerprint = input_fingerprint
+        out.missingRequirements = missing_requirements
         _write_version(db, organization_id, out, triggered_by_user_id, triggered_by_display_name, trigger)
         return out
 
@@ -304,6 +422,10 @@ def regenerate_timeline_narrative(
     for idx, n in enumerate(nodes_raw):
         if not isinstance(n, dict):
             continue
+        linked_task_ids = [str(x) for x in (n.get("linkedTaskIds") or []) if x]
+        linked_activity_ids = [str(x) for x in (n.get("linkedActivityIds") or []) if x]
+        linked_attachment_ids = [str(x) for x in (n.get("linkedAttachmentIds") or []) if x]
+        evidence_count = len(linked_task_ids) + len(linked_activity_ids) + len(linked_attachment_ids)
         nodes.append(
             NarrativeNodeOutput(
                 id=f"narrative-{event_line_id}-{idx + 1}",
@@ -311,9 +433,11 @@ def regenerate_timeline_narrative(
                 title=str(n.get("title") or "").strip()[:200],
                 narrative=str(n.get("narrative") or "").strip()[:800],
                 confidence=str(n.get("confidence") or "medium"),
-                linkedTaskIds=[str(x) for x in (n.get("linkedTaskIds") or []) if x],
-                linkedActivityIds=[str(x) for x in (n.get("linkedActivityIds") or []) if x],
-                linkedAttachmentIds=[str(x) for x in (n.get("linkedAttachmentIds") or []) if x],
+                linkedTaskIds=linked_task_ids,
+                linkedActivityIds=linked_activity_ids,
+                linkedAttachmentIds=linked_attachment_ids,
+                evidenceSummary=f"关联 {evidence_count} 项正式材料" if evidence_count else "",
+                evidenceGaps=[] if evidence_count else ["缺少可追溯材料"],
             )
         )
 
@@ -334,6 +458,9 @@ def regenerate_timeline_narrative(
         modelName=ai_model,
         updatedAt=time.strftime("%Y-%m-%dT%H:%M:%S"),
         triggeredByDisplayName=triggered_by_display_name or "",
+        outputKind=output_kind,
+        inputFingerprint=input_fingerprint,
+        missingRequirements=missing_requirements,
     )
     _write_version(db, organization_id, output, triggered_by_user_id, triggered_by_display_name, trigger)
     return output
@@ -367,8 +494,8 @@ def _write_version(
         (id, organization_id, event_line_id, rev, headline, opening, closing,
          nodes_json, overall_confidence, generator, model_name,
          triggered_by_user_id, triggered_by_display_name, trigger, is_latest,
-         created_at, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+         created_at, updated_at, input_fingerprint, output_kind, missing_requirements_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
         """,
         (
             f"eln_{uuid.uuid4().hex[:12]}",
@@ -387,6 +514,9 @@ def _write_version(
             trigger,
             now,
             now,
+            output.inputFingerprint,
+            output.outputKind,
+            json.dumps(output.missingRequirements or [], ensure_ascii=False),
         ),
     )
 
@@ -416,10 +546,16 @@ def get_latest_narrative(db, organization_id: str, event_line_id: str) -> Timeli
             linkedTaskIds=list(n.get("linkedTaskIds") or []),
             linkedActivityIds=list(n.get("linkedActivityIds") or []),
             linkedAttachmentIds=list(n.get("linkedAttachmentIds") or []),
+            evidenceSummary=str(n.get("evidenceSummary") or ""),
+            evidenceGaps=list(n.get("evidenceGaps") or []),
         )
         for n in nodes_raw
         if isinstance(n, dict)
     ]
+    ctx = _collect_context(db, organization_id, event_line_id)
+    current_fingerprint, _current_kind, current_missing, _milestones = _input_contract(ctx)
+    stored_fingerprint = str(row["input_fingerprint"] or "")
+    is_stale = bool(stored_fingerprint and stored_fingerprint != current_fingerprint)
     return TimelineNarrativeOutput(
         eventLineId=str(row["event_line_id"]),
         rev=int(row["rev"]),
@@ -432,4 +568,14 @@ def get_latest_narrative(db, organization_id: str, event_line_id: str) -> Timeli
         modelName=str(row["model_name"] or ""),
         updatedAt=str(row["updated_at"] or ""),
         triggeredByDisplayName=str(row["triggered_by_display_name"] or ""),
+        outputKind=str(row["output_kind"] or "material_overview"),
+        inputFingerprint=stored_fingerprint,
+        isStale=is_stale,
+        availabilityStatus="stale" if is_stale else "ready",
+        availabilityReason="目标、里程碑或证据已经变化，请重新生成主线" if is_stale else "",
+        missingRequirements=(
+            json.loads(row["missing_requirements_json"] or "[]")
+            if str(row["missing_requirements_json"] or "").strip()
+            else current_missing
+        ),
     )

@@ -87,6 +87,14 @@ def create_task(
     start_date: str | None = None,
 ) -> dict:
     today = datetime.now().strftime("%Y-%m-%d")
+    event_line_client_id = None
+    if event_line_id:
+        event_line_row = client.app.state.app_state.db.fetchone(
+            "SELECT primary_client_id FROM event_lines WHERE id = ?",
+            (event_line_id,),
+        )
+        assert event_line_row is not None
+        event_line_client_id = str(event_line_row["primary_client_id"] or "").strip() or None
     response = client.post(
         "/api/v1/tasks",
         json={
@@ -98,6 +106,7 @@ def create_task(
             "dueDate": due_date or f"{today}T18:00",
             "collaboratorIds": collaborator_ids or [],
             "ownerId": owner_id,
+            "clientId": event_line_client_id,
             "eventLineId": event_line_id,
         },
         headers=headers,
@@ -336,6 +345,15 @@ def test_weekly_review_and_event_line_queries_return_personal_summaries(tmp_path
     organization_id = save_org_feishu_integration(client, headers, monkeypatch)
     disable_outbound_feishu(monkeypatch, client)
     seed_delivery_target(client, organization_id, user["id"], "ou_admin")
+    timestamp = cloud_main.now_iso()
+    client.app.state.app_state.db.execute(
+        """
+        INSERT INTO clients(id, organization_id, name, alias, created_at, updated_at)
+        VALUES('client_demo_yellow_river', ?, '飞书查询测试项目', '飞书查询测试项目', ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (organization_id, timestamp, timestamp),
+    )
 
     review_response = client.post(
         "/api/v1/reviews/weekly",
@@ -357,6 +375,7 @@ def test_weekly_review_and_event_line_queries_return_personal_summaries(tmp_path
             "name": "飞书桥联调",
             "kind": "coordination_line",
             "status": "active",
+            "primaryClientId": "client_demo_yellow_river",
             "participantIds": [user["id"]],
         },
         headers=headers,

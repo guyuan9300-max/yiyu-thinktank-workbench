@@ -2804,6 +2804,12 @@ export async function createClient(payload: ClientMutationPayload) {
   });
 }
 
+export async function syncClient(id: string) {
+  return request<ClientSummary>(`/api/v1/clients/${encodeURIComponent(id)}/sync`, {
+    method: 'POST',
+  });
+}
+
 export async function updateClient(id: string, payload: ClientMutationPayload) {
   return request<ClientSummary>(`/api/v1/clients/${id}`, {
     method: 'PUT',
@@ -5756,6 +5762,27 @@ export async function getEventLineReportSnapshot(id: string) {
   return request<EventLineReportSnapshot>(`/api/v1/event-lines/${id}/report-snapshot`);
 }
 
+export async function polishEventLineGoal(id: string, text: string) {
+  return request<import('../../shared/types.js').EventLineDraft>(`/api/v1/event-lines/${id}/goal-polish`, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+}
+
+export async function draftEventLineBackground(id: string, instruction: string = '') {
+  return request<import('../../shared/types.js').EventLineDraft>(`/api/v1/event-lines/${id}/background-draft`, {
+    method: 'POST',
+    body: JSON.stringify({ instruction }),
+  });
+}
+
+export async function analyzeEventLineReadiness(id: string) {
+  return request<import('../../shared/types.js').EventLineReadinessAnalysis>(
+    `/api/v1/event-lines/${id}/readiness-analysis`,
+    { method: 'POST' },
+  );
+}
+
 export async function getEventLineTaskCandidates(
   id: string,
   options: { q?: string; scope?: 'client' | 'organization'; limit?: number } = {},
@@ -5772,7 +5799,7 @@ export async function getEventLineTaskCandidates(
 export async function linkTaskToEventLine(
   eventLineId: string,
   taskId: string,
-  expectedUpdatedAt: string,
+  expectedVersion: number,
   allowReassign: boolean,
 ) {
   return request<{
@@ -5782,7 +5809,7 @@ export async function linkTaskToEventLine(
     previousEventLine?: EventLine | null;
   }>(`/api/v1/event-lines/${eventLineId}/tasks/${taskId}/link`, {
     method: 'POST',
-    body: JSON.stringify({ expectedUpdatedAt, allowReassign }),
+    body: JSON.stringify({ expectedVersion, allowReassign }),
   });
 }
 
@@ -5790,7 +5817,7 @@ export async function setEventLineTaskMilestone(
   eventLineId: string,
   taskId: string,
   isMilestone: boolean,
-  expectedUpdatedAt: string,
+  expectedVersion: number,
 ) {
   return request<{
     eventLine: EventLine;
@@ -5798,7 +5825,7 @@ export async function setEventLineTaskMilestone(
     activity?: import('../../shared/types').EventLineActivity | null;
   }>(`/api/v1/event-lines/${eventLineId}/tasks/${taskId}/milestone`, {
     method: 'PATCH',
-    body: JSON.stringify({ isMilestone, expectedUpdatedAt }),
+    body: JSON.stringify({ isMilestone, expectedVersion }),
   });
 }
 
@@ -5820,21 +5847,40 @@ export async function updateEventLine(id: string, payload: Partial<EventLineMuta
   });
 }
 
-export async function closeEventLine(id: string) {
-  return request<{ status: string }>(`/api/v1/event-lines/${id}/close`, {
+export async function previewEventLineReparent(id: string, targetClientId: string) {
+  const query = new URLSearchParams({ targetClientId });
+  return request<{
+    eventLineId: string;
+    eventLineName: string;
+    currentClientId?: string | null;
+    currentClientName?: string | null;
+    targetClientId: string;
+    targetClientName: string;
+    taskCount: number;
+    taskAttachmentCount: number;
+    eventLineAttachmentCount: number;
+    reportCount: number;
+  }>(`/api/v1/event-lines/${id}/reparent-preview?${query.toString()}`);
+}
+
+export async function reparentEventLine(id: string, targetClientId: string, expectedVersion: number) {
+  return request<EventLine>(`/api/v1/event-lines/${id}/reparent`, {
     method: 'POST',
+    body: JSON.stringify({ targetClientId, expectedVersion }),
   });
 }
 
-export async function reopenEventLine(id: string) {
-  return request<{ status: string }>(`/api/v1/event-lines/${id}/reopen`, {
+export async function closeEventLine(id: string, expectedVersion: number) {
+  return request<{ status: string; version?: number }>(`/api/v1/event-lines/${id}/close`, {
     method: 'POST',
+    body: JSON.stringify({ expectedVersion }),
   });
 }
 
-export async function deleteEventLine(id: string) {
-  return request<{ status: string; counts?: Record<string, number> }>(`/api/v1/event-lines/${id}`, {
-    method: 'DELETE',
+export async function reopenEventLine(id: string, expectedVersion: number) {
+  return request<{ status: string; version?: number }>(`/api/v1/event-lines/${id}/reopen`, {
+    method: 'POST',
+    body: JSON.stringify({ expectedVersion }),
   });
 }
 
@@ -5845,21 +5891,48 @@ export async function retryEventLineSync(id: string) {
   );
 }
 
-export async function previewEventLineMerge(targetId: string, sourceIds: string[]) {
+export async function previewEventLineMerge(targetId: string, sourceIds: string[], expectedVersion: number) {
   return request<import('../../shared/types').EventLineMergePreview>(
     `/api/v1/event-lines/${targetId}/merge-preview`,
     {
       method: 'POST',
-      body: JSON.stringify({ sourceIds }),
+      body: JSON.stringify({ sourceIds, expectedVersion }),
     },
   );
 }
 
-export async function mergeEventLines(targetId: string, sourceIds: string[]) {
+export async function mergeEventLines(targetId: string, sourceIds: string[], expectedVersion: number) {
   return request<EventLine>(`/api/v1/event-lines/${targetId}/merge`, {
     method: 'POST',
-    body: JSON.stringify({ sourceIds }),
+    body: JSON.stringify({ sourceIds, expectedVersion }),
   });
+}
+
+export async function uploadEventLineAttachment(
+  eventLineId: string,
+  file: File,
+  options?: { title?: string; purpose?: string; relatedTaskId?: string | null },
+) {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (options?.title?.trim()) formData.append('title', options.title.trim());
+  if (options?.purpose?.trim()) formData.append('purpose', options.purpose.trim());
+  if (options?.relatedTaskId?.trim()) formData.append('relatedTaskId', options.relatedTaskId.trim());
+  const idempotencyKey = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `event-line-attachment-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return requestForm<{ id: string; parseStatus?: string; parseError?: string | null }>(
+    `/api/v1/event-lines/${eventLineId}/attachments`,
+    formData,
+    { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey } },
+  );
+}
+
+export async function confirmEventLineAttachmentParse(eventLineId: string, attachmentId: string) {
+  return request<{ status: string; attachmentId: string; jobId?: string | null }>(
+    `/api/v1/event-lines/${eventLineId}/attachments/${attachmentId}/confirm-parse`,
+    { method: 'POST' },
+  );
 }
 
 export async function getTaskPlanLink(taskId: string) {
@@ -6521,6 +6594,15 @@ export async function renderReport(
 ): Promise<import('../../shared/types.js').ReportRunSummary> {
   return request<import('../../shared/types.js').ReportRunSummary>(
     `/api/v1/reports/${encodeURIComponent(reportRunId)}/render?format=${format}`,
+    { method: 'POST' },
+  );
+}
+
+export async function publishReportRun(
+  reportRunId: string,
+): Promise<import('../../shared/types.js').ReportRunSummary> {
+  return request<import('../../shared/types.js').ReportRunSummary>(
+    `/api/v1/reports/${encodeURIComponent(reportRunId)}/publish`,
     { method: 'POST' },
   );
 }

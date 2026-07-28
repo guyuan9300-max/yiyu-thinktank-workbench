@@ -13,27 +13,43 @@ import {
   RefreshCw,
   AlertTriangle,
   ArrowRight,
+  Check,
+  Link2,
+  Search,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type {
   EventLineReportSnapshot,
   EventLineReportAttachment,
   EventLineActivity,
-  EventLineTaskCandidate,
   EventLineTimelineNode as BackendEventLineTimelineNode,
   EventLineTimelineNodeKind as BackendEventLineTimelineNodeKind,
+  EventLineTaskCandidate,
+  EventLineDraft,
+  EventLineReadinessAnalysis,
+  ReportFileFormat,
+  ReportRunSummary,
   Task,
 } from '../../../shared/types.js';
 import {
-  getEventLineReportSnapshot,
+  draftEventLineBackground,
+  analyzeEventLineReadiness,
   getEventLineTaskCandidates,
-  getOrgModelProfile,
   linkTaskToEventLine,
+  getEventLineReportSnapshot,
+  getEventLineTimelineNarrative,
+  getLatestReportRun,
+  getReportFileDownloadUrl,
+  polishEventLineGoal,
+  regenerateEventLineTimelineNarrative,
+  confirmEventLineAttachmentParse,
   setEventLineTaskMilestone,
   updateEventLine,
-  getEventLineTimelineNarrative,
-  regenerateEventLineTimelineNarrative,
+  uploadEventLineAttachment,
 } from '../../lib/api.js';
 import type { EventLineTimelineNarrative, EventLineNarrativeNode } from '../../../shared/types';
+import AIReportGeneratorModal from '../reports/AIReportGeneratorModal.js';
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -48,7 +64,7 @@ type EditableActivity = EventLineActivity & {
   hidden?: boolean;
 };
 
-type ReportDraft = {
+export type ReportDraft = {
   eventLineName: string;
   summary: string;
   activities: EditableActivity[];
@@ -59,55 +75,8 @@ type ReportDraft = {
   timelineNodes?: EventLineTimelineNode[];
 };
 
-type PreviewCard = {
-  label: string;
-  value: string;
-  note: string;
-};
-
-type PreviewSection = {
-  index: string;
-  title: string;
-  pages: string;
-  summary: string;
-};
-
-type PreviewModel = {
-  hasRenderableContent: boolean;
-  organizationName: string;
-  brandCaption: string;
-  reportTitle: string;
-  reportSubtitle: string;
-  coverSummary: string;
-  coreJudgment: string;
-  coreJudgmentNote: string;
-  reviewWindow: string;
-  kindLabel: string;
-  statusLabel: string;
-  statusTone: string;
-  clientName: string;
-  audienceLabel: string;
-  departmentName: string;
-  ownerName: string;
-  snapshotAtLabel: string;
-  participantNames: string[];
-  participantSummary: string;
-  supportCards: PreviewCard[];
-  tocSections: PreviewSection[];
-  reviewQuestions: string[];
-  deliverables: string[];
-  readingSteps: string[];
-  readingIntro: string;
-  pageOneNote: string;
-  pageTwoNote: string;
-  emptyStateTitle: string;
-  emptyStateDescription: string;
-};
-
 type EventLineMaterialGroupKey = 'core' | 'review' | 'supplement' | 'system';
-type EventLineMaterialTabKey = EventLineMaterialGroupKey | 'gaps';
 type EventLineMaterialBundleKind = 'task' | 'activity' | 'loose' | 'system';
-type EventLineWorkspaceSection = 'context' | 'milestones' | 'evidence' | 'timeline' | 'blueprint' | 'report';
 
 type EventLineMaterialAttachmentGroup = {
   id: string;
@@ -192,6 +161,13 @@ type EventLineTimelineModel = {
   systemNodes: EventLineTimelineNode[];
 };
 
+type EvidenceTaskRow = {
+  task: Task;
+  attachments: EventLineReportAttachment[];
+  isMilestone: boolean;
+  happenedAt: string;
+};
+
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
@@ -199,10 +175,13 @@ type EventLineTimelineModel = {
 const SOURCE_TYPE_LABELS: Record<string, string> = {
   task_activity: '任务',
   meeting: '会议',
+  meeting_minute: '会议纪要',
   support_request: '支持请求',
   review: '复核',
   attachment: '附件',
   manual_note: '备注',
+  document_ingest: '历史系统推荐',
+  atomic_fact: '历史系统推荐',
 };
 
 const EVENT_LINE_KIND_LABELS: Record<string, string> = {
@@ -238,7 +217,7 @@ const TASK_STATUS_LABELS: Record<string, string> = {
 };
 
 const TIMELINE_KIND_LABELS: Record<EventLineTimelineNodeKind, string> = {
-  project_start: '项目启动',
+  project_start: '事件线建立',
   material_intake: '材料入库',
   project_review: '项目复盘',
   continuing_task: '持续推进',
@@ -251,34 +230,6 @@ const TIMELINE_KIND_LABELS: Record<EventLineTimelineNodeKind, string> = {
   attachment_bundle: '附件材料',
   admin_material: '行政材料',
   system: '系统痕迹',
-};
-
-const MATERIAL_GROUP_META: Record<EventLineMaterialTabKey, { label: string; description: string; emptyText: string }> = {
-  core: {
-    label: '核心素材',
-    description: '可直接支撑交接、汇报或阶段判断的材料',
-    emptyText: '还没有识别出可直接进入汇报的核心素材。',
-  },
-  review: {
-    label: '待确认',
-    description: '重复、多版本、测试文件或来源不完整的材料',
-    emptyText: '当前没有需要确认的素材。',
-  },
-  supplement: {
-    label: '补充素材',
-    description: '背景、过程、零散说明和辅助材料',
-    emptyText: '当前没有补充素材。',
-  },
-  system: {
-    label: '系统痕迹',
-    description: '创建、更新、任务变更和附件上传流水',
-    emptyText: '当前没有系统痕迹。',
-  },
-  gaps: {
-    label: '待补项',
-    description: '根据当前快照自动识别的材料缺口',
-    emptyText: '当前没有明显材料缺口。',
-  },
 };
 
 const MATERIAL_CORE_KEYWORDS = /(会议纪要|纪要|方案|报告|清单|复盘|提纲|设计|输出|交付|诊断|汇报|关键决策|决策|证据|资助方|成果|项目设计|合同|协议|报销|票据|发票|凭证|回签|结项)/u;
@@ -304,11 +255,6 @@ function isBootstrapActivity(activity: EditableActivity): boolean {
   return text.includes('创建事件线') || text.includes('created event line');
 }
 
-function isMeaningfulPreviewActivity(activity: EditableActivity): boolean {
-  if (isBootstrapActivity(activity)) return false;
-  return Boolean(previewActivitySummary(activity) || previewActivityTitle(activity));
-}
-
 function formatTs(iso: string) {
   if (!iso) return '';
   return iso.slice(0, 16).replace('T', ' ');
@@ -317,6 +263,30 @@ function formatTs(iso: string) {
 function formatDateLabel(iso?: string | null) {
   if (!iso) return '待补充';
   return iso.slice(0, 10).replace(/-/g, '.');
+}
+
+function taskBusinessDate(task: Task) {
+  return normalizeText(
+    task.scheduledStartAt
+    || task.startDate
+    || task.dueDate
+    || task.deadlineAt
+    || task.ddl,
+  );
+}
+
+function compareTasksByBusinessDate(left: Task, right: Task) {
+  const leftDate = taskBusinessDate(left);
+  const rightDate = taskBusinessDate(right);
+  if (leftDate && rightDate) {
+    const compared = leftDate.localeCompare(rightDate);
+    if (compared !== 0) return compared;
+  } else if (leftDate) {
+    return -1;
+  } else if (rightDate) {
+    return 1;
+  }
+  return normalizeText(left.title).localeCompare(normalizeText(right.title), 'zh-CN');
 }
 
 function truncateText(value: string | null | undefined, maxLength: number) {
@@ -334,13 +304,6 @@ function dedupeStrings(items: Array<string | null | undefined>) {
   return Array.from(
     new Set(items.map((item) => normalizeText(item)).filter(Boolean)),
   );
-}
-
-function formatReadableList(items: string[], limit = 4) {
-  const normalized = dedupeStrings(items);
-  if (normalized.length === 0) return '';
-  if (normalized.length <= limit) return normalized.join('、');
-  return `${normalized.slice(0, limit).join('、')} 等`;
 }
 
 function previewActivityTitle(activity: EditableActivity) {
@@ -416,11 +379,53 @@ function resolveAttachmentOpenUrl(att: EventLineReportAttachment, backendBaseUrl
 }
 
 function attachmentDisplayTags(att: EventLineReportAttachment) {
+  const parseLabel = attachmentParseStatusLabel(att.parseStatus);
   return [
     att.sourceKind === 'task_attachment' ? '强相关' : '原始文件',
-    att.documentId ? '已入本轮材料' : '待确认',
-    att.parseStatus === 'ready' ? '已解析' : '',
+    att.documentId ? '已建立资料记录' : '待建立资料记录',
+    parseLabel,
   ].filter(Boolean);
+}
+
+const ATTACHMENT_PARSE_STATUS_LABELS: Record<string, string> = {
+  uploaded: '已上传，尚未解析',
+  queued: '等待解析',
+  parsing: '正在解析',
+  ready: '解析完成',
+  partial_ready: '部分内容可用',
+  failed: '解析失败',
+  missing_source: '缺少原文件',
+  missing_document: '待建立资料记录',
+  pending: '等待解析',
+  unparsed: '尚未解析',
+};
+
+function attachmentParseStatusLabel(status: string | null | undefined) {
+  const normalized = normalizeText(status).toLowerCase();
+  return ATTACHMENT_PARSE_STATUS_LABELS[normalized] || (normalized ? '状态待确认' : '尚未解析');
+}
+
+function isAttachmentParsePending(att: EventLineReportAttachment) {
+  return ['queued', 'parsing', 'pending', 'running'].includes(
+    normalizeText(att.parseJobStatus || att.parseStatus).toLowerCase(),
+  );
+}
+
+function canRetryAttachmentParse(att: EventLineReportAttachment) {
+  return ['event_line_attachment', 'task_attachment'].includes(normalizeText(att.sourceKind))
+    && ['failed', 'missing_source', 'missing_document'].includes(normalizeText(att.parseStatus).toLowerCase());
+}
+
+function canStartAttachmentParse(att: EventLineReportAttachment) {
+  return ['event_line_attachment', 'task_attachment'].includes(normalizeText(att.sourceKind))
+    && !isAttachmentParsePending(att)
+    && ['', 'uploaded', 'unparsed'].includes(normalizeText(att.parseStatus).toLowerCase());
+}
+
+function isHistoricalSuggestionActivity(activity: EditableActivity) {
+  return activity.includeInNarrative === false
+    || activity.associationStatus === 'historical_suggestion'
+    || ['document_ingest', 'atomic_fact'].includes(activity.sourceType);
 }
 
 function isTestAttachment(att: EventLineReportAttachment) {
@@ -440,7 +445,7 @@ function isSystemTraceActivity(activity: EditableActivity) {
   const summary = previewActivitySummary(activity);
   const text = `${title} ${summary}`;
   if (isBootstrapActivity(activity) || isAttachmentUploadTrace(activity)) return true;
-  if (eventType === 'updated' || eventType === 'created' || eventType === 'report_export') return true;
+  if (eventType === 'updated' || eventType === 'created') return true;
   if (SYSTEM_TRACE_KEYWORDS.test(text)) return true;
   return false;
 }
@@ -606,6 +611,24 @@ function deriveEventLineMaterialModel(snapshot: EventLineReportSnapshot, draft: 
         missingDownloadCount: analysis.missingDownloadCount || undefined,
       });
     }
+    for (const activity of draft.activities.filter(isHistoricalSuggestionActivity)) {
+      const title = previewActivityTitle(activity);
+      groups.review.push({
+        id: `historical-suggestion:${activity.id}`,
+        group: 'review',
+        kind: 'activity',
+        title,
+        summary: truncateText(previewActivitySummary(activity) || title, 180),
+        sourceLabel: SOURCE_TYPE_LABELS[activity.sourceType] || '历史系统推荐',
+        happenedAt: activity.happenedAt,
+        actorName: activity.actorName,
+        statusLabel: '历史推荐，未确认',
+        tags: ['历史系统推荐', '不参与主线'],
+        warnings: ['这是旧版系统推测产生的关联，尚未由用户确认为正式证据。'],
+        attachments: [],
+        attachmentGroups: [],
+      });
+    }
     for (const key of Object.keys(groups) as EventLineMaterialGroupKey[]) {
       groups[key] = groups[key].sort(materialTimeDesc);
     }
@@ -745,6 +768,25 @@ function deriveEventLineMaterialModel(snapshot: EventLineReportSnapshot, draft: 
     const task = activity.sourceType === 'task_activity' ? taskMap.get(activity.sourceId) : undefined;
     const taskText = task ? `${task.title} ${task.desc || ''}` : '';
     const text = `${title} ${summary} ${taskText}`;
+
+    if (isHistoricalSuggestionActivity(activity)) {
+      pushMaterial({
+        id: `historical-suggestion:${activity.id}`,
+        group: 'review',
+        kind: 'activity',
+        title,
+        summary: truncateText(summary || title, 160),
+        sourceLabel: sourceLabel || '历史系统推荐',
+        happenedAt: activity.happenedAt,
+        actorName: activity.actorName,
+        statusLabel: '历史推荐，未确认',
+        tags: ['历史系统推荐', '不参与主线'],
+        warnings: ['这是旧版系统推测产生的关联，尚未由用户确认为正式证据。'],
+        attachments: [],
+        attachmentGroups: [],
+      });
+      continue;
+    }
 
     if (isSystemTraceActivity(activity)) {
       pushMaterial({
@@ -899,6 +941,7 @@ function deriveEventLineTimelineModel(snapshot: EventLineReportSnapshot, draft: 
   const activityIdsByTask = new Map<string, string[]>();
   const systemNodes: EventLineTimelineNode[] = [];
   for (const activity of draft.activities || []) {
+    if (isHistoricalSuggestionActivity(activity)) continue;
     const metadata = activity.metadata || {};
     const metadataTaskId = normalizeText((metadata as Record<string, unknown>).taskId as string | undefined);
     const taskId = activity.sourceType === 'task_activity' ? normalizeText(activity.sourceId) : metadataTaskId;
@@ -931,14 +974,14 @@ function deriveEventLineTimelineModel(snapshot: EventLineReportSnapshot, draft: 
     mainNodes.push({
       id: `event-line:${snapshot.eventLine.id}:overview`,
       kind: 'project_milestone',
-      title: '项目启动',
+      title: '事件线建立',
       time: snapshot.eventLine.createdAt || draft.snapshotAt,
       summary: truncateText(normalizeText(snapshot.eventLine.intent) || normalizeText(snapshot.eventLine.summary), 220),
       sourceActivityIds: [],
       attachments: [],
       evidenceSummary: '',
       warnings: [],
-      tags: ['项目启动'],
+      tags: ['事件线建立'],
       actorName: snapshot.eventLine.ownerName,
       ownerName: snapshot.eventLine.ownerName,
     });
@@ -1032,6 +1075,7 @@ function deriveEventLineTimelineModel(snapshot: EventLineReportSnapshot, draft: 
   }
 
   const nonSystemActivities = (draft.activities || [])
+    .filter((activity) => !isHistoricalSuggestionActivity(activity))
     .filter((activity) => !isSystemTraceActivity(activity))
     .filter((activity) => !(activity.sourceType === 'task_activity' && taskMap.has(activity.sourceId)))
     .filter((activity) => previewActivitySummary(activity) || MATERIAL_ACTIVITY_KEYWORDS.test(`${previewActivityTitle(activity)} ${previewActivitySummary(activity)}`));
@@ -1103,286 +1147,7 @@ function buildEventLineTimelineModel(snapshot: EventLineReportSnapshot, draft: R
   };
 }
 
-function previewPageLabel(index: number, isLast: boolean) {
-  const startPage = 3 + index * 2;
-  if (isLast) return `P${String(startPage).padStart(2, '0')}+`;
-  return `P${String(startPage).padStart(2, '0')}-P${String(startPage + 1).padStart(2, '0')}`;
-}
-
-function buildCoreJudgmentText({
-  blockerText,
-  decisionText,
-  nextStepText,
-  latestSignals,
-}: {
-  blockerText: string;
-  decisionText: string;
-  nextStepText: string;
-  latestSignals: string[];
-}) {
-  if (decisionText && nextStepText) {
-    return `已形成“${truncateText(decisionText, 28)}”，当前要把“${truncateText(nextStepText, 28)}”继续推进到明确结果。`;
-  }
-  if (blockerText && nextStepText) {
-    return `当前卡点是“${truncateText(blockerText, 28)}”，需要围绕“${truncateText(nextStepText, 28)}”继续收束责任人与时间点。`;
-  }
-  if (decisionText) {
-    return `最近已经形成“${truncateText(decisionText, 34)}”，下一步重点是确认这个判断是否真正带动了后续推进。`;
-  }
-  if (nextStepText) {
-    return `当前最需要盯住的是“${truncateText(nextStepText, 34)}”，确保这一步不再停留在口头判断。`;
-  }
-  if (latestSignals.length >= 2) {
-    return `最近的关键推进集中在“${truncateText(latestSignals[0], 26)}”和“${truncateText(latestSignals[1], 26)}”。`;
-  }
-  if (latestSignals.length === 1) {
-    return `目前最值得关注的进展是“${truncateText(latestSignals[0], 40)}”。`;
-  }
-  return '当前资料不足，建议先补活动记录、阶段判断或附件材料，再生成对外汇报。';
-}
-
-function deriveReportPreview(
-  snapshot: EventLineReportSnapshot,
-  draft: ReportDraft,
-  visibleActivities: EditableActivity[],
-  organizationName: string,
-): PreviewModel {
-  const eventLine = snapshot.eventLine;
-  const sortedActivities = [...visibleActivities].sort((left, right) => left.happenedAt.localeCompare(right.happenedAt));
-  const meaningfulActivities = sortedActivities.filter((activity) => isMeaningfulPreviewActivity(activity));
-  const keyActivities = meaningfulActivities.filter((activity) => isKeyActivity(activity));
-  const milestoneSource = keyActivities.length > 0 ? keyActivities : meaningfulActivities;
-  const latestMilestone = milestoneSource[milestoneSource.length - 1] || null;
-  const latestMilestoneSignal = latestMilestone
-    ? previewActivitySummary(latestMilestone) || previewActivityTitle(latestMilestone)
-    : '';
-  const latestSignals = milestoneSource
-    .slice(-2)
-    .reverse()
-    .map((activity) => previewActivitySummary(activity) || previewActivityTitle(activity));
-  const clientName = normalizeText(eventLine.primaryClientName);
-  const kindLabel = EVENT_LINE_KIND_LABELS[eventLine.kind] || '事件线';
-  const statusLabel = EVENT_LINE_STATUS_LABELS[eventLine.status] || eventLine.status;
-  const statusTone = EVENT_LINE_STATUS_TONE[eventLine.status] || EVENT_LINE_STATUS_TONE.archived;
-  const blockerText = normalizeText(eventLine.currentBlocker);
-  const decisionText = normalizeText(eventLine.recentDecision);
-  const nextStepText = normalizeText(eventLine.nextStep);
-  const ownerName = normalizeText(eventLine.ownerName) || '待指定负责人';
-  const departmentName = normalizeText(eventLine.primaryDepartmentName) || '未设置归属部门';
-  const attachmentCount = draft.attachments.length;
-  const taskCount = draft.tasks.length;
-  const completedTaskCount = draft.tasks.filter((task) => task.status === 'done').length;
-  const pendingTaskCount = draft.tasks.filter((task) => !['done', 'rejected'].includes(task.status)).length;
-  const participantSummary = formatReadableList(draft.participantNames, 4) || ownerName;
-  const familySummary = attachmentFamilySummary(draft.attachments);
-  const startAt = sortedActivities[0]?.happenedAt || eventLine.createdAt || snapshot.snapshotAt;
-  const endAt = sortedActivities[sortedActivities.length - 1]?.happenedAt || snapshot.snapshotAt || eventLine.updatedAt;
-  const reviewWindow = `${formatDateLabel(startAt)} - ${formatDateLabel(endAt)}`;
-  const hasNarrativeEvidence = [
-    normalizeText(eventLine.intent),
-    normalizeText(draft.summary),
-    normalizeText(eventLine.summary),
-    blockerText,
-    decisionText,
-    nextStepText,
-  ].some((item) => item.length >= 6);
-  const hasRenderableContent = (
-    meaningfulActivities.length >= 2
-    || (meaningfulActivities.length >= 1 && (attachmentCount > 0 || taskCount > 0))
-    || hasNarrativeEvidence
-    || attachmentCount > 0
-    || taskCount >= 2
-  );
-
-  const reportTitle = normalizeText(draft.eventLineName) || normalizeText(eventLine.name) || '事件线汇报';
-  const reportSubtitle = clientName ? `${clientName} · ${kindLabel}汇报` : `${kindLabel}汇报`;
-  const normalizedOrganizationName = normalizeText(organizationName) || '当前组织';
-  const emptySummaryFallback = '当前资料不足，暂无法生成模拟汇报。请先在素材清单中补充活动说明、阶段判断或附件材料。';
-  const coverSummarySource = (
-    normalizeText(eventLine.intent)
-      || normalizeText(draft.summary)
-      || normalizeText(eventLine.summary)
-      || (hasRenderableContent ? latestMilestoneSignal : '')
-  );
-  const coverSummary = truncateText(
-    coverSummarySource || emptySummaryFallback,
-    122,
-  ) || emptySummaryFallback;
-
-  const contentScaleValue = `关键 ${milestoneSource.length} / 活动 ${sortedActivities.length}`;
-  const contentScaleNote = `附件 ${attachmentCount} · 任务 ${taskCount}`;
-
-  const sectionSeeds = [
-    {
-      title: '事件背景与目标',
-      summary: truncateText(
-        normalizeText(eventLine.intent)
-          || normalizeText(draft.summary)
-          || normalizeText(eventLine.summary)
-          || `${kindLabel}当前处于“${statusLabel}”，需要先补充阶段背景与目标说明。`,
-        82,
-      ),
-    },
-    {
-      title: '关键里程碑',
-      summary: milestoneSource.length > 0
-        ? truncateText(`已记录 ${milestoneSource.length} 条关键活动，最近一条是“${previewActivityTitle(latestMilestone || milestoneSource[0])}”。`, 82)
-        : '尚未沉淀关键里程碑，建议先在素材清单里补充活动记录。',
-    },
-    {
-      title: '任务推进',
-      summary: taskCount > 0
-        ? truncateText(`关联任务 ${taskCount} 条，已完成 ${completedTaskCount} 条，待推进 ${pendingTaskCount} 条。${nextStepText ? `当前下一步是“${nextStepText}”。` : ''}`, 82)
-        : '当前没有关联任务，建议补充执行动作、责任人和时间点。',
-    },
-    {
-      title: '材料与证据',
-      summary: attachmentCount > 0 || eventLine.evidenceCount > 0
-        ? truncateText(`当前已有 ${attachmentCount} 份附件，材料类型覆盖 ${familySummary.detailedText}。证据计数 ${eventLine.evidenceCount}。`, 82)
-        : '暂未沉淀附件材料，导出时只能依赖活动描述与阶段判断。',
-    },
-    {
-      title: '风险与阻点',
-      summary: blockerText
-        ? truncateText(`当前主要阻点是“${blockerText}”，需要核对是否已有明确应对动作。`, 82)
-        : pendingTaskCount > 0
-          ? truncateText(`仍有 ${pendingTaskCount} 条未完成任务需要推进，建议重点关注依赖关系与节奏风险。`, 82)
-          : '当前没有突出的阻点记录，但仍建议在复盘中核对潜在风险。',
-    },
-    {
-      title: '决策与下一步',
-      summary: decisionText || nextStepText
-        ? truncateText(`最近决策：${decisionText || '待补充'}。下一步：${nextStepText || '待补充'}。`, 82)
-        : latestMilestoneSignal
-          ? truncateText(`可以从最近活动“${latestMilestoneSignal}”继续推演下一步动作。`, 82)
-          : '尚未形成明确的下一步动作，建议先补阶段判断。',
-    },
-  ];
-
-  if (draft.participantNames.length > 0 || normalizeText(eventLine.ownerName) || normalizeText(eventLine.primaryDepartmentName)) {
-    sectionSeeds.push({
-      title: '协作与责任',
-      summary: truncateText(`负责人 ${ownerName}，归属 ${departmentName}，当前参与者 ${participantSummary}。`, 82),
-    });
-  }
-
-  const tocSections = sectionSeeds.slice(0, 7).map((section, index, array) => ({
-    index: String(index + 1).padStart(2, '0'),
-    title: section.title,
-    pages: previewPageLabel(index, index === array.length - 1),
-    summary: section.summary,
-  }));
-
-  const readingSteps = dedupeStrings([
-    blockerText ? `先看风险与阻点，确认“${truncateText(blockerText, 18)}”是否已有应对动作。` : '',
-    pendingTaskCount > 0 ? `再看任务推进，优先识别 ${pendingTaskCount} 条未完成任务里最影响节奏的部分。` : '',
-    attachmentCount > 0 ? `随后核对材料与证据，确认现有 ${attachmentCount} 份附件是否足够支撑当前判断。` : '',
-    nextStepText ? `最后检查下一步“${truncateText(nextStepText, 18)}”是否已经落实到责任人与时间点。` : '',
-  ]);
-  while (readingSteps.length < 3) {
-    readingSteps.push(
-      [
-        '先建立这条事件线当前的阶段判断，再回到活动和附件核对事实依据。',
-        '把关键活动、关联任务和当前阻点对齐，避免只看动作不看收束程度。',
-        '最后确认下一步动作是否足够明确，便于直接用于后续协作或导出。',
-      ][readingSteps.length],
-    );
-  }
-
-  const reviewQuestions = dedupeStrings([
-    blockerText ? `当前阻点“${truncateText(blockerText, 22)}”是否已经拆成了具体应对动作？` : '',
-    decisionText ? `最近形成的关键决策“${truncateText(decisionText, 22)}”会怎样影响后续推进？` : '',
-    nextStepText ? `下一步“${truncateText(nextStepText, 22)}”是否已经落实到责任人与时间点？` : '',
-    pendingTaskCount > 0 ? `剩余 ${pendingTaskCount} 条未完成任务里，哪一条最影响整体推进节奏？` : '',
-    attachmentCount > 0 ? `现有 ${attachmentCount} 份材料是否足以支撑当前判断与对外汇报？` : '',
-    milestoneSource.length > 0 ? '最近关键活动能否证明这条事件线确实产生了阶段性进展？' : '',
-  ]).slice(0, 4);
-  while (reviewQuestions.length < 4) {
-    reviewQuestions.push(
-      [
-        '这条事件线目前最需要被看清的阶段判断是什么？',
-        '有哪些事实已经足够明确，哪些判断仍需要补材料验证？',
-        '如果现在导出汇报，最容易被追问的缺口会是什么？',
-        '下一步最应该推动的动作，是否已经写到可以执行的程度？',
-      ][reviewQuestions.length],
-    );
-  }
-
-  const deliverables = dedupeStrings([
-    milestoneSource.length > 0 ? `${milestoneSource.length} 条关键活动摘要与时间线` : '',
-    taskCount > 0 ? `${taskCount} 条关联任务推进状态` : '',
-    attachmentCount > 0 ? `${attachmentCount} 份附件材料（${familySummary.shortText}）` : '',
-    draft.participantNames.length > 0 || normalizeText(eventLine.ownerName) ? '参与人名单与责任分工说明' : '',
-    blockerText || decisionText || nextStepText ? '当前阻点、近期决策与下一步建议' : '',
-    '导出时间与快照范围说明',
-  ]).slice(0, 6);
-
-  return {
-    hasRenderableContent,
-    organizationName: normalizedOrganizationName,
-    brandCaption: 'EVENT LINE REPORT',
-    reportTitle,
-    reportSubtitle,
-    coverSummary,
-    coreJudgment: buildCoreJudgmentText({
-      blockerText,
-      decisionText,
-      nextStepText,
-      latestSignals,
-    }),
-    coreJudgmentNote: dedupeStrings([
-      decisionText ? `最近决策：${truncateText(decisionText, 28)}` : '',
-      blockerText ? `当前阻点：${truncateText(blockerText, 28)}` : '',
-      nextStepText ? `下一步：${truncateText(nextStepText, 28)}` : '',
-      milestoneSource.length > 0 ? `最近关键活动 ${milestoneSource.length} 条` : '',
-    ]).slice(0, 2).join(' · ') || '当前仅能基于已有快照生成基础判断，建议继续补充活动说明与附件。',
-    reviewWindow,
-    kindLabel,
-    statusLabel,
-    statusTone,
-    clientName,
-    audienceLabel: participantSummary || '待补充参与信息',
-    departmentName,
-    ownerName,
-    snapshotAtLabel: formatDateLabel(snapshot.snapshotAt),
-    participantNames: draft.participantNames,
-    participantSummary,
-    supportCards: [
-      {
-        label: '汇报类型',
-        value: '事件线汇报',
-        note: `${kindLabel} · ${statusLabel}`,
-      },
-      {
-        label: '时间范围',
-        value: reviewWindow,
-        note: `快照日期 ${formatDateLabel(snapshot.snapshotAt)}`,
-      },
-      {
-        label: '内容规模',
-        value: contentScaleValue,
-        note: contentScaleNote,
-      },
-    ],
-    tocSections,
-    reviewQuestions,
-    deliverables,
-    readingSteps: readingSteps.slice(0, 3),
-    readingIntro: hasRenderableContent
-      ? `先快速建立这条${kindLabel}的阶段判断，再回到里程碑、任务推进、材料证据与后续动作逐项核对。`
-      : '当前资料还不足以组织完整模拟汇报，建议先切到素材清单补充活动说明、任务状态或附件材料。',
-    pageOneNote: hasRenderableContent
-      ? `${kindLabel} · ${statusLabel} · 快照 ${formatDateLabel(snapshot.snapshotAt)}`
-      : '当前资料不足，建议先切换到素材清单补资料。',
-    pageTwoNote: hasRenderableContent
-      ? '目录依据当前事件线快照自动生成，已包含关键活动、任务、附件和下一步信息。'
-      : '目录页仅在形成足够阶段信息后展示。',
-    emptyStateTitle: '资料不足，暂无法生成模拟汇报',
-    emptyStateDescription: '当前事件线缺少足够的活动、任务、附件或阶段判断。先到素材清单里补活动说明、任务状态或附件材料，再回来预览更合适。',
-  };
-}
-
-/* ------------------------------------------------------------------ */
+ /* ------------------------------------------------------------------ */
 /*  DocContentViewer — loads and displays document text content         */
 /* ------------------------------------------------------------------ */
 
@@ -1579,16 +1344,24 @@ type Props = {
   eventLineId: string;
   backendBaseUrl: string;
   onClose: () => void;
-  /** 切换到 R0~R3 "AI 主理人"完整报告流程（关本面板 → 开 AI 报告 Modal）。 */
-  onOpenAIReport?: (target: { eventLineName: string; clientName: string }) => void;
+  onOpenAIReport?: (target: { eventLineName: string; clientName?: string | null }) => void;
+  onOpenTask?: (task: Task) => void;
+  onDownloadReport?: (localPath: string, fileName: string) => Promise<void>;
 };
 
-export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onClose, onOpenAIReport }: Props) {
+export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onClose, onOpenAIReport, onOpenTask }: Props) {
   const [snapshot, setSnapshot] = useState<EventLineReportSnapshot | null>(null);
-  const [organizationName, setOrganizationName] = useState('');
-  const [exportProgress, setExportProgress] = useState<{ stage: string; detail: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [materialActionError, setMaterialActionError] = useState<string | null>(null);
+  const [uploadingMaterial, setUploadingMaterial] = useState(false);
+  const [retryingAttachmentId, setRetryingAttachmentId] = useState<string | null>(null);
+  const [materialUploadOpen, setMaterialUploadOpen] = useState(false);
+  const [materialUploadTaskId, setMaterialUploadTaskId] = useState('');
+  const [materialUploadName, setMaterialUploadName] = useState('');
+  const [materialUploadPurpose, setMaterialUploadPurpose] = useState('');
+  const [materialUploadFile, setMaterialUploadFile] = useState<File | null>(null);
+  const eventLineVersionRef = useRef(1);
 
   /* Local editable draft — built from immutable cloud snapshot */
   const [draft, setDraft] = useState<ReportDraft | null>(null);
@@ -1597,22 +1370,49 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
   const [docsExpandedActivities, setDocsExpandedActivities] = useState<Set<string>>(new Set());
   const [imagesExpandedActivities, setImagesExpandedActivities] = useState<Set<string>>(new Set());
   const [showSystemTraces, setShowSystemTraces] = useState(false);
-  const [viewMode, setViewMode] = useState<'timeline' | 'tasks' | 'report'>('timeline');
-  const [activeWorkspaceSection, setActiveWorkspaceSection] = useState<EventLineWorkspaceSection>('timeline');
-  const [activeMaterialTab, setActiveMaterialTab] = useState<EventLineMaterialTabKey>('core');
-  const [taskCandidateQuery, setTaskCandidateQuery] = useState('');
-  const [taskCandidates, setTaskCandidates] = useState<EventLineTaskCandidate[]>([]);
-  const [taskCandidatesLoading, setTaskCandidatesLoading] = useState(false);
-  const [taskMutationId, setTaskMutationId] = useState('');
-  const [taskMutationError, setTaskMutationError] = useState<string | null>(null);
-
-  /* Track which attachments are expanded (legacy, kept for export) */
-  const [expandedAttachments, setExpandedAttachments] = useState<Set<string>>(new Set());
+  const [viewMode, setViewMode] = useState<'context' | 'milestones' | 'evidence' | 'timeline' | 'blueprint' | 'report'>('context');
 
   /* P1 主线还原 LLM 叙事 */
   const [timelineNarrative, setTimelineNarrative] = useState<EventLineTimelineNarrative | null>(null);
   const [narrativeRegenerating, setNarrativeRegenerating] = useState(false);
   const [narrativeError, setNarrativeError] = useState<string | null>(null);
+
+  /* 人工确认的主线事实；AI 只把草稿放回编辑框。 */
+  const [goalText, setGoalText] = useState('');
+  const [backgroundText, setBackgroundText] = useState('');
+  const [goalAction, setGoalAction] = useState<'polish' | 'save' | null>(null);
+  const [goalMessage, setGoalMessage] = useState<string | null>(null);
+  const [goalError, setGoalError] = useState<string | null>(null);
+  const [goalFailedAction, setGoalFailedAction] = useState<'polish' | 'save' | null>(null);
+  const [backgroundAction, setBackgroundAction] = useState<'draft' | 'save' | null>(null);
+  const [backgroundMessage, setBackgroundMessage] = useState<string | null>(null);
+  const [backgroundError, setBackgroundError] = useState<string | null>(null);
+  const [backgroundFailedAction, setBackgroundFailedAction] = useState<'draft' | 'save' | null>(null);
+  const [backgroundDraftCitations, setBackgroundDraftCitations] = useState<EventLineDraft['citations']>([]);
+  const [backgroundDraftWarning, setBackgroundDraftWarning] = useState<string | null>(null);
+  const [readinessAnalysis, setReadinessAnalysis] = useState<EventLineReadinessAnalysis | null>(null);
+  const [readinessAnalysisLoading, setReadinessAnalysisLoading] = useState(false);
+  const [readinessAnalysisError, setReadinessAnalysisError] = useState<string | null>(null);
+  const [readinessAnalysisExpanded, setReadinessAnalysisExpanded] = useState(true);
+  const [expandedNarrativeNodes, setExpandedNarrativeNodes] = useState<Set<string>>(new Set());
+  const [taskCandidates, setTaskCandidates] = useState<EventLineTaskCandidate[]>([]);
+  const [taskSearch, setTaskSearch] = useState('');
+  const [taskSearchScope, setTaskSearchScope] = useState<'client' | 'organization'>('client');
+  const [taskCandidateState, setTaskCandidateState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [taskCandidateError, setTaskCandidateError] = useState<string | null>(null);
+  const [linkingTaskId, setLinkingTaskId] = useState<string | null>(null);
+  const [taskLinkError, setTaskLinkError] = useState<string | null>(null);
+  const [milestoneTaskId, setMilestoneTaskId] = useState<string | null>(null);
+  const [milestoneError, setMilestoneError] = useState<string | null>(null);
+  const [latestReportRun, setLatestReportRun] = useState<ReportRunSummary | null>(null);
+  const [reportListState, setReportListState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [reportListError, setReportListError] = useState<string | null>(null);
+  const [reportActionId, setReportActionId] = useState<string | null>(null);
+  const [reportDraft, setReportDraft] = useState<ReportRunSummary | null>(null);
+  const [reportDraftState, setReportDraftState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [reportDraftError, setReportDraftError] = useState<string | null>(null);
+  const [snapshotRefreshError, setSnapshotRefreshError] = useState<string | null>(null);
+  const reportLoadIdRef = useRef(0);
 
   /* 加载已有叙事 */
   useEffect(() => {
@@ -1628,7 +1428,7 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
   }, [eventLineId]);
 
   const handleRegenerateNarrative = async () => {
-    if (!eventLineId || narrativeRegenerating) return;
+    if (!eventLineId || narrativeRegenerating || snapshot?.canEdit === false) return;
     setNarrativeRegenerating(true);
     setNarrativeError(null);
     try {
@@ -1650,6 +1450,11 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
           ? 'text-rose-700 bg-rose-50 ring-rose-200'
           : 'text-amber-700 bg-amber-50 ring-amber-200';
     const timeLabel = node.time ? (node.time.slice(0, 10) || node.time) : '时间待补';
+    const expanded = expandedNarrativeNodes.has(node.id);
+    const linkedTasks = (snapshot?.tasks || []).filter((task) => node.linkedTaskIds.includes(task.id));
+    const linkedAttachments = (snapshot?.attachments || []).filter((attachment) => node.linkedAttachmentIds.includes(attachment.id));
+    const linkedActivities = (snapshot?.activities || []).filter((activity) => node.linkedActivityIds?.includes(activity.id));
+    const evidenceCount = linkedTasks.length + linkedAttachments.length + linkedActivities.length;
     return (
       <article key={node.id} className="group relative pl-8">
         <div className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-gray-900" />
@@ -1667,12 +1472,62 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
               <span className="text-[11px] text-gray-400 tabular-nums">{timeLabel}</span>
             </div>
             <p className="mt-2 text-[14px] leading-relaxed text-gray-700">{node.narrative}</p>
-            {(node.linkedTaskIds.length > 0 || node.linkedAttachmentIds.length > 0) && (
-              <p className="mt-2 text-[10px] tracking-wide uppercase text-gray-400">
-                关联 ·
-                {node.linkedTaskIds.length > 0 && ` ${node.linkedTaskIds.length} 任务`}
-                {node.linkedAttachmentIds.length > 0 && ` ${node.linkedAttachmentIds.length} 附件`}
+            {node.evidenceSummary && (
+              <p className="mt-2 border-l border-gray-200 pl-3 text-[11px] leading-5 text-gray-500">
+                证据：{node.evidenceSummary}
               </p>
+            )}
+            {node.evidenceGaps && node.evidenceGaps.length > 0 && (
+              <p className="mt-1.5 text-[10.5px] leading-5 text-amber-700">
+                证据缺口：{node.evidenceGaps.join('；')}
+              </p>
+            )}
+            {evidenceCount > 0 && (
+              <div className="mt-3">
+                <button
+                  type="button"
+                  onClick={() => setExpandedNarrativeNodes((current) => {
+                    const next = new Set(current);
+                    if (next.has(node.id)) next.delete(node.id);
+                    else next.add(node.id);
+                    return next;
+                  })}
+                  className="text-[10.5px] font-medium text-gray-500 hover:text-gray-900"
+                >
+                  {expanded ? '收起证据' : `查看证据（${evidenceCount}）`}
+                </button>
+                {expanded && (
+                  <div className="mt-2 space-y-1.5 rounded-md border border-gray-100 bg-gray-50/70 p-2.5">
+                    {linkedTasks.map((task) => (
+                      <button
+                        key={`node-task:${task.id}`}
+                        type="button"
+                        onClick={() => onOpenTask?.(task)}
+                        className="flex w-full items-center justify-between gap-3 rounded px-2 py-1.5 text-left text-[11px] text-gray-700 hover:bg-white"
+                      >
+                        <span className="truncate">任务 · {task.title}</span>
+                        {onOpenTask && <ArrowRight size={11} className="shrink-0 text-gray-400" />}
+                      </button>
+                    ))}
+                    {linkedActivities.map((activity) => (
+                      <div key={`node-activity:${activity.id}`} className="rounded px-2 py-1.5 text-[11px] text-gray-600">
+                        会议/节点 · {activity.title}
+                      </div>
+                    ))}
+                    {linkedAttachments.map((attachment) => {
+                      const openUrl = resolveAttachmentOpenUrl(attachment, backendBaseUrl) || resolveAttachmentUrl(attachment, backendBaseUrl);
+                      return openUrl ? (
+                        <a key={`node-attachment:${attachment.id}`} href={openUrl} target="_blank" rel="noreferrer" className="flex items-center justify-between gap-3 rounded px-2 py-1.5 text-[11px] text-gray-700 hover:bg-white">
+                          <span className="truncate">材料 · {attachment.title}</span>
+                          <ExternalLink size={11} className="shrink-0 text-gray-400" />
+                        </a>
+                      ) : (
+                        <div key={`node-attachment:${attachment.id}`} className="rounded px-2 py-1.5 text-[11px] text-gray-500">材料 · {attachment.title}</div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -1683,22 +1538,50 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
   /* Fetch immutable snapshot from cloud */
   useEffect(() => {
     setSnapshot(null);
-    setOrganizationName('');
     setDraft(null);
     setError(null);
     setLoading(true);
-    setExportProgress(null);
+    setMaterialActionError(null);
+    setUploadingMaterial(false);
+    setRetryingAttachmentId(null);
     setDocsExpandedActivities(new Set());
     setImagesExpandedActivities(new Set());
-    setExpandedAttachments(new Set());
     setShowSystemTraces(false);
-    setViewMode('timeline');
-    setActiveWorkspaceSection('timeline');
-    setActiveMaterialTab('core');
-    setTaskCandidateQuery('');
+    setViewMode('context');
+    setGoalText('');
+    setBackgroundText('');
+    setGoalAction(null);
+    setGoalMessage(null);
+    setGoalError(null);
+    setGoalFailedAction(null);
+    setBackgroundAction(null);
+    setBackgroundMessage(null);
+    setBackgroundError(null);
+    setBackgroundFailedAction(null);
+    setBackgroundDraftCitations([]);
+    setBackgroundDraftWarning(null);
+    setReadinessAnalysis(null);
+    setReadinessAnalysisLoading(false);
+    setReadinessAnalysisError(null);
+    setReadinessAnalysisExpanded(true);
+    setExpandedNarrativeNodes(new Set());
     setTaskCandidates([]);
-    setTaskMutationId('');
-    setTaskMutationError(null);
+    setTaskSearch('');
+    setTaskSearchScope('client');
+    setTaskCandidateState('idle');
+    setTaskCandidateError(null);
+    setLinkingTaskId(null);
+    setTaskLinkError(null);
+    setMilestoneTaskId(null);
+    setMilestoneError(null);
+    setLatestReportRun(null);
+    setReportListState('idle');
+    setReportListError(null);
+    setReportActionId(null);
+    setReportDraft(null);
+    setReportDraftState('idle');
+    setReportDraftError(null);
+    setSnapshotRefreshError(null);
   }, [eventLineId]);
 
   // S4.3 fix: 切事件线时, 旧 loadSnapshot 请求可能在新 eventLineId 已生效后才返回,
@@ -1706,7 +1589,7 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
   // 异步返回时若编号已变 (说明切了), 丢弃结果.
   const currentLoadIdRef = useRef(0);
 
-  const loadSnapshot = useCallback(async (options?: { silent?: boolean }) => {
+  const loadSnapshot = useCallback(async (options?: { silent?: boolean; minimumVersion?: number }) => {
     const loadId = ++currentLoadIdRef.current;
     const targetEventLineId = eventLineId;
     if (!options?.silent) {
@@ -1714,15 +1597,28 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
       setError(null);
     }
     try {
-      const [data, orgProfile] = await Promise.all([
-        getEventLineReportSnapshot(targetEventLineId),
-        getOrgModelProfile().catch(() => null),
-      ]);
+      const data = await getEventLineReportSnapshot(targetEventLineId);
       // S4.3 fix: 旧请求返回时新 eventLineId 已变 → 丢弃
-      if (loadId !== currentLoadIdRef.current) return;
+      if (loadId !== currentLoadIdRef.current) return false;
+      const responseVersion = Math.max(1, Number(data.eventLine.version || 1));
+      const minimumVersion = Math.max(
+        1,
+        Number(options?.minimumVersion || 1),
+        Number(eventLineVersionRef.current || 1),
+      );
+      if (responseVersion < minimumVersion) {
+        if (options?.silent) {
+          setSnapshotRefreshError(null);
+        }
+        return false;
+      }
       setSnapshot(data);
-      const orgName = normalizeText(orgProfile?.organization?.name);
-      setOrganizationName(orgName);
+      setSnapshotRefreshError(null);
+      eventLineVersionRef.current = responseVersion;
+      if (!options?.silent) {
+        setGoalText(data.eventLine.intent ?? '');
+        setBackgroundText(data.eventLine.summary ?? '');
+      }
       setDraft((prev) => {
         const prevEditMap = new Map<string, { editedTitle?: string; editedSummary?: string }>();
         if (options?.silent && prev) {
@@ -1746,11 +1642,16 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
           timelineNodes: [...(data.timelineNodes || [])].map(normalizeBackendTimelineNode),
         };
       });
+      return true;
     } catch (err) {
-      if (loadId !== currentLoadIdRef.current) return;
+      if (loadId !== currentLoadIdRef.current) return false;
+      const message = err instanceof Error ? err.message : '加载事件线快照失败';
       if (!options?.silent) {
-        setError(err instanceof Error ? err.message : '加载事件线快照失败');
+        setError(message);
+      } else {
+        setSnapshotRefreshError(message);
       }
+      return false;
     } finally {
       if (loadId === currentLoadIdRef.current && !options?.silent) {
         setLoading(false);
@@ -1758,111 +1659,439 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
     }
   }, [eventLineId]);
 
+  const applyUpdatedEventLine = useCallback((updated: EventLineReportSnapshot['eventLine']) => {
+    const incomingVersion = Math.max(1, Number(updated.version || 1));
+    if (incomingVersion < eventLineVersionRef.current) return;
+    eventLineVersionRef.current = incomingVersion;
+    setSnapshot((current) => current
+      ? { ...current, eventLine: { ...current.eventLine, ...updated } }
+      : current);
+  }, []);
+
+  const applyMilestoneMutationResult = useCallback((result: {
+    eventLine: EventLineReportSnapshot['eventLine'];
+    task: Task;
+    activity?: EventLineActivity | null;
+  }) => {
+    applyUpdatedEventLine(result.eventLine);
+    setSnapshot((current) => {
+      if (!current) return current;
+      const nextTasks = current.tasks.some((item) => item.id === result.task.id)
+        ? current.tasks.map((item) => (item.id === result.task.id ? { ...item, ...result.task } : item))
+        : [...current.tasks, result.task];
+      const nextActivities = result.activity
+        ? (
+            current.activities.some((item) => item.id === result.activity?.id)
+              ? current.activities.map((item) => (
+                  item.id === result.activity?.id ? { ...item, ...result.activity } : item
+                ))
+              : [...current.activities, result.activity]
+          )
+        : current.activities;
+      return {
+        ...current,
+        eventLine: { ...current.eventLine, ...result.eventLine },
+        tasks: nextTasks,
+        activities: nextActivities,
+      };
+    });
+    setDraft((current) => {
+      if (!current) return current;
+      const nextTasks = current.tasks.some((item) => item.id === result.task.id)
+        ? current.tasks.map((item) => (item.id === result.task.id ? { ...item, ...result.task } : item))
+        : [...current.tasks, result.task];
+      const nextActivities = result.activity
+        ? (
+            current.activities.some((item) => item.id === result.activity?.id)
+              ? current.activities.map((item) => (
+                  item.id === result.activity?.id ? { ...item, ...result.activity } : item
+                ))
+              : [...current.activities, result.activity]
+          )
+        : current.activities;
+      return { ...current, tasks: nextTasks, activities: nextActivities };
+    });
+  }, [applyUpdatedEventLine]);
+
+  const handlePolishGoal = useCallback(async () => {
+    if (!goalText.trim() || goalAction || snapshot?.canEdit === false) return;
+    setGoalAction('polish');
+    setGoalMessage(null);
+    setGoalError(null);
+    setGoalFailedAction(null);
+    try {
+      const result = await polishEventLineGoal(eventLineId, goalText.trim());
+      setGoalText(result.draft);
+      setGoalMessage('AI 已生成可编辑草稿；确认内容无误后再保存目标。');
+    } catch (err) {
+      setGoalError(err instanceof Error ? err.message : 'AI 润色目标失败');
+      setGoalFailedAction('polish');
+    } finally {
+      setGoalAction(null);
+    }
+  }, [eventLineId, goalAction, goalText, snapshot?.canEdit]);
+
+  const handleSaveGoal = useCallback(async () => {
+    if (!goalText.trim() || goalAction || snapshot?.canEdit === false) return;
+    setGoalAction('save');
+    setGoalMessage(null);
+    setGoalError(null);
+    setGoalFailedAction(null);
+    try {
+      const updated = await updateEventLine(eventLineId, {
+        expectedVersion: eventLineVersionRef.current,
+        intent: goalText.trim(),
+      });
+      applyUpdatedEventLine(updated);
+      setGoalMessage('目标已保存。');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '目标保存失败';
+      if (message.includes('已在其他设备更新') || message.includes('已更新，请刷新')) {
+        await loadSnapshot({ silent: true });
+        setGoalError('事件线已更新，已刷新最新内容，请确认后重试。');
+      } else {
+        setGoalError(message);
+      }
+      setGoalFailedAction('save');
+    } finally {
+      setGoalAction(null);
+    }
+  }, [applyUpdatedEventLine, eventLineId, goalAction, goalText, loadSnapshot, snapshot?.canEdit]);
+
+  const handleDraftBackground = useCallback(async () => {
+    if (backgroundAction || snapshot?.canEdit === false) return;
+    setBackgroundAction('draft');
+    setBackgroundMessage(null);
+    setBackgroundError(null);
+    setBackgroundFailedAction(null);
+    try {
+      const result = await draftEventLineBackground(eventLineId, backgroundText.trim());
+      setBackgroundText(result.draft);
+      setBackgroundDraftCitations(result.citations);
+      setBackgroundDraftWarning(result.warning || null);
+      setBackgroundMessage('AI 已结合目标和项目基础信息整理为可编辑草稿；确认后再保存。');
+    } catch (err) {
+      setBackgroundError(err instanceof Error ? err.message : 'AI 生成背景失败');
+      setBackgroundFailedAction('draft');
+    } finally {
+      setBackgroundAction(null);
+    }
+  }, [backgroundAction, backgroundText, eventLineId, snapshot?.canEdit]);
+
+  const handleSaveBackground = useCallback(async () => {
+    if (!backgroundText.trim() || backgroundAction || snapshot?.canEdit === false) return;
+    setBackgroundAction('save');
+    setBackgroundMessage(null);
+    setBackgroundError(null);
+    setBackgroundFailedAction(null);
+    try {
+      const updated = await updateEventLine(eventLineId, {
+        expectedVersion: eventLineVersionRef.current,
+        summary: backgroundText.trim(),
+      });
+      applyUpdatedEventLine(updated);
+      setDraft((current) => current ? { ...current, summary: backgroundText.trim() } : current);
+      setBackgroundDraftCitations([]);
+      setBackgroundDraftWarning(null);
+      setBackgroundMessage('背景已保存。');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '背景保存失败';
+      if (message.includes('已在其他设备更新') || message.includes('已更新，请刷新')) {
+        await loadSnapshot({ silent: true });
+        setBackgroundError('事件线已更新，已刷新最新内容，请确认后重试。');
+      } else {
+        setBackgroundError(message);
+      }
+      setBackgroundFailedAction('save');
+    } finally {
+      setBackgroundAction(null);
+    }
+  }, [applyUpdatedEventLine, backgroundAction, backgroundText, eventLineId, loadSnapshot, snapshot?.canEdit]);
+
+  const loadTaskCandidates = useCallback(async () => {
+    if (!snapshot?.canEdit || taskCandidateState === 'loading') return;
+    setTaskCandidateState('loading');
+    setTaskCandidateError(null);
+    setTaskLinkError(null);
+    try {
+      const items = await getEventLineTaskCandidates(eventLineId, {
+        q: taskSearch,
+        scope: taskSearchScope,
+        limit: 60,
+      });
+      setTaskCandidates(items);
+      setTaskCandidateState('ready');
+    } catch (err) {
+      setTaskCandidates([]);
+      setTaskCandidateState('error');
+      setTaskCandidateError(err instanceof Error ? err.message : '任务查找失败');
+    }
+  }, [eventLineId, snapshot?.canEdit, taskCandidateState, taskSearch, taskSearchScope]);
+
+  const handleLinkCandidate = useCallback(async (candidate: EventLineTaskCandidate) => {
+    if (!snapshot?.canEdit || linkingTaskId) return;
+    const currentCloudId = snapshot.eventLine.cloudId || snapshot.eventLine.id;
+    if (candidate.eventLineId && candidate.eventLineId !== currentCloudId && candidate.eventLineId !== eventLineId) {
+      const approved = window.confirm(`任务“${candidate.title}”已关联“${candidate.eventLineName || '其他事件线'}”，是否改挂到当前事件线？`);
+      if (!approved) return;
+    }
+    setLinkingTaskId(candidate.id);
+    setTaskLinkError(null);
+    try {
+      const result = await linkTaskToEventLine(
+        eventLineId,
+        candidate.id,
+        eventLineVersionRef.current,
+        Boolean(candidate.eventLineId && candidate.eventLineId !== currentCloudId && candidate.eventLineId !== eventLineId),
+      );
+      applyUpdatedEventLine(result.eventLine);
+      await loadSnapshot();
+      await loadTaskCandidates();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '关联任务失败';
+      if (message.includes('已在其他设备更新') || message.includes('已更新，请刷新')) {
+        await loadSnapshot({ silent: true });
+        setTaskLinkError('事件线已更新，已刷新最新内容，请确认后重试关联。');
+      } else {
+        setTaskLinkError(message);
+      }
+    } finally {
+      setLinkingTaskId(null);
+    }
+  }, [applyUpdatedEventLine, eventLineId, linkingTaskId, loadSnapshot, loadTaskCandidates, snapshot]);
+
+  const humanMilestoneTaskIds = useMemo(() => new Set(
+    (snapshot?.activities || [])
+      .filter((activity) => activity.sourceType === 'task_activity' && activity.isKey && activity.keySource === 'human')
+      .map((activity) => activity.sourceId),
+  ), [snapshot?.activities]);
+
+  const handleToggleMilestone = useCallback(async (task: Task) => {
+    if (!snapshot?.eventLine.viewerCapabilities.canSetMilestone || milestoneTaskId) return;
+    const nextValue = !humanMilestoneTaskIds.has(task.id);
+    setMilestoneTaskId(task.id);
+    setMilestoneError(null);
+    try {
+      const result = await setEventLineTaskMilestone(
+        eventLineId,
+        task.id,
+        nextValue,
+        eventLineVersionRef.current,
+      );
+      applyMilestoneMutationResult(result);
+      const confirmedVersion = Math.max(1, Number(result.eventLine.version || eventLineVersionRef.current));
+      void loadSnapshot({ silent: true, minimumVersion: confirmedVersion });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '里程碑更新失败';
+      if (message.includes('已在其他设备更新') || message.includes('已更新，请刷新')) {
+        await loadSnapshot({ silent: true });
+        setMilestoneError('事件线已更新，已刷新最新内容，请确认后重试设置里程碑。');
+      } else {
+        setMilestoneError(message);
+      }
+    } finally {
+      setMilestoneTaskId(null);
+    }
+  }, [applyMilestoneMutationResult, eventLineId, humanMilestoneTaskIds, loadSnapshot, milestoneTaskId, snapshot?.eventLine.viewerCapabilities.canSetMilestone]);
+
+  const handleAnalyzeReadiness = useCallback(async () => {
+    if (readinessAnalysisLoading) return;
+    setReadinessAnalysisLoading(true);
+    setReadinessAnalysisError(null);
+    try {
+      setReadinessAnalysis(await analyzeEventLineReadiness(eventLineId));
+      setReadinessAnalysisExpanded(true);
+    } catch (err) {
+      setReadinessAnalysisError(err instanceof Error ? err.message : 'AI 报告缺口分析失败');
+    } finally {
+      setReadinessAnalysisLoading(false);
+    }
+  }, [eventLineId, readinessAnalysisLoading]);
+
+  const goalConfirmed = Boolean(snapshot?.eventLine.intent?.trim());
+  const backgroundConfirmed = Boolean(snapshot?.eventLine.summary?.trim());
+  const formalInputsReady = goalConfirmed && humanMilestoneTaskIds.size > 0;
+  const formalNarrativeReady = timelineNarrative?.outputKind === 'formal_mainline'
+    && !timelineNarrative.isStale
+    && timelineNarrative.availabilityStatus !== 'blocked';
+  const currentEventLineIdentity = snapshot?.eventLine.cloudId || snapshot?.eventLine.id || eventLineId;
+
   useEffect(() => {
     void loadSnapshot();
   }, [loadSnapshot]);
 
-  const loadTaskCandidates = useCallback(async () => {
-    setTaskCandidatesLoading(true);
-    setTaskMutationError(null);
-    try {
-      setTaskCandidates(await getEventLineTaskCandidates(eventLineId, {
-        q: taskCandidateQuery,
-        scope: 'client',
-        limit: 40,
-      }));
-    } catch (err) {
-      setTaskMutationError(err instanceof Error ? err.message : '任务候选加载失败');
-    } finally {
-      setTaskCandidatesLoading(false);
-    }
-  }, [eventLineId, taskCandidateQuery]);
-
   useEffect(() => {
-    if (activeWorkspaceSection === 'milestones') {
-      void loadTaskCandidates();
-    }
-  }, [activeWorkspaceSection, loadTaskCandidates]);
+    if (!snapshot?.attachments.some(isAttachmentParsePending)) return undefined;
+    const timer = window.setInterval(() => {
+      void loadSnapshot({ silent: true });
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [loadSnapshot, snapshot?.attachments]);
 
-  const handleLinkTaskCandidate = async (candidate: EventLineTaskCandidate) => {
-    if (!snapshot || taskMutationId) return;
-    const authoritativeEventLineId = snapshot.eventLine.cloudId || snapshot.eventLine.id;
-    const allowReassign = Boolean(
-      candidate.eventLineId
-      && candidate.eventLineId !== eventLineId
-      && candidate.eventLineId !== authoritativeEventLineId,
+  const openMaterialUpload = useCallback((task?: Task) => {
+    setMaterialUploadTaskId(task?.id || '');
+    setMaterialUploadName('');
+    setMaterialUploadPurpose(
+      task ? `补充“${task.title}”的过程证据` : '',
     );
-    if (allowReassign && !window.confirm(`任务已关联“${candidate.eventLineName || '其他事件线'}”，确认改挂到当前事件线？`)) {
+    setMaterialUploadFile(null);
+    setMaterialActionError(null);
+    setMaterialUploadOpen(true);
+  }, []);
+
+  const handleUploadMaterial = useCallback(async () => {
+    if (!snapshot?.canEdit || uploadingMaterial || !materialUploadFile) return;
+    const title = materialUploadName.trim() || materialUploadFile.name;
+    const purpose = materialUploadPurpose.trim();
+    if (!purpose) {
+      setMaterialActionError('请说明这份材料的用途。');
       return;
     }
-    setTaskMutationId(candidate.id);
-    setTaskMutationError(null);
+    setUploadingMaterial(true);
+    setMaterialActionError(null);
     try {
-      await linkTaskToEventLine(
-        eventLineId,
-        candidate.id,
-        snapshot.eventLine.updatedAt,
-        allowReassign,
-      );
+      await uploadEventLineAttachment(eventLineId, materialUploadFile, {
+        title,
+        purpose,
+        relatedTaskId: materialUploadTaskId || null,
+      });
       await loadSnapshot({ silent: true });
-      await loadTaskCandidates();
+      setMaterialUploadOpen(false);
+      setMaterialUploadFile(null);
+      setMaterialUploadName('');
+      setMaterialUploadPurpose('');
+      setMaterialUploadTaskId('');
+      setViewMode('evidence');
     } catch (err) {
-      setTaskMutationError(err instanceof Error ? err.message : '任务关联失败');
+      setMaterialActionError(err instanceof Error ? err.message : '素材上传失败');
     } finally {
-      setTaskMutationId('');
+      setUploadingMaterial(false);
     }
-  };
+  }, [
+    eventLineId,
+    loadSnapshot,
+    materialUploadFile,
+    materialUploadName,
+    materialUploadPurpose,
+    materialUploadTaskId,
+    snapshot?.canEdit,
+    uploadingMaterial,
+  ]);
 
-  const handleToggleTaskMilestone = async (task: Task, isMilestone: boolean) => {
-    if (!snapshot || taskMutationId) return;
-    setTaskMutationId(task.id);
-    setTaskMutationError(null);
+  const handleConfirmAttachmentParse = useCallback(async (attachmentId: string) => {
+    if (!snapshot?.canEdit || retryingAttachmentId) return;
+    setRetryingAttachmentId(attachmentId);
+    setMaterialActionError(null);
     try {
-      await setEventLineTaskMilestone(
-        eventLineId,
-        task.id,
-        !isMilestone,
-        snapshot.eventLine.updatedAt,
-      );
+      await confirmEventLineAttachmentParse(eventLineId, attachmentId);
       await loadSnapshot({ silent: true });
-      await loadTaskCandidates();
     } catch (err) {
-      setTaskMutationError(err instanceof Error ? err.message : '里程碑更新失败');
+      setMaterialActionError(err instanceof Error ? err.message : '材料解析提交失败');
     } finally {
-      setTaskMutationId('');
+      setRetryingAttachmentId(null);
     }
-  };
+  }, [eventLineId, loadSnapshot, retryingAttachmentId, snapshot?.canEdit]);
 
-  const visibleActivities = useMemo(() => (draft?.activities ?? []).filter((a) => !a.hidden), [draft]);
+  const loadReportEntries = useCallback(async () => {
+    const loadId = ++reportLoadIdRef.current;
+    setReportListState('loading');
+    setReportListError(null);
+    try {
+      const latest = await getLatestReportRun(eventLineId);
+      if (loadId !== reportLoadIdRef.current) return;
+      setLatestReportRun(latest);
+      setReportDraft(latest?.status === 'published' ? null : latest);
+      setReportDraftState('ready');
+      setReportListState('ready');
+    } catch (err) {
+      if (loadId !== reportLoadIdRef.current) return;
+      setReportListError(err instanceof Error ? err.message : '项目报告加载失败');
+      setReportListState('error');
+    }
+  }, [eventLineId]);
 
-  const reportPreview = useMemo(() => {
-    if (!draft || !snapshot) return null;
-    return deriveReportPreview(snapshot, draft, visibleActivities, organizationName);
-  }, [draft, snapshot, visibleActivities, organizationName]);
+  useEffect(() => {
+    if (!['report', 'blueprint'].includes(viewMode) || reportListState !== 'idle') return;
+    void loadReportEntries();
+  }, [loadReportEntries, reportListState, viewMode]);
+
+  const handleDownloadSavedReport = useCallback(async (run: ReportRunSummary, format: ReportFileFormat) => {
+    if (run.status !== 'published' || !run.output_files?.[format] || reportActionId) return;
+    setReportActionId(`download:${run.id}:${format}`);
+    setReportListError(null);
+    try {
+      const link = document.createElement('a');
+      link.href = getReportFileDownloadUrl(run.id, format);
+      link.download = `${run.blueprint?.title || '项目报告'}.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err) {
+      setReportListError(err instanceof Error ? err.message : '下载报告失败');
+    } finally {
+      setReportActionId(null);
+    }
+  }, [reportActionId]);
 
   const materialModel = useMemo(() => {
     if (!draft || !snapshot) return null;
     return deriveEventLineMaterialModel(snapshot, draft);
   }, [draft, snapshot]);
+  const milestoneTasks = useMemo(
+    () => [...(snapshot?.tasks || [])].sort(compareTasksByBusinessDate),
+    [snapshot?.tasks],
+  );
+  // 这里只展示可重建的证据读模型；正式证据资格仍由云端事件线、任务和附件权威状态裁决。
+  const evidenceTaskRows = useMemo<EvidenceTaskRow[]>(() => {
+    const tasks = snapshot?.tasks || [];
+    const attachments = snapshot?.attachments || [];
+    return tasks
+      .map((task) => {
+        const taskAttachments = attachments.filter((attachment) => normalizeText(attachment.taskId) === task.id);
+        return {
+          task,
+          attachments: taskAttachments,
+          isMilestone: humanMilestoneTaskIds.has(task.id),
+          happenedAt: taskBusinessDate(task),
+        };
+      })
+      .filter((row) => row.isMilestone || row.attachments.length > 0)
+      .sort((left, right) => compareTasksByBusinessDate(left.task, right.task));
+  }, [humanMilestoneTaskIds, snapshot?.attachments, snapshot?.tasks]);
+  const generalEvidenceAttachments = useMemo(
+    () => (snapshot?.attachments || [])
+      .filter((attachment) => (
+        attachment.sourceKind === 'event_line_attachment'
+        && !normalizeText(attachment.taskId)
+      ))
+      .sort((left, right) => normalizeText(left.createdAt).localeCompare(normalizeText(right.createdAt))),
+    [snapshot?.attachments],
+  );
+  const meetingEvidenceRows = useMemo(() => {
+    if (!materialModel) return [];
+    return [
+      ...materialModel.groups.core,
+      ...materialModel.groups.review,
+      ...materialModel.groups.supplement,
+    ]
+      .filter((item) => item.kind === 'activity' && ['会议', '会议纪要'].includes(item.sourceLabel))
+      .sort(materialTimeDesc)
+      .reverse();
+  }, [materialModel]);
+  const directEventLineAttachments = useMemo(
+    () => (snapshot?.attachments || []).filter(
+      (attachment) => attachment.sourceKind === 'event_line_attachment',
+    ),
+    [snapshot?.attachments],
+  );
+  const failedMaterialAttachments = directEventLineAttachments.filter(canRetryAttachmentParse);
+  const processingMaterialCount = directEventLineAttachments.filter(isAttachmentParsePending).length;
+  const materialUploadTask = (snapshot?.tasks || []).find((task) => task.id === materialUploadTaskId) || null;
 
   const timelineModel = useMemo(() => {
     if (!draft || !snapshot) return null;
     return buildEventLineTimelineModel(snapshot, draft);
   }, [draft, snapshot]);
-
-  /* Auto-save summary with debounce */
-  const summaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveSummary = useCallback(
-    (newSummary: string) => {
-      if (summaryTimerRef.current) clearTimeout(summaryTimerRef.current);
-      summaryTimerRef.current = setTimeout(() => {
-        void updateEventLine(eventLineId, { summary: newSummary } as Parameters<typeof updateEventLine>[1]).catch(() => {});
-      }, 800);
-    },
-    [eventLineId],
-  );
-  // Cleanup timer on unmount
-  useEffect(() => () => { if (summaryTimerRef.current) clearTimeout(summaryTimerRef.current); }, []);
 
   /* ---------------------------------------------------------------- */
   /*  Render                                                           */
@@ -2196,104 +2425,29 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
             <X size={14} strokeWidth={2} />
           </button>
           <div className="flex-1 min-w-0">
-            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">事件线汇报</p>
+            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">事件线工作区</p>
             <h2 className="mt-1.5 text-[24px] font-light tracking-tight text-gray-900 leading-tight">{draft.eventLineName}</h2>
-            <textarea
-              className="mt-3 w-full resize-none border-0 border-b border-transparent bg-transparent px-0 py-1 text-[13px] leading-6 text-gray-500 transition-colors placeholder:text-gray-300 placeholder:font-light hover:border-gray-200 focus:border-gray-400 focus:outline-none"
-              rows={Math.max(2, (draft.summary || '').split('\n').length)}
-              placeholder="点击编辑事件线说明…"
-              value={draft.summary}
-              onChange={(e) => {
-                const val = e.target.value;
-                setDraft((prev) => prev ? { ...prev, summary: val } : prev);
-                saveSummary(val);
-              }}
-            />
-          </div>
-          <button
-            type="button"
-            disabled={!!exportProgress}
-            className={`shrink-0 inline-flex items-center gap-1.5 rounded-md px-4 py-2 text-[12px] font-medium transition-all ${
-              exportProgress
-                ? 'bg-gray-200 text-gray-500 cursor-not-allowed'
-                : 'bg-gray-900 text-white shadow-sm hover:bg-gray-700'
-            }`}
-            onClick={() => {
-              const exportDraft = {
-                ...draft,
-                timelineNodes: timelineModel
-                  ? [
-                    ...timelineModel.mainNodes,
-                    ...timelineModel.reviewNodes,
-                    ...(showSystemTraces ? timelineModel.systemNodes : []),
-                  ]
-                  : [],
-                expandedAttachmentIds: Array.from(expandedAttachments),
-                docsExpandedActivityIds: Array.from(docsExpandedActivities),
-                imagesExpandedActivityIds: Array.from(imagesExpandedActivities),
-                showSystemTraces,
-              };
-              setExportProgress({ stage: '准备导出...', detail: '正在整理事件线数据' });
-              void (async () => {
-                try {
-                  setExportProgress({ stage: '生成文档...', detail: `正在处理 ${timelineModel?.mainNodes.length ?? 0} 个里程碑节点和 ${draft.attachments.length} 个附件` });
-                  const response = await fetch(`${backendBaseUrl}/api/v1/event-lines/${eventLineId}/export-word`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(exportDraft),
-                  });
-                  if (!response.ok) {
-                    const errorPayload = await response.json().catch(() => null);
-                    const detail = typeof errorPayload?.detail === 'string'
-                      ? errorPayload.detail
-                      : typeof errorPayload?.detail?.message === 'string'
-                        ? errorPayload.detail.message
-                        : '';
-                    throw new Error(detail || `导出失败 (${response.status})`);
-                  }
-                  const result = await response.json();
-                  if (!result.filePath || !result.exportReceiptId || !result.outputSha256) {
-                    throw new Error('导出回执不完整，请重试');
-                  }
-                  setExportProgress({ stage: '保存文件...', detail: '文档已生成，请选择保存位置' });
-                  const saved = await window.yiyuWorkbench?.saveFileAs(result.filePath, result.fileName);
-                  if (saved) {
-                    setExportProgress({
-                      stage: '导出成功',
-                      detail: `已保存到 ${saved} · 回执 ${result.exportReceiptId}`,
-                    });
-                    setTimeout(() => setExportProgress(null), 2000);
-                  } else {
-                    setExportProgress(null);
-                  }
-                } catch (err) {
-                  setExportProgress({ stage: '导出失败', detail: err instanceof Error ? err.message : '未知错误' });
-                  setTimeout(() => setExportProgress(null), 3000);
-                }
-              })();
-            }}
-          >
-            {exportProgress ? (
-              <>
-                <RefreshCw size={12} strokeWidth={2.2} className="animate-spin" />
-                <span>导出中</span>
-              </>
-            ) : (
-              <>
-                <Download size={12} strokeWidth={2.2} />
-                <span>导出 Word</span>
-              </>
+            <p className="mt-2 text-[12px] leading-5 text-gray-500">
+              先确认目标、背景与里程碑，再让 AI 依据证据还原主线。
+            </p>
+            {!snapshot.canEdit && (
+              <p className="mt-1 text-[11px] text-gray-400">
+                {snapshot.readOnlyReason || '当前账号可查看这条事件线，但不能修改或补充材料。'}
+              </p>
             )}
-          </button>
+            {materialActionError && (
+              <p className="mt-1 text-[11px] text-rose-600">{materialActionError}</p>
+            )}
+          </div>
         </div>
 
-        {/* ── Meta · 极简 inline (status dot + 客户 + 阶段 + 参与) ── */}
+        {/* ── Meta · status + project + participants ── */}
         <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1 border-b border-gray-100 px-7 py-3 text-[11px]">
           {(() => {
             const statusMeta: Record<string, { dot: string; label: string; text: string }> = {
               active: { dot: 'bg-emerald-500', label: '进行中', text: 'text-emerald-700' },
               blocked: { dot: 'bg-rose-500', label: '受阻', text: 'text-rose-700' },
-              paused: { dot: 'bg-amber-500', label: '暂停', text: 'text-amber-700' },
+              paused: { dot: 'bg-amber-500', label: '历史暂停状态', text: 'text-amber-700' },
               done: { dot: 'bg-gray-400', label: '已完成', text: 'text-gray-600' },
               archived: { dot: 'bg-gray-300', label: '已归档', text: 'text-gray-500' },
             };
@@ -2305,15 +2459,9 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
               </span>
             );
           })()}
-          {snapshot.eventLine.stage && (
-            <span className="text-gray-400">
-              <span className="text-[10px] uppercase tracking-[0.14em] mr-1">阶段</span>
-              <span className="text-gray-700 font-medium">{snapshot.eventLine.stage}</span>
-            </span>
-          )}
           {snapshot.eventLine.primaryClientName && (
             <span className="text-gray-400">
-              <span className="text-[10px] uppercase tracking-[0.14em] mr-1">客户</span>
+              <span className="text-[10px] uppercase tracking-[0.14em] mr-1">项目</span>
               <span className="text-gray-700 font-medium">{snapshot.eventLine.primaryClientName}</span>
             </span>
           )}
@@ -2321,6 +2469,11 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
             <span className="text-gray-400 inline-flex items-baseline gap-1">
               <span className="text-[10px] uppercase tracking-[0.14em]">参与</span>
               <span className="text-gray-700 font-medium">{draft.participantNames.join(' · ')}</span>
+            </span>
+          )}
+          {snapshot.sourceState !== 'cloud_ready' && (
+            <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${snapshot.sourceState === 'sync_degraded' ? 'bg-amber-50 text-amber-700' : snapshot.sourceState === 'local_history' ? 'bg-gray-100 text-gray-600' : 'bg-sky-50 text-sky-700'}`}>
+              {snapshot.sourceState === 'sync_degraded' ? '同步降级' : snapshot.sourceState === 'local_history' ? '本机历史镜像' : '本机可编辑'}
             </span>
           )}
           {(() => {
@@ -2331,6 +2484,7 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
               syncing: { label: '同步中', dot: 'bg-sky-500', text: 'text-sky-700', bg: 'bg-sky-50', ring: 'ring-sky-200' },
               pending: { label: '待同步', dot: 'bg-amber-500', text: 'text-amber-700', bg: 'bg-amber-50', ring: 'ring-amber-200' },
               error: { label: '同步失败', dot: 'bg-rose-500', text: 'text-rose-700', bg: 'bg-rose-50', ring: 'ring-rose-200' },
+              remote_missing: { label: '云端已删除', dot: 'bg-gray-500', text: 'text-gray-700', bg: 'bg-gray-100', ring: 'ring-gray-300' },
             };
             const item = cfg[status];
             if (!item) return null;
@@ -2345,114 +2499,406 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
             );
           })()}
         </div>
-        {/* ── Completeness · 极简一行 + 细 bar ── */}
-        {typeof snapshot.eventLine.completenessScore === 'number' && (() => {
-          const score = snapshot.eventLine.completenessScore;
-          const status = snapshot.eventLine.completenessStatus || 'insufficient';
-          const missing = snapshot.eventLine.completenessMissingSlots || [];
-          const palette: Record<string, { bar: string; text: string; label: string }> = {
-            high_confidence: { bar: 'bg-emerald-500', text: 'text-emerald-700', label: '可对外汇报' },
-            forecast_ready: { bar: 'bg-sky-500', text: 'text-sky-700', label: '可形成预测' },
-            summary_ready: { bar: 'bg-amber-500', text: 'text-amber-700', label: '可初步总结' },
-            insufficient: { bar: 'bg-rose-500', text: 'text-rose-700', label: '证据不足' },
-          };
-          const p = palette[status] || palette.insufficient;
-          return (
-            <div className="border-b border-gray-100 px-7 py-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-baseline gap-3 text-[11px]">
-                  <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-gray-400">证据完整度</span>
-                  <span className="text-[15px] font-light tabular-nums text-gray-900">{score}</span>
-                  <span className="text-gray-300 text-[10px]">/ 100</span>
-                  <span className={`font-medium ${p.text}`}>{p.label}</span>
-                </div>
-                {missing.length > 0 && (
-                  <span className="text-[11px] text-gray-400">
-                    缺：<span className="text-gray-600">{missing.slice(0, 4).join('、')}{missing.length > 4 ? '…' : ''}</span>
-                  </span>
-                )}
-              </div>
-              <div className="mt-2 h-[2px] w-full rounded-full bg-gray-100">
-                <div className={`h-[2px] rounded-full transition-all ${p.bar}`} style={{ width: `${Math.max(2, Math.min(100, score))}%` }} />
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* ── Export progress overlay ── */}
-        {exportProgress && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-white/80 backdrop-blur-sm rounded-xl">
-            <div className="text-center px-8 py-6">
-              <RefreshCw size={20} strokeWidth={1.5} className="mx-auto mb-3 animate-spin text-gray-700" />
-              <p className="text-[13px] font-semibold text-gray-900">{exportProgress.stage}</p>
-              <p className="mt-1 text-[11px] text-gray-500">{exportProgress.detail}</p>
-            </div>
+        <div className="border-b border-gray-100 px-7 py-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+            <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-gray-400">报告准备度</span>
+            <span className={`font-semibold ${snapshot.eventLine.readinessLevel === 'substantial' ? 'text-emerald-700' : snapshot.eventLine.readinessLevel === 'general' ? 'text-amber-700' : 'text-rose-700'}`}>
+              {snapshot.eventLine.readinessLevel === 'substantial' ? '较完整' : snapshot.eventLine.readinessLevel === 'general' ? '一般' : '不完整'}
+            </span>
+            {(snapshot.eventLine.readinessMissingItems || []).length > 0 ? (
+              <span className="text-gray-500">
+                主要缺：{(snapshot.eventLine.readinessMissingItems || []).slice(0, 4).join('、')}{(snapshot.eventLine.readinessMissingItems || []).length > 4 ? '…' : ''}
+              </span>
+            ) : (
+              <span className="text-gray-400">目标、里程碑和关键证据已具备</span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleAnalyzeReadiness()}
+              disabled={readinessAnalysisLoading}
+              className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 text-[10.5px] font-medium text-gray-600 hover:border-gray-300 hover:bg-gray-50 disabled:opacity-50"
+            >
+              {readinessAnalysisLoading ? <RefreshCw size={11} className="animate-spin" /> : <Sparkles size={11} />}
+              {readinessAnalysisLoading ? '正在快速分析…' : 'AI分析报告还缺什么'}
+            </button>
           </div>
-        )}
+          {readinessAnalysisLoading && (
+            <div className="mt-3 flex items-center gap-2 rounded-lg border border-blue-100 bg-blue-50/40 px-3 py-2.5 text-[10.5px] text-blue-700">
+              <RefreshCw size={12} className="animate-spin" />
+              正在检查当前目标、里程碑和证据，不会影响其他操作。
+            </div>
+          )}
+          {readinessAnalysis && (
+            <div className="mt-3 rounded-lg border border-blue-100 bg-blue-50/40 px-3 py-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <p className="min-w-0 text-[11px] font-medium leading-5 text-gray-700">{readinessAnalysis.summary}</p>
+                <button
+                  type="button"
+                  onClick={() => setReadinessAnalysisExpanded((current) => !current)}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100/70"
+                  aria-expanded={readinessAnalysisExpanded}
+                >
+                  {readinessAnalysisExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                  {readinessAnalysisExpanded ? '收起' : '展开'}
+                </button>
+              </div>
+              {readinessAnalysisExpanded && readinessAnalysis.findings.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {readinessAnalysis.findings.map((finding, index) => (
+                    <div key={`${finding.title}-${index}`} className="rounded-md border border-blue-100 bg-white px-2.5 py-1.5 text-[10.5px] leading-5 text-gray-600">
+                      <span className="font-semibold text-gray-800">{finding.title}</span>
+                      {finding.reason && <span> · {finding.reason}</span>}
+                      {finding.suggestion && <span className="text-blue-700"> · {finding.suggestion}</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {readinessAnalysisExpanded && (
+                <p className="mt-2 text-[10px] text-gray-400">AI分析仅供补充材料时参考，不会自动修改事件线。</p>
+              )}
+            </div>
+          )}
+          {readinessAnalysisError && (
+            <div className="mt-2 flex items-center justify-between gap-3 text-[10.5px] text-rose-600">
+              <span>{readinessAnalysisError}</span>
+              <button type="button" onClick={() => void handleAnalyzeReadiness()} className="shrink-0 font-medium underline">重试</button>
+            </div>
+          )}
+          {snapshotRefreshError && (
+            <div className="mt-2 flex items-center justify-between gap-3 text-[10.5px] text-rose-600">
+              <span>事件线最新状态刷新失败：{snapshotRefreshError}</span>
+              <button
+                type="button"
+                onClick={() => void loadSnapshot({ silent: true })}
+                className="shrink-0 font-medium underline"
+              >
+                重试刷新
+              </button>
+            </div>
+          )}
+        </div>
 
-        {/* ── Scrollable body · overflow-y-scroll 让 scrollbar 始终占位, 切 tab 时宽度不跳 ── */}
-        <div className="flex-1 overflow-y-scroll px-7 py-5" style={{ scrollbarGutter: 'stable' }}>
-          {/* Tab 切换 · 周复盘同款极简下划线 */}
-          <div className="mb-6 flex items-center justify-between gap-3 border-b border-gray-100">
-            <div className="flex items-center gap-5 overflow-x-auto">
+        <div className="flex-1 overflow-y-auto px-7 py-5">
+          <div className="mb-6 border-b border-gray-100">
+            <div className="grid grid-cols-6 gap-2">
               {([
-                { id: 'context' as const, label: '目标与背景', mode: 'tasks' as const },
-                { id: 'milestones' as const, label: '里程碑确定', mode: 'tasks' as const },
-                { id: 'evidence' as const, label: '证据补充', mode: 'tasks' as const },
-                { id: 'timeline' as const, label: '主线还原', mode: 'timeline' as const },
-                { id: 'blueprint' as const, label: '报告骨架', mode: 'report' as const },
-                { id: 'report' as const, label: '项目报告', mode: 'report' as const },
+                { id: 'context' as const, label: '目标与背景' },
+                { id: 'milestones' as const, label: '里程碑确定' },
+                { id: 'evidence' as const, label: '证据补充' },
+                { id: 'timeline' as const, label: '主线还原' },
+                { id: 'blueprint' as const, label: '报告骨架' },
+                { id: 'report' as const, label: '项目报告' },
               ]).map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => {
-                    setActiveWorkspaceSection(tab.id);
-                    setViewMode(tab.mode);
-                    if (tab.id === 'context') setActiveMaterialTab('core');
-                    if (tab.id === 'evidence') setActiveMaterialTab('supplement');
-                  }}
-                  className={`relative pb-3 text-[13px] tracking-wide transition-colors whitespace-nowrap ${
-                    activeWorkspaceSection === tab.id
-                      ? 'text-gray-900 font-semibold'
-                      : 'text-gray-400 font-medium hover:text-gray-700'
+                  onClick={() => setViewMode(tab.id)}
+                  className={`relative shrink-0 pb-3 text-[13px] tracking-wide transition-colors whitespace-nowrap ${
+                    viewMode === tab.id ? 'font-semibold text-gray-900' : 'font-medium text-gray-400 hover:text-gray-700'
                   }`}
                 >
                   {tab.label}
-                  {activeWorkspaceSection === tab.id && (
-                    <span className="absolute bottom-[-1px] left-0 w-full h-[1.5px] bg-gray-900" />
-                  )}
+                  {viewMode === tab.id && <span className="absolute bottom-[-1px] left-0 h-[1.5px] w-full bg-gray-900" />}
                 </button>
               ))}
             </div>
-            <p className="pb-3 text-[10px] uppercase tracking-[0.14em] text-gray-400">
-              {viewMode === 'timeline'
-                ? `${timelineModel?.mainNodes.length ?? 0} 节点 · ${timelineModel?.reviewNodes.length ?? 0} 待确认`
-                : viewMode === 'tasks'
-                  ? '按任务聚合附件 · 会议 · 补充材料'
-                  : (reportPreview?.hasRenderableContent ? '封面 + 目录 模拟汇报' : '资料不足 · 建议补素材')}
-            </p>
           </div>
+
+          {viewMode === 'context' && (
+          <section className="mb-6 pb-6">
+            <div className="grid gap-5 lg:grid-cols-2">
+              <div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[12px] font-semibold text-gray-900">目标</h3>
+                    <span className={`text-[10px] ${goalConfirmed ? 'text-emerald-600' : 'text-amber-600'}`}>
+                      {goalConfirmed ? '已填写' : '待补充'}
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-1 text-[10.5px] leading-5 text-gray-400">
+                  可以复制粘贴现成的目标文案；如尚未成文，也可以用口头表达的方式快速记录，AI会协助润色。
+                </p>
+                <textarea
+                  value={goalText}
+                  readOnly={!snapshot.canEdit}
+                  onChange={(event) => setGoalText(event.target.value)}
+                  rows={5}
+                  placeholder="这条事件线最终要实现什么？"
+                  className="mt-2 w-full resize-y rounded-md border border-gray-200 bg-white px-3 py-2 text-[12px] leading-5 text-gray-700 outline-none transition focus:border-gray-400 disabled:bg-gray-50"
+                />
+                <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handlePolishGoal()}
+                      disabled={!snapshot.canEdit || !goalText.trim() || Boolean(goalAction)}
+                      title={!snapshot.canEdit ? snapshot.readOnlyReason || '当前只读' : undefined}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 text-[11px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      <Sparkles size={12} />
+                      {goalAction === 'polish' ? '润色中' : 'AI润色目标'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveGoal()}
+                      disabled={!snapshot.canEdit || !goalText.trim() || Boolean(goalAction)}
+                      title={!snapshot.canEdit ? snapshot.readOnlyReason || '当前只读' : undefined}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gray-900 px-3 text-[11px] font-medium text-white hover:bg-gray-700 disabled:opacity-50"
+                    >
+                      <Check size={12} />
+                      {goalAction === 'save' ? '保存中' : '保存目标'}
+                    </button>
+                </div>
+                {goalError && (
+                  <div className="mt-2 flex items-center justify-between gap-3 text-[10.5px] text-rose-600">
+                    <span>{goalError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void (goalFailedAction === 'polish' ? handlePolishGoal() : handleSaveGoal())}
+                      className="shrink-0 font-medium underline"
+                    >
+                      {goalFailedAction === 'polish' ? '重试润色' : '重试保存'}
+                    </button>
+                  </div>
+                )}
+                {!goalError && goalMessage && <p className="mt-2 text-[10.5px] text-gray-500">{goalMessage}</p>}
+              </div>
+
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[12px] font-semibold text-gray-900">背景</h3>
+                  <span className={`text-[10px] ${backgroundConfirmed ? 'text-emerald-600' : 'text-gray-400'}`}>
+                    {backgroundConfirmed ? '已填写' : '可后补'}
+                  </span>
+                </div>
+                <p className="mt-1 text-[10.5px] leading-5 text-gray-400">
+                  简单交代为什么要做、要回应什么问题；AI会结合目标和项目基础信息整理润色。
+                </p>
+                <textarea
+                  value={backgroundText}
+                  readOnly={!snapshot.canEdit}
+                  onChange={(event) => setBackgroundText(event.target.value)}
+                  rows={5}
+                  placeholder="补充项目缘起、现实问题与关键约束…"
+                  className="mt-2 w-full resize-y rounded-md border border-gray-200 bg-white px-3 py-2 text-[12px] leading-5 text-gray-700 outline-none transition focus:border-gray-400 disabled:bg-gray-50"
+                />
+                <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDraftBackground()}
+                      disabled={!snapshot.canEdit || Boolean(backgroundAction)}
+                      title={!snapshot.canEdit ? snapshot.readOnlyReason || '当前只读' : undefined}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 text-[11px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      <Sparkles size={12} />
+                      {backgroundAction === 'draft' ? '润色中' : 'AI润色背景'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveBackground()}
+                      disabled={!snapshot.canEdit || !backgroundText.trim() || Boolean(backgroundAction)}
+                      title={!snapshot.canEdit ? snapshot.readOnlyReason || '当前只读' : undefined}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gray-900 px-3 text-[11px] font-medium text-white hover:bg-gray-700 disabled:opacity-50"
+                    >
+                      <Check size={12} />
+                      {backgroundAction === 'save' ? '保存中' : '确认并保存'}
+                    </button>
+                </div>
+                {backgroundError && (
+                  <div className="mt-2 flex items-center justify-between gap-3 text-[10.5px] text-rose-600">
+                    <span>{backgroundError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void (backgroundFailedAction === 'draft' ? handleDraftBackground() : handleSaveBackground())}
+                      className="shrink-0 font-medium underline"
+                    >
+                      {backgroundFailedAction === 'draft' ? '重试润色' : '重试保存'}
+                    </button>
+                  </div>
+                )}
+                {!backgroundError && backgroundMessage && <p className="mt-2 text-[10.5px] text-gray-500">{backgroundMessage}</p>}
+                {(backgroundDraftCitations.length > 0 || backgroundDraftWarning) && (
+                  <div className="mt-3 rounded-md border border-blue-100 bg-blue-50/60 px-3 py-2.5">
+                    <p className="text-[10.5px] font-semibold text-blue-800">本次 AI 草稿引用</p>
+                    <div className="mt-1.5 space-y-1">
+                      {backgroundDraftCitations.map((citation) => (
+                        <p key={`${citation.type}:${citation.id}`} className="text-[10.5px] leading-4 text-blue-700">
+                          {citation.type === 'task' ? '任务' : citation.type === 'attachment' ? '材料' : '资料'} · {citation.title}
+                        </p>
+                      ))}
+                    </div>
+                    {backgroundDraftWarning && <p className="mt-1.5 text-[10.5px] text-amber-700">{backgroundDraftWarning}</p>}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+          )}
+
+          {viewMode === 'milestones' && (
+            <section className="mb-6 border-b border-gray-100 pb-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[12px] font-semibold text-gray-900">里程碑</h3>
+                    <span className={`text-[10px] ${humanMilestoneTaskIds.size > 0 ? 'text-emerald-600' : 'text-amber-600'}`}>
+                      {humanMilestoneTaskIds.size > 0 ? `已确认 ${humanMilestoneTaskIds.size} 项` : '至少确认一项'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[10.5px] leading-5 text-gray-400">只有已正式关联的任务可由人工设为里程碑，AI不能自行增删或改序。</p>
+                </div>
+                <span className={`rounded-md px-2 py-1 text-[10px] font-medium ${formalInputsReady ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
+                  {formalInputsReady ? '可生成正式主线' : '当前只能生成素材概览'}
+                </span>
+              </div>
+
+              {snapshot.taskMirrorStatus === 'failed' && (
+                <div className="mt-3 flex items-center justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[10.5px] text-amber-800">
+                  <span>{snapshot.taskMirrorError || '组织云任务已读取，但本机镜像暂未补齐。'}</span>
+                  <button type="button" onClick={() => void loadSnapshot()} className="shrink-0 font-medium underline">重新同步</button>
+                </div>
+              )}
+
+              <div className="mt-3 space-y-2">
+                {milestoneTasks.map((task) => {
+                  const isMilestone = humanMilestoneTaskIds.has(task.id);
+                  const taskDate = taskBusinessDate(task);
+                  return (
+                    <div key={`linked-task:${task.id}`} className="flex items-center justify-between gap-3 rounded-md border border-gray-100 bg-gray-50/60 px-3 py-2">
+                      <div className="min-w-0">
+                        <button type="button" onClick={() => onOpenTask?.(task)} className="block max-w-full truncate text-left text-[11.5px] font-medium text-gray-700 hover:text-gray-950">
+                          {task.title}
+                        </button>
+                        <p className="mt-0.5 text-[10px] text-gray-400">
+                          {taskDate ? `日期：${formatDateLabel(taskDate)}` : '日期未填写'}
+                          {' · '}
+                          {TASK_STATUS_LABELS[task.status] || task.status}
+                        </p>
+                      </div>
+                      {snapshot.eventLine.viewerCapabilities.canSetMilestone && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleMilestone(task)}
+                          disabled={Boolean(milestoneTaskId)}
+                          className={`shrink-0 rounded-md px-2.5 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${isMilestone ? 'bg-gray-900 text-white' : 'border border-gray-200 bg-white text-gray-600 hover:border-gray-300'}`}
+                        >
+                          {milestoneTaskId === task.id ? '处理中' : isMilestone ? '已设为里程碑' : '设为里程碑'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {milestoneTasks.length === 0 && (
+                  <p className="rounded-md border border-dashed border-gray-200 px-3 py-4 text-center text-[11px] text-gray-400">当前还没有正式关联任务。</p>
+                )}
+              </div>
+              {milestoneError && (
+                <p className="mt-2 text-[10.5px] text-rose-600">{milestoneError}</p>
+              )}
+
+              {snapshot.canEdit && (
+                <details className="mt-3 rounded-md border border-gray-100 bg-white px-3 py-2.5">
+                  <summary className="cursor-pointer text-[11px] font-medium text-gray-600">查找并关联遗漏任务</summary>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-[220px] flex-1 items-center gap-2 rounded-md border border-gray-200 px-2.5">
+                      <Search size={12} className="text-gray-400" />
+                      <input
+                        value={taskSearch}
+                        onChange={(event) => setTaskSearch(event.target.value)}
+                        onKeyDown={(event) => { if (event.key === 'Enter') void loadTaskCandidates(); }}
+                        placeholder="搜索任务标题或说明"
+                        className="h-8 min-w-0 flex-1 border-0 bg-transparent text-[11px] outline-none"
+                      />
+                    </div>
+                    <div className="inline-flex rounded-md border border-gray-200 p-0.5">
+                      {(['client', 'organization'] as const).map((scope) => (
+                        <button
+                          key={scope}
+                          type="button"
+                          onClick={() => setTaskSearchScope(scope)}
+                          className={`rounded px-2 py-1 text-[10px] ${taskSearchScope === scope ? 'bg-gray-900 text-white' : 'text-gray-500'}`}
+                        >
+                          {scope === 'client' ? '同项目' : '当前组织'}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadTaskCandidates()}
+                      disabled={taskCandidateState === 'loading'}
+                      className="inline-flex h-8 items-center gap-1 rounded-md bg-gray-900 px-3 text-[10.5px] font-medium text-white disabled:opacity-50"
+                    >
+                      {taskCandidateState === 'loading' ? <RefreshCw size={11} className="animate-spin" /> : <Search size={11} />}
+                      查找
+                    </button>
+                  </div>
+                  {taskCandidateState === 'error' && (
+                    <div className="mt-3 flex items-center justify-between gap-3 text-[10.5px] text-rose-600">
+                      <span>{taskCandidateError || '任务查找失败'}</span>
+                      <button type="button" onClick={() => void loadTaskCandidates()} className="shrink-0 font-medium underline">重试</button>
+                    </div>
+                  )}
+                  {taskCandidateState === 'ready' && taskCandidates.length === 0 && (
+                    <p className="mt-3 rounded-md border border-dashed border-gray-200 px-3 py-4 text-center text-[11px] text-gray-400">
+                      没有找到符合条件的任务。
+                    </p>
+                  )}
+                  {taskCandidates.length > 0 && (
+                    <div className="mt-3 max-h-52 space-y-1 overflow-y-auto">
+                      {taskCandidates.map((candidate) => {
+                        const alreadyLinked = candidate.eventLineId === currentEventLineIdentity || candidate.eventLineId === eventLineId;
+                        return (
+                          <div key={`candidate:${candidate.id}`} className="flex items-center justify-between gap-3 rounded-md px-2 py-2 hover:bg-gray-50">
+                            <div className="min-w-0">
+                              <p className="truncate text-[11px] font-medium text-gray-700">{candidate.title}</p>
+                              <p className="mt-0.5 truncate text-[9.5px] text-gray-400">
+                                {candidate.clientName || '未关联项目'}{candidate.eventLineName ? ` · 已关联 ${candidate.eventLineName}` : ''}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleLinkCandidate(candidate)}
+                              disabled={alreadyLinked || Boolean(linkingTaskId)}
+                              className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-[#4D6BFE] disabled:text-gray-300"
+                            >
+                              {alreadyLinked ? <Check size={11} /> : <Link2 size={11} />}
+                              {alreadyLinked ? '已关联' : linkingTaskId === candidate.id ? '关联中' : '关联'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {taskLinkError && <p className="mt-2 text-[10.5px] text-rose-600">{taskLinkError}</p>}
+                </details>
+              )}
+            </section>
+          )}
 
           {viewMode === 'timeline' && timelineModel ? (
             <div className="space-y-5 pb-6">
               {/* P1 · AI 主线还原 banner */}
-              {timelineNarrative && timelineNarrative.nodes.length > 0 ? (
+              {timelineNarrative ? (
                 <section className="rounded-2xl border border-gray-900 bg-gray-900 px-5 py-5 text-white">
                   <div className="flex items-baseline justify-between gap-4 mb-3">
                     <div className="flex items-center gap-2">
                       <Sparkles size={14} className="text-amber-300" />
-                      <h3 className="text-[15px] font-semibold tracking-tight">{timelineNarrative.headline || 'AI 主线还原'}</h3>
+                      <h3 className="text-[15px] font-semibold tracking-tight">
+                        {timelineNarrative.outputKind === 'formal_mainline' ? '正式主线' : '素材概览'} · {timelineNarrative.headline || '事件线还原'}
+                      </h3>
                     </div>
                     <div className="flex items-center gap-3 text-[10px] text-gray-400">
                       <span>rev {timelineNarrative.rev}</span>
                       <span>·</span>
                       <span>{timelineNarrative.updatedAt.slice(0, 16).replace('T', ' ')}</span>
+                      {timelineNarrative.availabilityStatus === 'blocked'
+                        ? <span className="text-rose-300">暂不可用</span>
+                        : timelineNarrative.isStale && <span className="text-amber-300">输入已变化</span>}
                       <button
                         type="button"
                         onClick={handleRegenerateNarrative}
-                        disabled={narrativeRegenerating}
-                        className="ml-2 inline-flex items-center gap-1 rounded-md border border-gray-700 bg-gray-800 px-2.5 py-1 text-[10px] font-medium text-gray-200 transition hover:bg-gray-700 disabled:opacity-60"
+                        disabled={narrativeRegenerating || !snapshot.canEdit}
+                        className="ml-2 inline-flex items-center gap-1 rounded-md border border-gray-700 bg-gray-800 px-2.5 py-1 text-[10px] font-medium text-gray-200 transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         {narrativeRegenerating ? (
                           <>
@@ -2471,6 +2917,16 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                   {timelineNarrative.opening && (
                     <p className="text-[13px] leading-relaxed text-gray-200">{timelineNarrative.opening}</p>
                   )}
+                  {timelineNarrative.availabilityStatus === 'blocked' && (
+                    <p className="mt-2 text-[11px] leading-5 text-rose-300">
+                      {timelineNarrative.availabilityReason || '主线中的证据已撤销、删除或当前账号无权读取。'}
+                    </p>
+                  )}
+                  {timelineNarrative.outputKind !== 'formal_mainline' && timelineNarrative.missingRequirements && timelineNarrative.missingRequirements.length > 0 && (
+                    <p className="mt-2 text-[11px] leading-5 text-amber-300">
+                      要生成正式主线，还需：{timelineNarrative.missingRequirements.join('；')}
+                    </p>
+                  )}
                   {narrativeError && (
                     <p className="mt-2 text-[11px] text-rose-300">{narrativeError}</p>
                   )}
@@ -2480,13 +2936,15 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                   <Sparkles size={16} className="mx-auto mb-2 text-gray-400" />
                   <p className="text-[13px] font-semibold text-gray-700">主线还原尚未生成</p>
                   <p className="mt-1 text-[11.5px] text-gray-500">
-                    AI 会读完所有任务/活动/附件，写一篇 3-5 个关键转折的"传记"
+                    {formalInputsReady
+                      ? 'AI 将严格按人工确认的里程碑顺序组织证据和进展。'
+                      : '目标或人工里程碑尚未齐全，只能先生成素材概览。'}
                   </p>
                   <button
                     type="button"
                     onClick={handleRegenerateNarrative}
-                    disabled={narrativeRegenerating}
-                    className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-gray-900 px-4 py-2 text-[12px] font-medium text-white transition hover:bg-gray-700 disabled:opacity-60"
+                    disabled={narrativeRegenerating || !snapshot.canEdit}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-gray-900 px-4 py-2 text-[12px] font-medium text-white transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {narrativeRegenerating ? (
                       <>
@@ -2496,7 +2954,7 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                     ) : (
                       <>
                         <Sparkles size={12} />
-                        生成主线还原
+                        {formalInputsReady ? '生成正式主线' : '生成素材概览'}
                       </>
                     )}
                   </button>
@@ -2577,259 +3035,264 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                 </section>
               )}
             </div>
-          ) : viewMode === 'report' && reportPreview ? (
-            reportPreview.hasRenderableContent ? (
-            <div className="space-y-10 pb-6">
-              {/* AI 主理人入口 · 改极简深色 CTA */}
-              {onOpenAIReport && (
-                <section className="rounded-xl border border-gray-900 bg-gray-900 px-5 py-4 text-white">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <Sparkles size={16} className="mt-0.5 text-amber-300 shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-[13.5px] font-semibold tracking-tight">用 AI 主理人生成完整报告</p>
-                        <p className="mt-0.5 text-[11.5px] leading-relaxed text-gray-300">
-                          豆包推骨架 → 章节并行起草 + 信息图 → 一键导出 docx / Markdown · 约 2-4 分钟
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenAIReport({
-                          eventLineName: draft.eventLineName || '',
-                          clientName: organizationName || '',
-                        })
-                      }
-                      className="shrink-0 inline-flex items-center gap-1.5 rounded-md bg-white px-3.5 py-1.5 text-[12px] font-medium text-gray-900 transition hover:bg-gray-100"
-                    >
-                      开始
-                      <ArrowRight size={11} strokeWidth={2.2} />
-                    </button>
-                  </div>
-                </section>
-              )}
-
-              {/* 真报告预览 · 用 narrative + tasks + attachments 实数据 */}
-              <ReportPreviewBody
-                narrative={timelineNarrative}
-                draft={draft}
-                organizationName={organizationName}
-                snapshot={snapshot}
-              />
-            </div>
-            ) : (
-              <div className="py-16 text-center">
-                <p className="text-[14px] font-semibold text-gray-700">报告尚不可用</p>
-                <p className="mt-3 max-w-md mx-auto text-[12px] leading-relaxed text-gray-400">
-                  当前事件线的素材不足以形成报告。建议先在「按任务查看」补充关键附件，
-                  在「主线还原」点击 AI 生成关键转折点，再回来导出。
-                </p>
-                <div className="mt-6 flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveWorkspaceSection('evidence');
-                      setActiveMaterialTab('supplement');
-                      setViewMode('tasks');
-                    }}
-                    className="inline-flex items-center rounded-md border border-gray-200 bg-white px-3.5 py-1.5 text-[12px] font-medium text-gray-700 transition hover:border-gray-300 hover:bg-gray-50"
-                  >
-                    去补充素材
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveWorkspaceSection('timeline');
-                      setViewMode('timeline');
-                    }}
-                    className="inline-flex items-center rounded-md bg-gray-900 px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-gray-700"
-                  >
-                    去生成主线还原
-                  </button>
-                </div>
-              </div>
-            )
-          ) : viewMode === 'report' ? (
-            <div className="py-16 text-center text-[13px] text-gray-400">报告预览加载中…</div>
           ) : null}
 
-          {viewMode === 'tasks' && materialModel ? (
-            <div className="space-y-6">
-              {activeWorkspaceSection === 'milestones' && (
-                <section className="rounded-xl border border-gray-200 bg-white p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-[13px] font-semibold text-gray-900">正式关联与人工里程碑</h3>
-                      <p className="mt-1 text-[11px] text-gray-500">
-                        候选仅来自当前项目；关联和里程碑均由组织云命令确认。
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        value={taskCandidateQuery}
-                        onChange={(event) => setTaskCandidateQuery(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter') void loadTaskCandidates();
-                        }}
-                        placeholder="搜索任务"
-                        className="w-48 rounded-md border border-gray-200 px-3 py-1.5 text-[12px] outline-none focus:border-gray-400"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void loadTaskCandidates()}
-                        disabled={taskCandidatesLoading}
-                        className="rounded-md bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
-                      >
-                        {taskCandidatesLoading ? '查询中' : '查询'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {taskMutationError && (
-                    <p className="mt-3 rounded-md bg-rose-50 px-3 py-2 text-[11px] text-rose-700">
-                      {taskMutationError}
-                    </p>
-                  )}
-
-                  <div className="mt-4 space-y-2">
-                    {taskCandidates.map((candidate) => {
-                      const authoritativeEventLineId = snapshot.eventLine.cloudId || snapshot.eventLine.id;
-                      const linkedHere = (
-                        candidate.eventLineId === eventLineId
-                        || candidate.eventLineId === authoritativeEventLineId
-                      );
-                      const linkedTask = draft.tasks.find((task) => task.id === candidate.id);
-                      const isMilestone = linkedTask
-                        ? draft.activities.some(
-                            (activity) => (
-                              activity.sourceType === 'task_activity'
-                              && activity.sourceId === linkedTask.id
-                              && Boolean(activity.isKey)
-                            ),
-                          )
-                        : false;
-                      return (
-                        <div
-                          key={candidate.id}
-                          className="flex items-center justify-between gap-4 rounded-lg border border-gray-100 px-3 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <p className="truncate text-[12.5px] font-medium text-gray-900">{candidate.title}</p>
-                            <p className="mt-0.5 text-[10.5px] text-gray-400">
-                              {candidate.eventLineName
-                                ? `已关联：${candidate.eventLineName}`
-                                : '尚未关联事件线'}
-                            </p>
-                          </div>
-                          {linkedHere && linkedTask ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleTaskMilestone(linkedTask, isMilestone)}
-                              disabled={taskMutationId === candidate.id}
-                              className={`shrink-0 rounded-md px-3 py-1.5 text-[11px] font-medium ${
-                                isMilestone
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-gray-100 text-gray-700'
-                              } disabled:opacity-50`}
-                            >
-                              {taskMutationId === candidate.id
-                                ? '更新中'
-                                : isMilestone
-                                  ? '取消里程碑'
-                                  : '设为里程碑'}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleLinkTaskCandidate(candidate)}
-                              disabled={taskMutationId === candidate.id}
-                              className="shrink-0 rounded-md bg-gray-900 px-3 py-1.5 text-[11px] font-medium text-white disabled:opacity-50"
-                            >
-                              {taskMutationId === candidate.id
-                                ? '关联中'
-                                : candidate.eventLineId
-                                  ? '确认改挂'
-                                  : '正式关联'}
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                    {!taskCandidatesLoading && taskCandidates.length === 0 && (
-                      <p className="py-5 text-center text-[11px] text-gray-400">当前项目没有可见任务候选</p>
-                    )}
+          {viewMode === 'blueprint' ? (
+            <div className="space-y-5 pb-6">
+              {!formalNarrativeReady ? (
+                <section className="rounded-xl border border-amber-200 bg-amber-50 px-5 py-4">
+                  <p className="text-[13px] font-semibold text-amber-900">报告骨架暂不能生成</p>
+                  <p className="mt-1 text-[11.5px] leading-5 text-amber-800">
+                    {!formalInputsReady
+                      ? '请先填写并保存目标，再在“里程碑确定”中人工指定至少一个里程碑。'
+                      : timelineNarrative?.availabilityStatus === 'blocked'
+                        ? timelineNarrative.availabilityReason || '正式主线中的证据已撤销、删除或当前账号无权读取。'
+                        : timelineNarrative?.isStale
+                          ? '目标、里程碑或证据已经变化，请先重新生成正式主线。'
+                          : '请先在“主线还原”中生成正式主线。'}
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button type="button" onClick={() => setViewMode('context')} className="rounded-md border border-amber-200 bg-white px-3 py-1.5 text-[11px] font-medium text-amber-900">检查目标</button>
+                    <button type="button" onClick={() => setViewMode('milestones')} className="rounded-md border border-amber-200 bg-white px-3 py-1.5 text-[11px] font-medium text-amber-900">检查里程碑</button>
+                    <button type="button" onClick={() => setViewMode('timeline')} className="rounded-md bg-amber-900 px-3 py-1.5 text-[11px] font-medium text-white">查看主线</button>
                   </div>
                 </section>
-              )}
-
-              {/* 5 个分类 · 极简下划线 tab + 旁边显示当前数 */}
-              <div className="flex items-center gap-7 border-b border-gray-100">
-                {(['core', 'review', 'supplement', 'system', 'gaps'] as EventLineMaterialTabKey[]).map((tab) => {
-                  const count = tab === 'gaps' ? materialModel.gaps.length : materialModel.groups[tab].length;
-                  const active = activeMaterialTab === tab;
-                  return (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => {
-                        setActiveMaterialTab(tab);
-                        setShowSystemTraces(tab === 'system');
-                      }}
-                      className={`relative inline-flex items-baseline gap-2 pb-3 text-[13px] tracking-wide transition-colors whitespace-nowrap ${
-                        active
-                          ? 'text-gray-900 font-semibold'
-                          : 'text-gray-400 font-medium hover:text-gray-700'
-                      }`}
-                    >
-                      <span>{MATERIAL_GROUP_META[tab].label}</span>
-                      <span className={`text-[11px] tabular-nums ${active ? 'text-gray-700' : 'text-gray-300'}`}>{count}</span>
-                      {active && (
-                        <span className="absolute bottom-[-1px] left-0 w-full h-[1.5px] bg-gray-900" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* 当前分类描述行 · 极简 */}
-              <div className="flex items-baseline justify-between gap-4">
-                <p className="text-[12px] leading-relaxed text-gray-500 max-w-2xl">
-                  {MATERIAL_GROUP_META[activeMaterialTab].description}
-                </p>
-                <p className="shrink-0 text-[10px] uppercase tracking-[0.14em] text-gray-400 tabular-nums">
-                  共 <span className="text-gray-900 font-medium">{draft.attachments.length}</span> 附件 · <span className="text-gray-900 font-medium">{draft.tasks.length}</span> 任务
-                </p>
-              </div>
-
-              {activeMaterialTab !== 'gaps' && materialModel.gaps.length > 0 && (
-                <div className="flex items-start gap-2.5 rounded-md bg-amber-50/60 border-l-[2px] border-amber-400 px-3.5 py-2.5">
-                  <AlertTriangle size={13} strokeWidth={2} className="text-amber-600 mt-0.5 shrink-0" />
-                  <p className="text-[12px] leading-relaxed text-amber-700">
-                    {materialModel.gaps.slice(0, 2).join(' ')}
-                    {materialModel.gaps.length > 2 ? ` 另有 ${materialModel.gaps.length - 2} 项。` : ''}
-                  </p>
+              ) : reportDraftState === 'loading' ? (
+                <div className="flex items-center justify-center gap-2 py-14 text-[12px] text-gray-400">
+                  <RefreshCw size={13} className="animate-spin" /> 正在恢复报告骨架与生成进度…
                 </div>
-              )}
-
-              {activeMaterialTab === 'gaps' ? (
-                <div className="space-y-2">
-                  {materialModel.gaps.length > 0 ? materialModel.gaps.map((gap, index) => (
-                    <div key={`${gap}-${index}`} className="flex items-start gap-3 py-3 border-b border-gray-100 last:border-0">
-                      <span className="text-[24px] leading-none font-extralight tracking-tighter text-gray-200 pt-0.5">
-                        {String(index + 1).padStart(2, '0')}
-                      </span>
-                      <p className="flex-1 text-[13px] leading-relaxed text-gray-700">{gap}</p>
-                    </div>
-                  )) : (
-                    <div className="py-16 text-center">
-                      <p className="text-[13px] text-gray-400">{MATERIAL_GROUP_META.gaps.emptyText}</p>
-                    </div>
-                  )}
+              ) : reportDraftState === 'error' ? (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-5 py-4">
+                  <p className="text-[12px] leading-5 text-rose-700">{reportDraftError || '报告骨架恢复失败'}</p>
+                  <button type="button" onClick={() => setReportDraftState('idle')} className="mt-2 text-[11px] font-medium text-rose-700">重试</button>
                 </div>
               ) : (
-                <div className="space-y-2">
-                  {materialModel.groups[activeMaterialTab].length > 0 ? materialModel.groups[activeMaterialTab].map((material) => {
+                <AIReportGeneratorModal
+                  key={`${eventLineId}:${reportDraft?.id || 'new'}`}
+                  embedded
+                  initialRun={reportDraft}
+                  eventLineId={eventLineId}
+                  eventLineName={draft.eventLineName}
+                  clientName={snapshot.eventLine.primaryClientName || undefined}
+                  onClose={() => undefined}
+                  onSaved={(run) => {
+                    setLatestReportRun(run);
+                    setReportListState('ready');
+                    setReportDraft(null);
+                  }}
+                />
+              )}
+            </div>
+          ) : null}
+
+          {viewMode === 'report' ? (
+            <div className="space-y-5 pb-6">
+              {reportListError && (
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3">
+                  <p className="text-[11.5px] leading-5 text-rose-700">{reportListError}</p>
+                  <button type="button" onClick={() => void loadReportEntries()} className="shrink-0 text-[11px] font-medium text-rose-700">重试</button>
+                </div>
+              )}
+
+              {reportListState === 'loading' && (
+                <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-gray-400">
+                  <RefreshCw size={13} className="animate-spin" /> 正在加载项目报告…
+                </div>
+              )}
+
+              {reportListState === 'ready' && latestReportRun?.status !== 'published' && (
+                <div className="rounded-xl border border-dashed border-gray-200 py-10 text-center">
+                  <FileText size={22} className="mx-auto text-gray-300" />
+                  <p className="mt-3 text-[13px] font-medium text-gray-600">还没有已保存的项目报告</p>
+                  <p className="mt-1 text-[11px] text-gray-400">生成中的正文不会出现在这里，人工保存后才成为共享报告。</p>
+                  <button type="button" onClick={() => setViewMode('blueprint')} className="mt-3 rounded-md bg-gray-900 px-3 py-1.5 text-[11px] font-medium text-white">前往报告骨架</button>
+                </div>
+              )}
+
+              {latestReportRun?.status === 'published' && (
+                  <article key={latestReportRun.id} className="rounded-xl border border-gray-200 bg-white p-5">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="truncate text-[14px] font-semibold text-gray-900">{latestReportRun.blueprint?.title || '项目报告'}</h3>
+                          <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-700">
+                            已保存
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[10.5px] text-gray-400">{formatTs(latestReportRun.updated_at)}</p>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap justify-end gap-2">
+                          {(['docx', 'pdf', 'md'] as ReportFileFormat[])
+                            .filter((format) => Boolean(latestReportRun.output_files?.[format]))
+                            .map((format) => (
+                            <button
+                              key={format}
+                              type="button"
+                              disabled={Boolean(reportActionId)}
+                              onClick={() => void handleDownloadSavedReport(latestReportRun, format)}
+                              className="rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-[10.5px] font-medium text-gray-600 disabled:opacity-40"
+                            >
+                              {reportActionId === `download:${latestReportRun.id}:${format}` ? '处理中' : format.toUpperCase()}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  </article>
+              )}
+            </div>
+          ) : null}
+
+          {viewMode === 'evidence' && materialModel ? (
+            <div className="space-y-6">
+              <section className="rounded-lg border border-gray-200 bg-gray-50/50 px-4 py-3.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="text-[12px] font-semibold text-gray-800">任务与会议证据</p>
+                    <p className="mt-1 text-[11px] leading-5 text-gray-500">
+                      按时间查看已有材料的任务、会议纪要和人工里程碑。设为里程碑不会取得任务编辑权；从这里补充的文件属于事件线证据，不会冒充任务原附件。
+                    </p>
+                  </div>
+                  <span className="rounded-md bg-white px-2 py-1 text-[10px] font-medium text-gray-500 ring-1 ring-gray-200">
+                    {evidenceTaskRows.length} 项任务 · {meetingEvidenceRows.length} 条会议记录
+                  </span>
+                </div>
+                {evidenceTaskRows.length > 0 ? (
+                  <div className="mt-3 divide-y divide-gray-100 rounded-md border border-gray-100 bg-white px-3">
+                    {evidenceTaskRows.map((row) => (
+                        <div key={`task-evidence:${row.task.id}`} className="py-3">
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onOpenTask?.(row.task)}
+                              className="block max-w-full truncate text-left text-[11.5px] font-medium text-gray-800 hover:text-gray-950"
+                            >
+                              {row.task.title}
+                            </button>
+                                {row.isMilestone && (
+                                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-700">人工里程碑</span>
+                                )}
+                              </div>
+                              <p className="mt-1 text-[10.5px] text-gray-400">
+                                {row.happenedAt ? formatTs(row.happenedAt) : '时间未填写'} · {row.attachments.length} 份材料
+                              </p>
+                            </div>
+                            {row.isMilestone && row.attachments.length === 0 && snapshot.canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => openMaterialUpload(row.task)}
+                                className="shrink-0 rounded-md border border-gray-200 bg-white px-2.5 py-1 text-[10.5px] font-medium text-gray-700 hover:border-gray-300"
+                              >
+                                上传证据材料
+                              </button>
+                            )}
+                          </div>
+                          {row.attachments.length > 0 && (
+                            <div className="mt-2 space-y-1.5">
+                              {row.attachments.map((attachment) => (
+                                <div key={attachment.id} className="flex items-start justify-between gap-3 rounded-md bg-gray-50 px-2.5 py-2">
+                                  <div className="min-w-0">
+                                    <p className="truncate text-[10.5px] font-medium text-gray-700">{attachment.title}</p>
+                                    <p className="mt-0.5 text-[10px] text-gray-400">
+                                      {attachment.sourceKind === 'task_attachment' ? '任务原附件' : '事件线补充证据'}
+                                      {attachment.purpose ? ` · ${attachment.purpose}` : ''}
+                                      {` · ${attachmentParseStatusLabel(attachment.parseStatus)}`}
+                                    </p>
+                                  </div>
+                                  {snapshot.canEdit && (canStartAttachmentParse(attachment) || canRetryAttachmentParse(attachment)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleConfirmAttachmentParse(attachment.id)}
+                                      disabled={Boolean(retryingAttachmentId)}
+                                      className="shrink-0 text-[10.5px] font-medium text-[#4D6BFE] disabled:opacity-50"
+                                    >
+                                      {retryingAttachmentId === attachment.id
+                                        ? '处理中'
+                                        : canRetryAttachmentParse(attachment) ? '重新解析' : '确认解析'}
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-3 rounded-md border border-dashed border-gray-200 bg-white px-3 py-4 text-center text-[11px] text-gray-400">
+                    当前还没有带材料的关联任务或人工里程碑。
+                  </div>
+                )}
+              </section>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 pb-4">
+                <div>
+                  <p className="text-[12px] font-semibold text-gray-800">全程或特定材料补充</p>
+                  <p className="mt-1 text-[11px] text-gray-400">
+                    {generalEvidenceAttachments.length > 0
+                      ? `${generalEvidenceAttachments.length} 份材料${processingMaterialCount ? ` · ${processingMaterialCount} 份解析中` : ''}`
+                      : '用于财务报销、整体成果等不便归到单个任务的材料'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {snapshot.canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => openMaterialUpload()}
+                      disabled={uploadingMaterial}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gray-900 px-3 text-[11px] font-medium text-white transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {uploadingMaterial ? <RefreshCw size={12} className="animate-spin" /> : <Paperclip size={12} />}
+                      新建补充材料
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {generalEvidenceAttachments.length > 0 && (
+                <div className="divide-y divide-gray-100 rounded-md border border-gray-100 bg-gray-50/40 px-3">
+                  {generalEvidenceAttachments.map((attachment) => (
+                    <div key={`parse-state:${attachment.id}`} className="flex items-start justify-between gap-4 py-2.5">
+                      <div className="min-w-0">
+                        <p className="truncate text-[11.5px] font-medium text-gray-700">{attachment.title}</p>
+                        {attachment.purpose && (
+                          <p className="mt-0.5 text-[10.5px] text-gray-500">用途：{attachment.purpose}</p>
+                        )}
+                        <p className={`mt-0.5 text-[10.5px] ${canRetryAttachmentParse(attachment) ? 'text-rose-600' : isAttachmentParsePending(attachment) ? 'text-amber-600' : 'text-gray-400'}`}>
+                          {attachmentParseStatusLabel(attachment.parseStatus)}
+                          {attachment.parseError ? ` · ${attachment.parseError}` : ''}
+                        </p>
+                        {attachment.parsedPreview && (
+                          <p className="mt-1 line-clamp-2 text-[10.5px] leading-5 text-gray-500">{attachment.parsedPreview}</p>
+                        )}
+                      </div>
+                      {snapshot.canEdit && (canStartAttachmentParse(attachment) || canRetryAttachmentParse(attachment)) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmAttachmentParse(attachment.id)}
+                          disabled={Boolean(retryingAttachmentId)}
+                          className="shrink-0 text-[10.5px] font-medium text-[#4D6BFE] hover:text-[#304FE0] disabled:opacity-50"
+                        >
+                          {retryingAttachmentId === attachment.id
+                            ? '处理中'
+                            : canRetryAttachmentParse(attachment) ? '重新解析' : '确认解析'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-baseline justify-between gap-4">
+                <p className="text-[12px] leading-relaxed text-gray-500 max-w-2xl">会议与过程记录。会议纪要已有正文时可直接作为证据；原始录音等需要读取内容时再手动解析。</p>
+                <p className="shrink-0 text-[10px] uppercase tracking-[0.14em] text-gray-400 tabular-nums">
+                  共 <span className="text-gray-900 font-medium">{meetingEvidenceRows.length}</span> 条记录
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                  {meetingEvidenceRows.length > 0 ? meetingEvidenceRows.map((material) => {
                     const imageGroups = material.attachmentGroups.filter((group) => group.isImage);
                     const docGroups = material.attachmentGroups.filter((group) => !group.isImage);
                     const downloadableAtts = material.attachments.filter((att) => resolveAttachmentUrl(att, backendBaseUrl));
@@ -3131,211 +3594,91 @@ export default function EventLineReportPanel({ eventLineId, backendBaseUrl, onCl
                     );
                   }) : (
                     <div className="py-16 text-center text-[12px] text-gray-400">
-                      {MATERIAL_GROUP_META[activeMaterialTab].emptyText}
+                      当前还没有会议或过程记录。
                     </div>
                   )}
                 </div>
-              )}
             </div>
           ) : null}
         </div>
       </div>
-    </div>
-  );
-}
-
-export type { ReportDraft };
-
-/* ══════════════════════════════════════════════════════════════════════
-   ReportPreviewBody — 真报告预览
-   用 timelineNarrative + draft tasks/attachments + snapshot 实数据渲染,
-   跟 Word 导出的内容保持一致, 替代之前的封面/目录 mock。
-   ══════════════════════════════════════════════════════════════════ */
-function ReportPreviewBody({
-  narrative,
-  draft,
-  organizationName,
-  snapshot,
-}: {
-  narrative: EventLineTimelineNarrative | null;
-  draft: ReportDraft;
-  organizationName: string;
-  snapshot: EventLineReportSnapshot;
-}) {
-  const el = snapshot.eventLine;
-  const taskCount = draft.tasks.length;
-  const doneTasks = draft.tasks.filter((t) => t.status === 'done').length;
-  const attachmentCount = draft.attachments.length;
-
-  return (
-    <section className="border border-gray-200 rounded-xl bg-white">
-      {/* 报告头 · 像真报告封面但极简 */}
-      <header className="px-8 pt-8 pb-6 border-b border-gray-100">
-        <div className="flex items-baseline justify-between gap-4 mb-5">
-          <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-gray-400">
-            事件线汇报
-          </span>
-          <span className="text-[10px] text-gray-400 tabular-nums">
-            {organizationName} · 快照 {draft.snapshotAt.slice(0, 10)}
-          </span>
-        </div>
-        <h1 className="text-[28px] font-light tracking-tight leading-tight text-gray-900">
-          {narrative?.headline || draft.eventLineName}
-        </h1>
-        {el.primaryClientName && (
-          <p className="mt-2 text-[12px] text-gray-500">
-            <span className="text-[10px] uppercase tracking-[0.14em] text-gray-400 mr-1.5">客户</span>
-            {el.primaryClientName}
-          </p>
-        )}
-      </header>
-
-      {/* 摘要数据 · 4 个极简指标 */}
-      <div className="grid grid-cols-4 gap-8 px-8 py-6 border-b border-gray-100">
-        <div>
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">主线转折</p>
-          <p className="mt-2 text-[28px] font-light text-gray-900 leading-none tabular-nums">
-            {narrative?.nodes.length || 0}
-          </p>
-        </div>
-        <div>
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">任务</p>
-          <p className="mt-2 text-[28px] font-light text-gray-900 leading-none tabular-nums">
-            {taskCount}
-            <span className="text-[14px] text-gray-400 ml-1">/ {doneTasks} 完成</span>
-          </p>
-        </div>
-        <div>
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">附件</p>
-          <p className="mt-2 text-[28px] font-light text-gray-900 leading-none tabular-nums">
-            {attachmentCount}
-          </p>
-        </div>
-        <div>
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">参与</p>
-          <p className="mt-2 text-[14px] text-gray-700 leading-tight line-clamp-2">
-            {draft.participantNames.join(' · ') || '—'}
-          </p>
-        </div>
-      </div>
-
-      {/* Opening */}
-      {narrative?.opening && (
-        <div className="px-8 py-6 border-b border-gray-100">
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400 mb-3">起源</p>
-          <p className="text-[15px] font-light leading-[1.75] tracking-tight text-gray-800 border-l-[2px] border-gray-900 pl-5">
-            {narrative.opening}
-          </p>
-        </div>
-      )}
-
-      {/* Nodes */}
-      {narrative && narrative.nodes.length > 0 && (
-        <div className="px-8 py-6 border-b border-gray-100">
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400 mb-5">关键转折</p>
-          <div className="space-y-7">
-            {narrative.nodes.map((node, index) => (
-              <article key={node.id} className="flex items-baseline gap-5">
-                <span className="text-[24px] leading-none font-extralight tracking-tighter text-gray-200 tabular-nums">
-                  {String(index + 1).padStart(2, '0')}
-                </span>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-baseline gap-3 mb-1.5">
-                    <h3 className="text-[14.5px] font-semibold leading-snug text-gray-900">
-                      {node.title}
-                    </h3>
-                    <span className="text-[10px] text-gray-400 tabular-nums">
-                      {node.time.slice(0, 10)}
-                    </span>
-                  </div>
-                  <p className="text-[13px] leading-relaxed text-gray-700">{node.narrative}</p>
-                </div>
-              </article>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* 任务清单 */}
-      {taskCount > 0 && (
-        <div className="px-8 py-6 border-b border-gray-100">
-          <div className="flex items-baseline justify-between mb-4">
-            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">任务清单</p>
-            <span className="text-[10px] tabular-nums text-gray-400">{taskCount} 条 · {doneTasks} 完成</span>
-          </div>
-          <div>
-            {draft.tasks.slice(0, 20).map((task) => {
-              const statusDot =
-                task.status === 'done' ? 'bg-emerald-500'
-                  : task.status === 'doing' ? 'bg-blue-400'
-                    : task.status === 'rejected' ? 'bg-rose-400'
-                      : 'bg-amber-400';
-              return (
-                <div key={task.id} className="flex items-baseline gap-3 py-2 border-b border-gray-50 last:border-0">
-                  <span className={`h-1.5 w-1.5 rounded-full ${statusDot} shrink-0 mt-1.5`} />
-                  <p className={`flex-1 text-[12.5px] ${task.status === 'done' ? 'text-gray-400 line-through' : 'text-gray-800'}`}>
-                    {task.title}
-                  </p>
-                  {task.ownerName && (
-                    <span className="shrink-0 text-[10px] text-gray-400">{task.ownerName}</span>
-                  )}
-                  {task.ddl && (
-                    <span className="shrink-0 text-[10px] text-gray-400 tabular-nums">{task.ddl}</span>
-                  )}
-                </div>
-              );
-            })}
-            {taskCount > 20 && (
-              <p className="mt-2 text-[11px] text-gray-400">…还有 {taskCount - 20} 条</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 附件清单 */}
-      {attachmentCount > 0 && (
-        <div className="px-8 py-6 border-b border-gray-100">
-          <div className="flex items-baseline justify-between mb-4">
-            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">附件清单</p>
-            <span className="text-[10px] tabular-nums text-gray-400">{attachmentCount} 个</span>
-          </div>
-          <div>
-            {draft.attachments.slice(0, 15).map((att) => (
-              <div key={att.id} className="flex items-baseline gap-3 py-2 border-b border-gray-50 last:border-0">
-                <span className="text-[10px] text-gray-400 tabular-nums shrink-0 uppercase">
-                  {(att.kind || 'file').slice(0, 4)}
-                </span>
-                <p className="flex-1 text-[12.5px] text-gray-700 truncate" title={att.title}>{att.title}</p>
-                <span className="shrink-0 text-[10px] text-gray-400 tabular-nums">
-                  {att.sizeBytes ? `${Math.round(att.sizeBytes / 1024)} KB` : '—'}
-                </span>
+      {materialUploadOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35 p-4" onClick={() => !uploadingMaterial && setMaterialUploadOpen(false)}>
+          <div className="w-full max-w-[460px] rounded-lg border border-gray-200 bg-white p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-[15px] font-semibold text-gray-900">补充证据材料</h3>
+                <p className="mt-1 text-[11px] leading-5 text-gray-500">
+                  {materialUploadTask
+                    ? `关联到“${materialUploadTask.title}”，但不会写成该任务的原附件。`
+                    : '作为整条事件线的全程或特定材料保存。'}
+                </p>
               </div>
-            ))}
-            {attachmentCount > 15 && (
-              <p className="mt-2 text-[11px] text-gray-400">…还有 {attachmentCount - 15} 个</p>
-            )}
+              <button
+                type="button"
+                aria-label="关闭补充材料"
+                disabled={uploadingMaterial}
+                onClick={() => setMaterialUploadOpen(false)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3">
+              <label className="block">
+                <span className="text-[11px] font-medium text-gray-700">材料名称</span>
+                <input
+                  value={materialUploadName}
+                  onChange={(event) => setMaterialUploadName(event.target.value)}
+                  placeholder="未填写时使用文件名"
+                  className="mt-1 h-9 w-full rounded-md border border-gray-200 px-3 text-[12px] outline-none focus:border-[#91A7FF]"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] font-medium text-gray-700">用途</span>
+                <textarea
+                  value={materialUploadPurpose}
+                  onChange={(event) => setMaterialUploadPurpose(event.target.value)}
+                  placeholder="例如：用于证明本阶段已完成现场沟通"
+                  rows={3}
+                  className="mt-1 w-full resize-none rounded-md border border-gray-200 px-3 py-2 text-[12px] leading-5 outline-none focus:border-[#91A7FF]"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] font-medium text-gray-700">选择文件</span>
+                <input
+                  type="file"
+                  onChange={(event) => setMaterialUploadFile(event.target.files?.[0] || null)}
+                  className="mt-1 block w-full text-[11px] text-gray-500 file:mr-3 file:rounded-md file:border-0 file:bg-gray-100 file:px-3 file:py-2 file:text-[11px] file:font-medium file:text-gray-700"
+                />
+              </label>
+              <p className="text-[10.5px] leading-5 text-gray-400">
+                上传后只保存原件和名称。若后续主线或报告需要读取正文，再点击“解析”；图片可作为报告插图保留，无需为了展示而解析。
+              </p>
+              {materialActionError && <p className="text-[10.5px] text-rose-600">{materialActionError}</p>}
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={uploadingMaterial}
+                onClick={() => setMaterialUploadOpen(false)}
+                className="h-8 rounded-md border border-gray-200 px-3 text-[11px] font-medium text-gray-600 disabled:opacity-40"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={uploadingMaterial || !materialUploadFile || !materialUploadPurpose.trim()}
+                onClick={() => void handleUploadMaterial()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gray-900 px-3 text-[11px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {uploadingMaterial && <RefreshCw size={12} className="animate-spin" />}
+                {uploadingMaterial ? '正在上传' : '确认上传'}
+              </button>
+            </div>
           </div>
         </div>
       )}
-
-      {/* Closing · 今天在哪里 */}
-      {narrative?.closing && (
-        <div className="px-8 py-6">
-          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400 mb-3">今天在哪里</p>
-          <p className="text-[14px] leading-[1.75] text-gray-700 border-l-[2px] border-gray-900 pl-5">
-            {narrative.closing}
-          </p>
-        </div>
-      )}
-
-      {/* 没 narrative 时的兜底 */}
-      {!narrative && (
-        <div className="px-8 py-12 text-center border-t border-gray-100">
-          <p className="text-[12.5px] text-gray-500">
-            还没有 AI 主线还原。<span className="text-gray-400">在「主线还原」tab 生成后，这里会自动出现完整的报告预览。</span>
-          </p>
-        </div>
-      )}
-    </section>
+    </div>
   );
 }

@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 logger = logging.getLogger(__name__)
 
 from app.db import Database, from_json, to_json
-from app.services import client_lifecycle
+from app.services import client_lifecycle, event_line_access
 from app.services.team_source_lifecycle_sync import (
     derivative_lineage_is_active,
     ensure_team_derivative_lineage_schema,
@@ -87,6 +87,8 @@ from app.models import (
     EventLineMergePayload,
     EventLineMergePreviewItemRecord,
     EventLineMergePreviewRecord,
+    EventLineReparentPayload,
+    EventLineReparentPreviewRecord,
     EventLineRecord,
     EventLineReportAttachmentRecord,
     EventLineReportSnapshotRecord,
@@ -94,6 +96,8 @@ from app.models import (
     EventLineTaskCandidateRecord,
     EventLineTaskLinkPayload,
     EventLineUpdatePayload,
+    EventLineVersionMutationPayload,
+    EventLineViewerCapabilities,
     FeishuBadgeNotificationPayload,
     FeishuDeliveryProfileRecord,
     FeishuDeliveryProfileSavePayload,
@@ -219,6 +223,7 @@ from app.models import (
     TaskOrgContextRecord,
     TaskRecord,
     TaskReturnPayload,
+    TaskReturnResult,
     TaskSettingsPayload,
     TaskSettingsRecord,
     TaskTagLibraryResponse,
@@ -676,6 +681,20 @@ def _normalize_account_phone(raw_value: str | None) -> str:
     if len(digits) == 13 and digits.startswith("86"):
         return f"+{digits}"
     return f"+{digits}" if len(digits) > 11 else digits
+
+
+def _account_phone_lookup_candidates(raw_value: str | None) -> tuple[str, ...]:
+    canonical = _normalize_account_phone(raw_value)
+    if not canonical:
+        return ()
+    digits = re.sub(r"\D+", "", canonical)
+    candidates = {canonical, digits, f"+{digits}"}
+    if len(digits) == 13 and digits.startswith("86"):
+        local_number = digits[2:]
+        candidates.update({local_number, f"+86{local_number}"})
+    elif len(digits) == 11 and digits.startswith("1"):
+        candidates.update({f"86{digits}", f"+86{digits}"})
+    return tuple(sorted(candidate for candidate in candidates if candidate))
 
 
 def _normalize_feishu_mobile_from_account_fields(feishu_mobile: str | None, phone_number: str | None) -> str:
@@ -1462,14 +1481,72 @@ def _identity_row_by_identifier(state: AppState, identifier: str):
             return identity
         legacy = state.db.fetchone("SELECT * FROM employee_accounts WHERE email = ? ORDER BY created_at ASC LIMIT 1", (value.lower(),))
         return _ensure_identity_from_legacy_member(state, legacy) if legacy else None
-    normalized_phone = _normalize_account_phone(value)
-    if normalized_phone:
-        identity = state.db.fetchone("SELECT * FROM cloud_identities WHERE phone_number = ?", (normalized_phone,))
-        if identity:
-            return identity
-        legacy = state.db.fetchone("SELECT * FROM employee_accounts WHERE phone_number = ? ORDER BY created_at ASC LIMIT 1", (normalized_phone,))
-        return _ensure_identity_from_legacy_member(state, legacy) if legacy else None
+    phone_candidates = _account_phone_lookup_candidates(value)
+    if phone_candidates:
+        placeholders = _sql_placeholders(phone_candidates)
+        identities = state.db.fetchall(
+            f"SELECT * FROM cloud_identities WHERE phone_number IN ({placeholders}) ORDER BY created_at ASC",
+            phone_candidates,
+        )
+        if len(identities) == 1:
+            return identities[0]
+        if len(identities) > 1:
+            return None
+
+        legacy_rows = state.db.fetchall(
+            f"""
+            SELECT *
+            FROM employee_accounts
+            WHERE phone_number IN ({placeholders})
+               OR feishu_mobile IN ({placeholders})
+            ORDER BY created_at ASC
+            """,
+            (*phone_candidates, *phone_candidates),
+        )
+        resolved_identities: dict[str, object] = {}
+        for legacy in legacy_rows:
+            identity = _identity_row_for_member(state, legacy) or _ensure_identity_from_legacy_member(state, legacy)
+            if identity:
+                resolved_identities[str(identity["id"])] = identity
+        if len(resolved_identities) != 1:
+            return None
+        return next(iter(resolved_identities.values()))
     return None
+
+
+def _persist_verified_identity_phone(state: AppState, identity, identifier: str):
+    if "@" in str(identifier or ""):
+        return identity
+    canonical_phone = _normalize_account_phone(identifier)
+    if not canonical_phone:
+        return identity
+    identity_id = str(identity["id"])
+    current_phone = _normalize_account_phone(str(_row_get(identity, "phone_number") or ""))
+    if current_phone == canonical_phone:
+        return identity
+    owner = state.db.fetchone(
+        "SELECT id FROM cloud_identities WHERE phone_number = ? AND id != ?",
+        (canonical_phone, identity_id),
+    )
+    if owner:
+        return identity
+    try:
+        timestamp = now_iso()
+        state.db.execute(
+            "UPDATE cloud_identities SET phone_number = ?, updated_at = ? WHERE id = ?",
+            (canonical_phone, timestamp, identity_id),
+        )
+        state.db.execute(
+            """
+            UPDATE employee_accounts
+            SET phone_number = COALESCE(NULLIF(phone_number, ''), ?), updated_at = ?
+            WHERE identity_id = ?
+            """,
+            (canonical_phone, timestamp, identity_id),
+        )
+    except sqlite3.IntegrityError:
+        return identity
+    return state.db.fetchone("SELECT * FROM cloud_identities WHERE id = ?", (identity_id,)) or identity
 
 
 def _identity_row_by_email(state: AppState, email: str):
@@ -2778,19 +2855,36 @@ def _event_line_participant_ids(row) -> list[str]:
 
 
 def _can_view_event_line(actor: SessionUser, row) -> bool:
-    """Keep private event lines inside their explicit member boundary.
+    return event_line_access.event_line_access(
+        event_line_access.actor_from_session(actor),
+        row,
+    ).can_read
 
-    ``project_public`` means visible to authenticated members of the same
-    organization; it never means internet-public or cross-organization.
-    """
-    if str(row["organization_id"]) != actor.organizationId:
-        return False
-    if actor.primaryRole == "admin":
-        return True
-    if str(row["visibility_scope"] or "project_public") == "project_public":
-        return True
-    owner_id = str(row["owner_id"] or "").strip()
-    return actor.id == owner_id or actor.id in _event_line_participant_ids(row)
+
+def _event_line_viewer_capabilities(
+    actor: SessionUser,
+    row,
+) -> EventLineViewerCapabilities:
+    access = event_line_access.event_line_access(
+        event_line_access.actor_from_session(actor),
+        row,
+    )
+    creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+    participants = set(_event_line_participant_ids(row))
+    is_creator = bool(creator_id and actor.id == creator_id)
+    is_participant = actor.id in participants
+    return EventLineViewerCapabilities(
+        canView=access.can_read,
+        canContribute=access.can_contribute,
+        canManageStructure=access.can_manage,
+        canArchive=access.can_manage,
+        canReopen=access.can_manage,
+        canMerge=access.can_manage,
+        canReparentProject=access.can_read and is_creator,
+        canAddParticipants=access.can_read and (is_creator or is_participant),
+        canManageParticipants=access.can_read and is_creator,
+        canSetMilestone=access.can_contribute,
+    )
 
 
 def _assert_event_line_visible_or_404(actor: SessionUser, row) -> None:
@@ -2799,13 +2893,15 @@ def _assert_event_line_visible_or_404(actor: SessionUser, row) -> None:
 
 
 def _assert_event_line_editable_or_404(actor: SessionUser, row) -> None:
-    """Allow event-line members to edit, while hiding IDs from outsiders."""
-    if str(row["organization_id"]) != actor.organizationId:
-        raise HTTPException(status_code=404, detail="Event line not found")
-    owner_id = str(row["owner_id"] or "").strip()
-    if actor.primaryRole == "admin" or actor.id == owner_id or actor.id in _event_line_participant_ids(row):
+    access = event_line_access.event_line_access(
+        event_line_access.actor_from_session(actor),
+        row,
+    )
+    if access.can_contribute:
         return
-    raise HTTPException(status_code=404, detail="Event line not found")
+    if not access.can_read:
+        raise HTTPException(status_code=404, detail="Event line not found")
+    raise HTTPException(status_code=403, detail="你可以查看这条事件线，但不能修改其内容")
 
 
 def _event_line_department_row_or_404(state: AppState, organization_id: str, department_id: str | None):
@@ -2857,6 +2953,23 @@ def _event_line_primary_client_id(row) -> str | None:
         return None
     value = str(row["primary_client_id"]).strip()
     return value or None
+
+
+def _validate_task_event_line_project(
+    client_id: str | None,
+    event_line_row,
+) -> str | None:
+    normalized_client_id = str(client_id or "").strip() or None
+    if event_line_row is None:
+        return normalized_client_id
+    event_line_client_id = _event_line_primary_client_id(event_line_row)
+    if not event_line_client_id:
+        raise HTTPException(status_code=409, detail="事件线尚未绑定项目，不能关联任务")
+    if not normalized_client_id:
+        raise HTTPException(status_code=422, detail="请先选择项目，再关联事件线")
+    if normalized_client_id != event_line_client_id:
+        raise HTTPException(status_code=409, detail="所选事件线不属于当前项目，请重新选择")
+    return normalized_client_id
 
 
 def _event_line_primary_client_name(row) -> str | None:
@@ -3930,7 +4043,70 @@ def _upsert_cloud_mirror_item(
     else:
         apply(transaction_conn)
 
-def _event_line_record(state: AppState, row) -> EventLineRecord:
+def _event_line_readiness(
+    state: AppState,
+    row,
+) -> tuple[str, list[str], int, int, int]:
+    event_line_id = str(row["id"])
+    task_count = int(
+        state.db.scalar(
+            "SELECT COUNT(1) FROM tasks WHERE event_line_id = ? AND organization_id = ?",
+            (event_line_id, str(row["organization_id"])),
+        )
+        or 0
+    )
+    activity_rows = state.db.fetchall(
+        "SELECT metadata_json FROM event_line_activities WHERE event_line_id = ?",
+        (event_line_id,),
+    )
+    activity_count = len(activity_rows)
+    human_milestone_count = 0
+    for activity_row in activity_rows:
+        metadata = from_json(activity_row["metadata_json"], {})
+        if (
+            isinstance(metadata, dict)
+            and bool(metadata.get("isMilestone"))
+            and str(metadata.get("keySource") or "human") == "human"
+        ):
+            human_milestone_count += 1
+    attachment_count = int(
+        state.db.scalar(
+            "SELECT COUNT(1) FROM task_attachments WHERE event_line_id = ? AND organization_id = ?",
+            (event_line_id, str(row["organization_id"])),
+        )
+        or 0
+    )
+    if state.db.fetchone(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_line_attachments'"
+    ):
+        attachment_count += int(
+            state.db.scalar(
+                "SELECT COUNT(1) FROM event_line_attachments WHERE event_line_id = ? AND organization_id = ?",
+                (event_line_id, str(row["organization_id"])),
+            )
+            or 0
+        )
+    missing: list[str] = []
+    if not str(row["primary_client_id"] or "").strip():
+        missing.append("所属项目")
+    if not str(row["intent"] or "").strip():
+        missing.append("目标")
+    if not str(row["summary"] or "").strip():
+        missing.append("背景")
+    if human_milestone_count <= 0:
+        missing.append("人工里程碑")
+    if attachment_count <= 0:
+        missing.append("证据材料")
+    completed = 5 - len(missing)
+    readiness = "substantial" if completed >= 5 else ("general" if completed >= 2 else "incomplete")
+    return readiness, missing, task_count, attachment_count, activity_count
+
+
+def _event_line_record(
+    state: AppState,
+    row,
+    actor: SessionUser | None = None,
+) -> EventLineRecord:
     organization_id = str(row["organization_id"])
     owner_name = None
     owner_row = None
@@ -3981,6 +4157,18 @@ def _event_line_record(state: AppState, row) -> EventLineRecord:
             (str(row["closed_by_user_id"]), organization_id),
         )
         closed_by_user_id = str(closed_by_row["id"]) if closed_by_row else None
+    creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+    creator_row = (
+        state.db.fetchone(
+            "SELECT id, full_name FROM employee_accounts WHERE id = ? AND organization_id = ?",
+            (creator_id, organization_id),
+        )
+        if creator_id
+        else None
+    )
+    readiness, readiness_missing, task_count, attachment_count, activity_count = (
+        _event_line_readiness(state, row)
+    )
     return EventLineRecord(
         id=str(row["id"]),
         name=str(row["name"]),
@@ -3995,13 +4183,26 @@ def _event_line_record(state: AppState, row) -> EventLineRecord:
         recentDecision=str(row["recent_decision"]) if row["recent_decision"] else None,
         nextStep=str(row["next_step"]) if row["next_step"] else None,
         evidenceCount=max(int(row["evidence_count"] or 0), activity_count),
+        taskCount=task_count,
+        attachmentCount=attachment_count,
+        activityCount=activity_count,
         ownerId=str(owner_row["id"]) if row["owner_id"] and owner_row else None,
         ownerName=owner_name,
+        createdByUserId=str(creator_row["id"]) if creator_row else None,
+        createdByName=str(creator_row["full_name"]) if creator_row else owner_name,
         primaryClientId=primary_client_id,
         primaryClientName=primary_client_name,
         primaryDepartmentId=str(department_row["id"]) if row["primary_department_id"] and department_row else None,
         primaryDepartmentName=department_name,
         participantIds=participant_ids,
+        readinessLevel=readiness,
+        readinessMissingItems=readiness_missing,
+        version=max(int(row["version"] or 1), 1),
+        viewerCapabilities=(
+            _event_line_viewer_capabilities(actor, row)
+            if actor is not None
+            else EventLineViewerCapabilities()
+        ),
         closedAt=str(row["closed_at"]) if row["closed_at"] else None,
         closedByUserId=closed_by_user_id,
         createdAt=str(row["created_at"]),
@@ -9438,6 +9639,59 @@ def _auto_sync_task_feishu_task(
         logger.exception("feishu.task.auto_sync_failed", extra={"task_id": task_id, "trigger_source": trigger_source})
 
 
+def _queue_feishu_deletions_for_deleted_task(
+    state: AppState,
+    *,
+    task_row,
+    current_user: SessionUser,
+    conn=None,
+) -> Literal["queued", "not_linked"]:
+    task_id = str(task_row["id"])
+    queued = False
+    db_conn = conn or state.db.conn
+    for remote_type in ("calendar_event", "feishu_task"):
+        existing = db_conn.execute(
+            """
+            SELECT * FROM org_feishu_sync_mappings
+            WHERE organization_id = ? AND local_type = 'task' AND local_id = ? AND remote_type = ?
+            """,
+            (current_user.organizationId, task_id, remote_type),
+        ).fetchone()
+        if not existing or not existing["remote_id"]:
+            continue
+        remote_id = str(existing["remote_id"])
+        _queue_feishu_sync_outbox(
+            state,
+            organization_id=current_user.organizationId,
+            local_type="task",
+            local_id=task_id,
+            remote_type=remote_type,
+            action="delete_remote",
+            payload={
+                "requestedByUserId": current_user.id,
+                "remoteId": remote_id,
+                "triggerSource": "task_returned",
+            },
+            conn=db_conn,
+        )
+        db_conn.execute(
+            """
+            UPDATE org_feishu_sync_mappings
+            SET sync_status = 'queued', sync_message = ?, updated_at = ?
+            WHERE organization_id = ? AND local_type = 'task' AND local_id = ? AND remote_type = ?
+            """,
+            (
+                "任务已退回，正在同步删除飞书侧记录。",
+                now_iso(),
+                current_user.organizationId,
+                task_id,
+                remote_type,
+            ),
+        )
+        queued = True
+    return "queued" if queued else "not_linked"
+
+
 def _delete_feishu_task_sync_mappings_for_deleted_task(
     state: AppState,
     *,
@@ -10572,6 +10826,52 @@ def _process_feishu_sync_outbox_once(state: AppState, *, limit: int = 10) -> int
                     trigger_source="retry_task_sync",
                     queue_on_failure=False,
                 )
+            elif action == "delete_remote":
+                remote_id = str(payload.get("remoteId") or "").strip()
+                remote_type = str(row["remote_type"] or "").strip()
+                if not remote_id:
+                    raise RuntimeError("飞书删除队列缺少远端记录 ID。")
+                tenant_access = _resolve_org_feishu_tenant_access_token(
+                    state,
+                    organization_id=str(row["organization_id"]),
+                )
+                if not tenant_access:
+                    raise RuntimeError("组织尚未配置可用的飞书自建应用。")
+                _, tenant_access_token = tenant_access
+                if remote_type == "calendar_event":
+                    _feishu_delete_calendar_event(
+                        tenant_access_token=tenant_access_token,
+                        calendar_id=FEISHU_DEFAULT_CALENDAR_ID,
+                        event_id=remote_id,
+                    )
+                elif remote_type == "feishu_task":
+                    _feishu_delete_task(
+                        tenant_access_token=tenant_access_token,
+                        task_guid=remote_id,
+                    )
+                else:
+                    raise RuntimeError(f"不支持删除的飞书记录类型：{remote_type}")
+                _upsert_feishu_sync_mapping(
+                    state,
+                    organization_id=str(row["organization_id"]),
+                    local_type="task",
+                    local_id=str(row["local_id"]),
+                    remote_type=remote_type,
+                    status_value="skipped",
+                    message="益语任务已删除，已同步删除飞书侧记录。",
+                    clear_remote_id=True,
+                    clear_remote_url=True,
+                    metadata={"triggerSource": "task_returned", "deletedRemoteId": remote_id},
+                )
+                _mark_feishu_sync_outbox(
+                    state,
+                    row_id=row_id,
+                    status_value="synced",
+                    attempt_count=attempt_count,
+                    processed=True,
+                )
+                processed_count += 1
+                continue
             else:
                 _mark_feishu_sync_outbox(
                     state,
@@ -17228,6 +17528,7 @@ def create_app() -> FastAPI:
         identity = _identity_row_by_identifier(state, identifier)
         if not identity or not verify_password(payload.password, str(identity["password_hash"])):
             raise HTTPException(status_code=401, detail="邮箱/手机号或密码错误")
+        identity = _persist_verified_identity_phone(state, identity, identifier)
         member_rows = _member_rows_for_identity(state, str(identity["id"]))
         if not member_rows:
             disabled_membership = state.db.fetchone(
@@ -19161,7 +19462,11 @@ def create_app() -> FastAPI:
             """,
             (current_user.organizationId,),
         )
-        return [_event_line_record(state, row) for row in rows if _can_view_event_line(current_user, row)]
+        return [
+            _event_line_record(state, row, current_user)
+            for row in rows
+            if _can_view_event_line(current_user, row)
+        ]
 
     @app.get("/api/v1/clients", response_model=list[ClientRecord])
     def list_clients(
@@ -20026,72 +20331,102 @@ def create_app() -> FastAPI:
         # Resolve every relationship inside the current organization before the
         # first write.  A rejected foreign ID must not leave an event line,
         # activity, or partially propagated client relationship behind.
-        owner_id = str(payload.ownerId or current_user.id).strip()
+        creator_id = current_user.id
         participant_ids = _validated_event_line_participant_ids(
             state,
             current_user.organizationId,
-            owner_id,
-            payload.participantIds,
+            creator_id,
+            [
+                *([payload.ownerId] if payload.ownerId else []),
+                *payload.participantIds,
+            ],
         )
+        participant_ids = [item for item in participant_ids if item != creator_id]
         department_row = _event_line_department_row_or_404(
             state,
             current_user.organizationId,
-            payload.primaryDepartmentId,
+            payload.primaryDepartmentId or current_user.departmentId,
         )
         client_row = _event_line_client_row_or_404(
             state,
             current_user.organizationId,
             payload.primaryClientId,
         )
+        if client_row is None:
+            raise HTTPException(status_code=404, detail="请选择当前组织中已存在的项目")
         department_id = str(department_row["id"]) if department_row else None
         department_name = str(department_row["name"]) if department_row and department_row["name"] else None
         client_id = str(client_row["id"]) if client_row else (str(payload.primaryClientId or "").strip() or None)
         client_name = str(client_row["name"]) if client_row and client_row["name"] else None
         timestamp = now_iso()
         event_line_id = (payload.id or "").strip() or new_id("eline")
-        state.db.execute(
-            """
-            INSERT INTO event_lines(
-                id, organization_id, name, kind, status, visibility_scope, business_category, stage, summary, intent, current_blocker, recent_decision, next_step, evidence_count, owner_id,
-                primary_client_id, primary_client_name, primary_department_id, participant_ids_json, created_at, updated_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event_line_id,
-                current_user.organizationId,
-                payload.name.strip(),
-                payload.kind,
-                payload.status,
-                payload.visibilityScope,
-                payload.businessCategory,
-                payload.stage,
-                payload.summary,
-                payload.intent,
-                payload.currentBlocker,
-                payload.recentDecision,
-                payload.nextStep,
-                int(payload.evidenceCount or 0),
-                owner_id,
-                client_id,
-                client_name,
-                department_id,
-                to_json(participant_ids),
-                timestamp,
-                timestamp,
-            ),
+        existing = state.db.fetchone(
+            "SELECT * FROM event_lines WHERE id = ?",
+            (event_line_id,),
         )
-        _record_event_line_activity(
-            state,
-            event_line_id,
-            "manual_note",
-            event_line_id,
-            current_user.id,
-            "创建事件线",
-            f"创建事件线：{payload.name.strip()}",
-            {"primaryDepartmentName": department_name or ""},
-        )
+        if existing is not None:
+            if (
+                str(existing["organization_id"] or "") == current_user.organizationId
+                and str(existing["created_by_user_id"] or existing["owner_id"] or "") == creator_id
+            ):
+                return _event_line_record(state, existing, current_user)
+            raise HTTPException(status_code=409, detail="事件线标识已被占用")
+        def _apply(conn) -> None:
+            conn.execute(
+                """
+                INSERT INTO event_lines(
+                    id, organization_id, name, kind, status, visibility_scope, business_category, stage, summary, intent, current_blocker, recent_decision, next_step, evidence_count, owner_id,
+                    primary_client_id, primary_client_name, primary_department_id, participant_ids_json,
+                    created_by_user_id, version, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    event_line_id,
+                    current_user.organizationId,
+                    payload.name.strip(),
+                    payload.kind,
+                    payload.status,
+                    payload.visibilityScope,
+                    payload.businessCategory,
+                    payload.stage,
+                    payload.summary,
+                    payload.intent,
+                    payload.currentBlocker,
+                    payload.recentDecision,
+                    payload.nextStep,
+                    int(payload.evidenceCount or 0),
+                    creator_id,
+                    client_id,
+                    client_name,
+                    department_id,
+                    to_json(participant_ids),
+                    creator_id,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO event_line_activities(
+                    id, event_line_id, source_type, source_id, happened_at, actor_id,
+                    title, summary, metadata_json
+                ) VALUES(?, ?, 'manual_note', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("ela"),
+                    event_line_id,
+                    event_line_id,
+                    timestamp,
+                    current_user.id,
+                    "创建事件线",
+                    f"创建事件线：{payload.name.strip()}",
+                    to_json({"primaryDepartmentName": department_name or ""}),
+                ),
+            )
+
+        state.db.run_in_transaction(_apply)
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
-        return _event_line_record(state, row)
+        return _event_line_record(state, row, current_user)
 
     @app.post("/api/v1/event-lines/import-desktop", response_model=EventLineImportResultRecord)
     def import_desktop_event_lines(
@@ -20186,14 +20521,12 @@ def create_app() -> FastAPI:
             closed_by_user_id = _resolve_org_user_id(item.closedByUserId, create_placeholder=True)
             participant_ids: list[str] = []
             seen_participants: set[str] = set()
-            for candidate in [owner_id, *item.participantIds]:
+            for candidate in item.participantIds:
                 resolved = _resolve_org_user_id(candidate, create_placeholder=True)
-                if not resolved or resolved in seen_participants:
+                if not resolved or resolved == owner_id or resolved in seen_participants:
                     continue
                 participant_ids.append(resolved)
                 seen_participants.add(resolved)
-            if not participant_ids:
-                participant_ids = [owner_id]
 
             resolved_department_id = _resolve_department_id(item.primaryDepartmentId)
             client_id = (item.primaryClientId or "").strip() or None
@@ -20209,8 +20542,8 @@ def create_app() -> FastAPI:
                     id, organization_id, name, kind, status, visibility_scope, business_category, stage, summary, intent,
                     current_blocker, recent_decision, next_step, evidence_count, owner_id,
                     primary_client_id, primary_client_name, primary_department_id, participant_ids_json,
-                    closed_at, closed_by_user_id, created_at, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    closed_at, closed_by_user_id, created_by_user_id, version, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     item.id,
@@ -20234,6 +20567,7 @@ def create_app() -> FastAPI:
                     to_json(participant_ids),
                     item.closedAt,
                     closed_by_user_id,
+                    owner_id,
                     item.createdAt,
                     item.updatedAt,
                 ),
@@ -20418,7 +20752,7 @@ def create_app() -> FastAPI:
     ) -> EventLineReportSnapshotRecord:
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
         _assert_event_line_visible_or_404(current_user, row)
-        event_line = _event_line_record(state, row)
+        event_line = _event_line_record(state, row, current_user)
         activity_rows = state.db.fetchall(
             "SELECT * FROM event_line_activities WHERE event_line_id = ? ORDER BY happened_at ASC",
             (event_line_id,),
@@ -20476,9 +20810,9 @@ def create_app() -> FastAPI:
         if _has_event_line_attachments_table():
             attachment_rows = state.db.fetchall(
                 f"""
-                SELECT id, organization_id, event_line_id, document_id, title, summary, path, kind, source, mime_type, size_bytes, created_by_user_id, created_at, task_id, 'task_attachment' AS source_kind FROM task_attachments WHERE {task_attachment_where}
+                SELECT id, organization_id, event_line_id, document_id, title, summary, path, kind, source, mime_type, size_bytes, created_by_user_id, created_at, task_id, '' AS purpose, 'task_attachment' AS source_kind FROM task_attachments WHERE {task_attachment_where}
                 UNION ALL
-                SELECT id, organization_id, event_line_id, document_id, title, summary, path, kind, source, mime_type, size_bytes, created_by_user_id, created_at, '' as task_id, 'event_line_attachment' AS source_kind FROM event_line_attachments WHERE {event_attachment_where}
+                SELECT id, organization_id, event_line_id, document_id, title, summary, path, kind, source, mime_type, size_bytes, created_by_user_id, created_at, related_task_id as task_id, purpose, 'event_line_attachment' AS source_kind FROM event_line_attachments WHERE {event_attachment_where}
                 ORDER BY created_at ASC
                 """,
                 tuple(task_attachment_params + event_attachment_params),
@@ -20486,7 +20820,7 @@ def create_app() -> FastAPI:
         else:
             attachment_rows = state.db.fetchall(
                 f"""
-                SELECT id, organization_id, event_line_id, document_id, title, summary, path, kind, source, mime_type, size_bytes, created_by_user_id, created_at, task_id, 'task_attachment' AS source_kind
+                SELECT id, organization_id, event_line_id, document_id, title, summary, path, kind, source, mime_type, size_bytes, created_by_user_id, created_at, task_id, '' AS purpose, 'task_attachment' AS source_kind
                 FROM task_attachments
                 WHERE {task_attachment_where}
                 ORDER BY created_at ASC
@@ -20532,6 +20866,7 @@ def create_app() -> FastAPI:
                     downloadUrl=download_url,
                     openUrl=download_url,
                     actorName=actor_name,
+                    purpose=str(att["purpose"]) if "purpose" in att.keys() and att["purpose"] else None,
                     createdAt=str(att["created_at"]),
                     parseStatus=parse_status,
                     parsedPreview=parsed_preview,
@@ -20555,6 +20890,17 @@ def create_app() -> FastAPI:
             timelineNodes=timeline_nodes,
             participantNames=participant_names,
             snapshotAt=snapshot_at,
+            canEdit=event_line.viewerCapabilities.canContribute,
+            sourceState="cloud_ready",
+            readOnlyReason=(
+                None
+                if event_line.viewerCapabilities.canContribute
+                else (
+                    "事件线已结束或归档，当前只能查看"
+                    if str(row["status"] or "") in {"paused", "done", "archived"}
+                    else "当前账号可以查看，但不能修改这条事件线"
+                )
+            ),
         )
 
     # ─── 主线还原 LLM 叙事 (P1) ───
@@ -20571,6 +20917,12 @@ def create_app() -> FastAPI:
             modelName=out.modelName,
             updatedAt=out.updatedAt,
             triggeredByDisplayName=out.triggeredByDisplayName,
+            outputKind=out.outputKind,
+            inputFingerprint=out.inputFingerprint,
+            isStale=out.isStale,
+            availabilityStatus=out.availabilityStatus,
+            availabilityReason=out.availabilityReason,
+            missingRequirements=out.missingRequirements or [],
         )
 
     @app.get(
@@ -20620,6 +20972,8 @@ def create_app() -> FastAPI:
         event_line_id: str,
         file: UploadFile = File(...),
         title: str | None = Form(default=None),
+        purpose: str | None = Form(default=None),
+        relatedTaskId: str | None = Form(default=None),
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> dict:
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
@@ -20628,6 +20982,19 @@ def create_app() -> FastAPI:
         if not content:
             raise HTTPException(status_code=400, detail="上传内容为空")
         resolved_title = (title or file.filename or "事件线附件").strip()
+        resolved_purpose = (purpose or "").strip()
+        related_task_id = (relatedTaskId or "").strip() or None
+        if related_task_id:
+            linked_task = state.db.fetchone(
+                """
+                SELECT id
+                FROM tasks
+                WHERE id = ? AND organization_id = ? AND event_line_id = ?
+                """,
+                (related_task_id, current_user.organizationId, event_line_id),
+            )
+            if linked_task is None:
+                raise HTTPException(status_code=409, detail="只能把补充证据归入当前事件线已正式关联的任务")
         mime_type = str(file.content_type or "application/octet-stream")
         upload_name = safe_filename(file.filename or f"{resolved_title}")
         att_dir = state.data_dir / "event-line-attachments" / current_user.organizationId / event_line_id
@@ -20641,13 +21008,13 @@ def create_app() -> FastAPI:
         state.db.execute(
             """
             INSERT INTO event_line_attachments(
-                id, organization_id, event_line_id, title, summary, path, kind, source,
+                id, organization_id, event_line_id, related_task_id, title, purpose, summary, path, kind, source,
                 mime_type, size_bytes, created_by_user_id, created_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                attachment_id, current_user.organizationId, event_line_id,
-                resolved_title, f"事件线附件：{resolved_title}",
+                attachment_id, current_user.organizationId, event_line_id, related_task_id,
+                resolved_title, resolved_purpose, "",
                 relative_path, Path(stored_name).suffix.lower().lstrip(".") or "file",
                 "event_line_attachment", mime_type, len(content),
                 current_user.id, timestamp,
@@ -20657,9 +21024,92 @@ def create_app() -> FastAPI:
             state, event_line_id, "attachment", attachment_id, current_user.id,
             f"上传附件：{resolved_title}",
             f"事件线附件已归档：{resolved_title}",
-            {"attachmentId": attachment_id, "mimeType": mime_type, "sizeBytes": len(content), "path": relative_path},
+            {
+                "attachmentId": attachment_id,
+                "relatedTaskId": related_task_id,
+                "purpose": resolved_purpose,
+                "mimeType": mime_type,
+                "sizeBytes": len(content),
+                "path": relative_path,
+            },
         )
-        return {"id": attachment_id, "title": resolved_title, "downloadUrl": f"/api/public/task-attachments/{attachment_id}"}
+        return {
+            "id": attachment_id,
+            "title": resolved_title,
+            "taskId": related_task_id or "",
+            "purpose": resolved_purpose or None,
+            "parseStatus": "uploaded",
+            "downloadUrl": f"/api/public/task-attachments/{attachment_id}",
+        }
+
+    @app.post("/api/v1/event-lines/{event_line_id}/attachments/{attachment_id}/confirm-parse")
+    def confirm_event_line_attachment_parse(
+        event_line_id: str,
+        attachment_id: str,
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> dict:
+        line_row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        _assert_event_line_editable_or_404(current_user, line_row)
+        row = state.db.fetchone(
+            """
+            SELECT *
+            FROM event_line_attachments
+            WHERE id = ? AND event_line_id = ? AND organization_id = ?
+            """,
+            (attachment_id, event_line_id, current_user.organizationId),
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="当前事件线中未找到该材料")
+        return {
+            "id": str(row["id"]),
+            "taskId": str(row["related_task_id"]) if row["related_task_id"] else "",
+            "documentId": str(row["document_id"]) if row["document_id"] else None,
+            "sourceKind": "event_line_attachment",
+            "title": str(row["title"] or "事件线材料"),
+            "purpose": str(row["purpose"]) if row["purpose"] else None,
+            "fileName": str(row["title"] or "事件线材料"),
+            "kind": str(row["kind"] or "file"),
+            "mimeType": str(row["mime_type"]) if row["mime_type"] else None,
+            "sizeBytes": int(row["size_bytes"] or 0),
+            "downloadUrl": f"/api/public/task-attachments/{attachment_id}",
+            "openUrl": f"/api/public/task-attachments/{attachment_id}",
+            "createdAt": str(row["created_at"]),
+            "parseStatus": "uploaded",
+        }
+
+    @app.post("/api/v1/event-lines/{event_line_id}/task-attachments/{attachment_id}/confirm-parse")
+    def confirm_event_line_task_attachment_parse(
+        event_line_id: str,
+        attachment_id: str,
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> dict:
+        line_row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        _assert_event_line_editable_or_404(current_user, line_row)
+        row = state.db.fetchone(
+            """
+            SELECT *
+            FROM task_attachments
+            WHERE id = ? AND event_line_id = ? AND organization_id = ?
+            """,
+            (attachment_id, event_line_id, current_user.organizationId),
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="当前事件线中未找到该任务材料")
+        return {
+            "id": str(row["id"]),
+            "taskId": str(row["task_id"]),
+            "documentId": str(row["document_id"]) if row["document_id"] else None,
+            "sourceKind": "task_attachment",
+            "title": str(row["title"] or "任务材料"),
+            "fileName": str(row["title"] or "任务材料"),
+            "kind": str(row["kind"] or "file"),
+            "mimeType": str(row["mime_type"]) if row["mime_type"] else None,
+            "sizeBytes": int(row["size_bytes"] or 0),
+            "downloadUrl": f"/api/public/task-attachments/{attachment_id}",
+            "openUrl": f"/api/public/task-attachments/{attachment_id}",
+            "createdAt": str(row["created_at"]),
+            "parseStatus": "uploaded",
+        }
 
     @app.patch("/api/v1/event-lines/{event_line_id}", response_model=EventLineRecord)
     def update_event_line(
@@ -20668,30 +21118,83 @@ def create_app() -> FastAPI:
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> EventLineRecord:
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
-        _assert_event_line_editable_or_404(current_user, row)
-        previous_client_id = str(row["primary_client_id"]).strip() if row["primary_client_id"] else None
-        owner_id = payload.ownerId if "ownerId" in payload.model_fields_set else row["owner_id"]
+        capabilities = _event_line_viewer_capabilities(current_user, row)
+        touched = payload.model_fields_set
+        content_fields = {
+            "name",
+            "kind",
+            "businessCategory",
+            "summary",
+            "intent",
+            "currentBlocker",
+            "recentDecision",
+            "nextStep",
+            "evidenceCount",
+        }
+        if content_fields.intersection(touched) and not capabilities.canContribute:
+            _assert_event_line_editable_or_404(current_user, row)
+        if payload.syncLinkedTaskClientIds:
+            raise HTTPException(status_code=410, detail="请使用事件线的“重新挂靠项目”操作")
+
+        expected_version = int(payload.expectedVersion or row["version"] or 1)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
+
+        creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip() or None
+        current_visibility_scope = str(row["visibility_scope"] or "project_public")
+        if "visibilityScope" in touched and str(payload.visibilityScope or "") != current_visibility_scope:
+            raise HTTPException(status_code=403, detail="事件线可见范围由创建时的归属规则确定，当前不支持修改")
+        if "status" in touched and str(payload.status or "") != str(row["status"] or ""):
+            raise HTTPException(status_code=409, detail="请使用“结束并归档”或“继续推进”操作")
+        if "primaryDepartmentId" in touched:
+            requested_department_id = str(payload.primaryDepartmentId or "").strip() or None
+            current_department_id = str(row["primary_department_id"] or "").strip() or None
+            if requested_department_id != current_department_id:
+                raise HTTPException(status_code=409, detail="事件线归属部门在创建时冻结，不能随人员调整而迁移")
+
+        existing_participant_ids = set(_event_line_participant_ids(row))
         raw_participant_ids = (
             payload.participantIds
             if payload.participantIds is not None
             else _event_line_participant_ids(row)
         )
-        participant_ids = _validated_event_line_participant_ids(
-            state,
-            current_user.organizationId,
-            owner_id,
-            raw_participant_ids,
+        legacy_owner_id = str(payload.ownerId or "").strip() if "ownerId" in touched else ""
+        if legacy_owner_id and legacy_owner_id != creator_id:
+            raw_participant_ids = [*raw_participant_ids, legacy_owner_id]
+        participant_ids = (
+            _validated_event_line_participant_ids(
+                state,
+                current_user.organizationId,
+                creator_id,
+                raw_participant_ids,
+            )
+            if "ownerId" in touched or "participantIds" in touched
+            else _event_line_participant_ids(row)
         )
+        participant_ids = [item for item in participant_ids if item != creator_id]
+        if "ownerId" in touched or "participantIds" in touched:
+            requested_participant_ids = set(participant_ids)
+            if capabilities.canManageParticipants:
+                pass
+            elif capabilities.canAddParticipants and existing_participant_ids.issubset(requested_participant_ids):
+                pass
+            elif capabilities.canAddParticipants:
+                raise HTTPException(status_code=403, detail="参与者只能添加其他成员，不能移除已有参与者")
+            else:
+                raise HTTPException(status_code=403, detail="当前账号不能调整事件线参与者")
+
         primary_client_id = (
             payload.primaryClientId
             if "primaryClientId" in payload.model_fields_set
             else row["primary_client_id"]
         )
-        primary_department_id = (
-            payload.primaryDepartmentId
-            if "primaryDepartmentId" in payload.model_fields_set
-            else row["primary_department_id"]
-        )
+        previous_client_id = str(row["primary_client_id"] or "").strip()
+        next_client_id = str(primary_client_id or "").strip()
+        if "primaryClientId" in touched and next_client_id != previous_client_id:
+            if not capabilities.canReparentProject:
+                raise HTTPException(status_code=403, detail="只有事件线创建人可以更改所属项目")
+            raise HTTPException(status_code=409, detail="项目改挂必须先预览影响并确认")
+        primary_department_id = row["primary_department_id"]
         client_row = _event_line_client_row_or_404(
             state,
             current_user.organizationId,
@@ -20705,16 +21208,16 @@ def create_app() -> FastAPI:
         merged = {
             "name": payload.name.strip() if payload.name is not None else str(row["name"]),
             "kind": payload.kind or str(row["kind"] or "custom"),
-            "status": payload.status or str(row["status"] or "active"),
+            "status": str(row["status"] or "active"),
             "business_category": payload.businessCategory if "businessCategory" in payload.model_fields_set else row["business_category"],
-            "stage": payload.stage if "stage" in payload.model_fields_set else row["stage"],
+            "stage": row["stage"],
             "summary": payload.summary if "summary" in payload.model_fields_set else row["summary"],
             "intent": payload.intent if "intent" in payload.model_fields_set else row["intent"],
             "current_blocker": payload.currentBlocker if "currentBlocker" in payload.model_fields_set else row["current_blocker"],
             "recent_decision": payload.recentDecision if "recentDecision" in payload.model_fields_set else row["recent_decision"],
             "next_step": payload.nextStep if "nextStep" in payload.model_fields_set else row["next_step"],
             "evidence_count": payload.evidenceCount if "evidenceCount" in payload.model_fields_set and payload.evidenceCount is not None else int(row["evidence_count"] or 0),
-            "owner_id": str(owner_id).strip() if owner_id else None,
+            "owner_id": creator_id,
             "primary_client_id": (
                 str(client_row["id"])
                 if client_row
@@ -20724,63 +21227,48 @@ def create_app() -> FastAPI:
             "primary_department_id": str(department_row["id"]) if department_row else None,
             "participant_ids_json": to_json(participant_ids),
         }
-        should_sync_linked_task_client_ids = (
-            bool(payload.syncLinkedTaskClientIds)
-            and bool(merged["primary_client_id"])
-            and merged["primary_client_id"] != previous_client_id
-        )
         updated_at = now_iso()
-        state.db.execute(
-            """
-            UPDATE event_lines
-            SET name = ?, kind = ?, status = ?, business_category = ?, stage = ?, summary = ?, intent = ?, current_blocker = ?, recent_decision = ?, next_step = ?, evidence_count = ?, owner_id = ?, primary_client_id = ?, primary_client_name = ?, primary_department_id = ?, participant_ids_json = ?, updated_at = ?
-            WHERE id = ? AND organization_id = ?
-            """,
-            (
-                merged["name"],
-                merged["kind"],
-                merged["status"],
-                merged["business_category"],
-                merged["stage"],
-                merged["summary"],
-                merged["intent"],
-                merged["current_blocker"],
-                merged["recent_decision"],
-                merged["next_step"],
-                merged["evidence_count"],
-                merged["owner_id"],
-                merged["primary_client_id"],
-                merged["primary_client_name"],
-                merged["primary_department_id"],
-                merged["participant_ids_json"],
-                updated_at,
-                event_line_id,
-                current_user.organizationId,
-            ),
-        )
-        if should_sync_linked_task_client_ids:
-            state.db.execute(
-                "UPDATE tasks SET client_id = ?, updated_at = ? WHERE event_line_id = ? AND organization_id = ?",
-                (merged["primary_client_id"], updated_at, event_line_id, current_user.organizationId),
-            )
-            state.db.execute(
-                "UPDATE task_attachments SET client_id = ? WHERE event_line_id = ? AND organization_id = ?",
-                (merged["primary_client_id"], event_line_id, current_user.organizationId),
-            )
-            state.db.execute(
+        def _apply_update(conn) -> None:
+            cursor = conn.execute(
                 """
-                UPDATE consultation_answers
-                SET client_id = ?, client_name = ?, updated_at = ?
-                WHERE event_line_id = ? AND organization_id = ?
+                UPDATE event_lines
+                SET name = ?, kind = ?, status = ?, business_category = ?, stage = ?,
+                    summary = ?, intent = ?, current_blocker = ?, recent_decision = ?,
+                    next_step = ?, evidence_count = ?, owner_id = ?, primary_client_id = ?,
+                    primary_client_name = ?, primary_department_id = ?,
+                    participant_ids_json = ?, updated_at = ?, version = version + 1
+                WHERE id = ? AND organization_id = ? AND version = ?
                 """,
                 (
+                    merged["name"],
+                    merged["kind"],
+                    merged["status"],
+                    merged["business_category"],
+                    merged["stage"],
+                    merged["summary"],
+                    merged["intent"],
+                    merged["current_blocker"],
+                    merged["recent_decision"],
+                    merged["next_step"],
+                    merged["evidence_count"],
+                    merged["owner_id"],
                     merged["primary_client_id"],
                     merged["primary_client_name"],
+                    merged["primary_department_id"],
+                    merged["participant_ids_json"],
                     updated_at,
                     event_line_id,
                     current_user.organizationId,
+                    expected_version,
                 ),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("事件线已在其他设备更新，请刷新后重试")
+
+        try:
+            state.db.run_in_transaction(_apply_update, mode="IMMEDIATE")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         _record_event_line_activity(
             state,
             event_line_id,
@@ -20796,24 +21284,10 @@ def create_app() -> FastAPI:
             },
         )
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
-        return _event_line_record(state, row)
+        return _event_line_record(state, row, current_user)
 
     def _can_manage_event_line(current_user: SessionUser, row) -> bool:
-        """Check if user can close/manage this event line: creator, their manager, or admin."""
-        if current_user.primaryRole == "admin":
-            return True
-        owner_id = str(row["owner_id"]) if row["owner_id"] else None
-        if owner_id == current_user.id:
-            return True
-        # Check if current user is the manager of the creator
-        if owner_id:
-            is_manager = state.db.fetchone(
-                "SELECT 1 FROM reporting_lines WHERE manager_user_id = ? AND report_user_id = ? AND organization_id = ? AND effective_to IS NULL",
-                (current_user.id, owner_id, current_user.organizationId),
-            )
-            if is_manager:
-                return True
-        return False
+        return _event_line_viewer_capabilities(current_user, row).canManageStructure
 
     @app.get(
         "/api/v1/event-lines/{event_line_id}/task-candidates",
@@ -20827,9 +21301,10 @@ def create_app() -> FastAPI:
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> list[EventLineTaskCandidateRecord]:
         line_row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
-        _assert_event_line_editable_or_404(current_user, line_row)
+        _assert_event_line_visible_or_404(current_user, line_row)
         if str(line_row["status"] or "") in {"archived", "done", "paused"}:
             raise HTTPException(status_code=409, detail="该事件线当前不可关联任务，请先恢复进行")
+        _assert_event_line_editable_or_404(current_user, line_row)
         line_client_id = str(_event_line_primary_client_id(line_row) or "").strip()
         normalized_scope = "client" if scope == "project" else scope
         if normalized_scope == "client" and not line_client_id:
@@ -20862,8 +21337,6 @@ def create_app() -> FastAPI:
         )
         result: list[EventLineTaskCandidateRecord] = []
         for task_row in rows:
-            if not _task_visible_to_actor(state, current_user, task_row):
-                continue
             result.append(
                 EventLineTaskCandidateRecord(
                     id=str(task_row["id"]),
@@ -20892,13 +21365,19 @@ def create_app() -> FastAPI:
         _assert_event_line_editable_or_404(current_user, line_row)
         if str(line_row["status"] or "") in {"archived", "done", "paused"}:
             raise HTTPException(status_code=409, detail="该事件线当前不可关联任务，请先恢复进行")
-        if str(line_row["updated_at"] or "") != payload.expectedUpdatedAt:
+        expected_version = int(payload.expectedVersion or line_row["version"] or 1)
+        if payload.expectedVersion is not None and int(line_row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
+        if (
+            payload.expectedVersion is None
+            and payload.expectedUpdatedAt
+            and str(line_row["updated_at"] or "") != payload.expectedUpdatedAt
+        ):
             raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
         line_client_id = str(_event_line_primary_client_id(line_row) or "").strip()
         if not line_client_id:
             raise HTTPException(status_code=409, detail="事件线尚未绑定项目，不能关联任务")
         task_row = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
-        _assert_task_visible_or_404(state, current_user, task_row)
         if str(task_row["client_id"] or "") != line_client_id:
             raise HTTPException(status_code=409, detail="该任务与事件线不属于同一项目，请先修正项目归属")
         previous_event_line_id = str(task_row["event_line_id"] or "").strip()
@@ -20912,7 +21391,9 @@ def create_app() -> FastAPI:
                 current_user.organizationId,
             )
             _assert_event_line_editable_or_404(current_user, previous_line_row)
-        timestamp = _next_event_line_updated_at(payload.expectedUpdatedAt)
+        timestamp = _next_event_line_updated_at(
+            str(payload.expectedUpdatedAt or line_row["updated_at"] or "")
+        )
 
         def _apply(conn) -> str:
             cursor = conn.execute(
@@ -20954,7 +21435,7 @@ def create_app() -> FastAPI:
                         (to_json(old_metadata), str(old_activity["id"])),
                     )
                 conn.execute(
-                    "UPDATE event_lines SET updated_at = ? WHERE id = ? AND organization_id = ?",
+                    "UPDATE event_lines SET updated_at = ?, version = version + 1 WHERE id = ? AND organization_id = ?",
                     (timestamp, previous_event_line_id, current_user.organizationId),
                 )
             activity = conn.execute(
@@ -21004,10 +21485,10 @@ def create_app() -> FastAPI:
                 )
             line_cursor = conn.execute(
                 """
-                UPDATE event_lines SET updated_at = ?
-                WHERE id = ? AND organization_id = ? AND updated_at = ?
+                UPDATE event_lines SET updated_at = ?, version = version + 1
+                WHERE id = ? AND organization_id = ? AND version = ?
                 """,
-                (timestamp, event_line_id, current_user.organizationId, payload.expectedUpdatedAt),
+                (timestamp, event_line_id, current_user.organizationId, expected_version),
             )
             if line_cursor.rowcount != 1:
                 raise ValueError("事件线已在其他设备更新，请刷新后重试")
@@ -21021,7 +21502,7 @@ def create_app() -> FastAPI:
         updated_task = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
         activity_row = state.db.fetchone("SELECT * FROM event_line_activities WHERE id = ?", (activity_id,))
         response: dict[str, object | None] = {
-            "eventLine": _event_line_record(state, updated_line).model_dump(mode="json"),
+            "eventLine": _event_line_record(state, updated_line, current_user).model_dump(mode="json"),
             "task": _task_record(state, updated_task, current_user.id).model_dump(mode="json"),
             "activity": _event_line_activity_record(state, activity_row).model_dump(mode="json") if activity_row else None,
             "previousEventLine": None,
@@ -21032,7 +21513,11 @@ def create_app() -> FastAPI:
                 previous_event_line_id,
                 current_user.organizationId,
             )
-            response["previousEventLine"] = _event_line_record(state, refreshed_previous).model_dump(mode="json")
+            response["previousEventLine"] = _event_line_record(
+                state,
+                refreshed_previous,
+                current_user,
+            ).model_dump(mode="json")
         return response
 
     @app.patch("/api/v1/event-lines/{event_line_id}/tasks/{task_id}/milestone")
@@ -21046,13 +21531,21 @@ def create_app() -> FastAPI:
         _assert_event_line_editable_or_404(current_user, line_row)
         if str(line_row["status"] or "") in {"archived", "done", "paused"}:
             raise HTTPException(status_code=409, detail="该事件线当前不可设置里程碑，请先恢复进行")
-        if str(line_row["updated_at"] or "") != payload.expectedUpdatedAt:
+        expected_version = int(payload.expectedVersion or line_row["version"] or 1)
+        if payload.expectedVersion is not None and int(line_row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
+        if (
+            payload.expectedVersion is None
+            and payload.expectedUpdatedAt
+            and str(line_row["updated_at"] or "") != payload.expectedUpdatedAt
+        ):
             raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
         task_row = _task_row_or_404(state, task_id, organization_id=current_user.organizationId)
-        _assert_task_visible_or_404(state, current_user, task_row)
         if str(task_row["event_line_id"] or "") != event_line_id:
             raise HTTPException(status_code=409, detail="该任务尚未正式关联到当前事件线")
-        timestamp = _next_event_line_updated_at(payload.expectedUpdatedAt)
+        timestamp = _next_event_line_updated_at(
+            str(payload.expectedUpdatedAt or line_row["updated_at"] or "")
+        )
 
         def _apply(conn) -> str:
             activity = conn.execute(
@@ -21101,10 +21594,10 @@ def create_app() -> FastAPI:
                 )
             line_cursor = conn.execute(
                 """
-                UPDATE event_lines SET updated_at = ?
-                WHERE id = ? AND organization_id = ? AND updated_at = ?
+                UPDATE event_lines SET updated_at = ?, version = version + 1
+                WHERE id = ? AND organization_id = ? AND version = ?
                 """,
-                (timestamp, event_line_id, current_user.organizationId, payload.expectedUpdatedAt),
+                (timestamp, event_line_id, current_user.organizationId, expected_version),
             )
             if line_cursor.rowcount != 1:
                 raise ValueError("事件线已在其他设备更新，请刷新后重试")
@@ -21117,14 +21610,158 @@ def create_app() -> FastAPI:
         updated_line = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
         activity_row = state.db.fetchone("SELECT * FROM event_line_activities WHERE id = ?", (activity_id,))
         return {
-            "eventLine": _event_line_record(state, updated_line).model_dump(mode="json"),
+            "eventLine": _event_line_record(state, updated_line, current_user).model_dump(mode="json"),
             "task": _task_record(state, task_row, current_user.id).model_dump(mode="json"),
             "activity": _event_line_activity_record(state, activity_row).model_dump(mode="json") if activity_row else None,
         }
 
+    @app.get("/api/v1/event-lines/{event_line_id}/reparent-preview", response_model=EventLineReparentPreviewRecord)
+    def preview_event_line_reparent(
+        event_line_id: str,
+        targetClientId: str = Query(min_length=1),
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> EventLineReparentPreviewRecord:
+        row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+        if current_user.id != creator_id:
+            _assert_event_line_visible_or_404(current_user, row)
+            raise HTTPException(status_code=403, detail="只有事件线创建人可以更改所属项目")
+        target = _event_line_client_row_or_404(state, current_user.organizationId, targetClientId)
+        if target is None:
+            raise HTTPException(status_code=404, detail="目标项目尚未同步到组织云")
+        return EventLineReparentPreviewRecord(
+            eventLineId=event_line_id,
+            eventLineName=str(row["name"] or ""),
+            currentClientId=str(row["primary_client_id"] or "") or None,
+            currentClientName=str(row["primary_client_name"] or "") or None,
+            targetClientId=str(target["id"]),
+            targetClientName=str(target["name"] or ""),
+            taskCount=int(state.db.scalar(
+                "SELECT COUNT(1) FROM tasks WHERE organization_id = ? AND event_line_id = ? AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'",
+                (current_user.organizationId, event_line_id),
+            ) or 0),
+            taskAttachmentCount=int(state.db.scalar(
+                """
+                SELECT COUNT(1) FROM task_attachments
+                WHERE organization_id = ?
+                  AND (event_line_id = ? OR task_id IN (
+                    SELECT id FROM tasks WHERE organization_id = ? AND event_line_id = ?
+                  ))
+                """,
+                (current_user.organizationId, event_line_id, current_user.organizationId, event_line_id),
+            ) or 0),
+            eventLineAttachmentCount=int(state.db.scalar(
+                "SELECT COUNT(1) FROM event_line_attachments WHERE organization_id = ? AND event_line_id = ?",
+                (current_user.organizationId, event_line_id),
+            ) or 0),
+            reportCount=0,
+        )
+
+    @app.post("/api/v1/event-lines/{event_line_id}/reparent", response_model=EventLineRecord)
+    def reparent_event_line(
+        event_line_id: str,
+        payload: EventLineReparentPayload,
+        current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
+    ) -> EventLineRecord:
+        row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
+        creator_id = str(row["created_by_user_id"] or row["owner_id"] or "").strip()
+        if current_user.id != creator_id:
+            _assert_event_line_visible_or_404(current_user, row)
+            raise HTTPException(status_code=403, detail="只有事件线创建人可以更改所属项目")
+        if str(row["status"] or "") in {"paused", "done", "archived"}:
+            raise HTTPException(status_code=409, detail="请先恢复推进事件线，再更改所属项目")
+        target = _event_line_client_row_or_404(
+            state,
+            current_user.organizationId,
+            payload.targetClientId,
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail="目标项目尚未同步到组织云")
+        expected_version = int(payload.expectedVersion)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
+        target_client_id = str(target["id"])
+        target_client_name = str(target["name"] or "")
+        if str(row["primary_client_id"] or "") == target_client_id:
+            return _event_line_record(state, row, current_user)
+        timestamp = now_iso()
+
+        def _apply(conn) -> None:
+            updated = conn.execute(
+                """
+                UPDATE event_lines
+                SET primary_client_id = ?, primary_client_name = ?, updated_at = ?, version = version + 1
+                WHERE id = ? AND organization_id = ? AND version = ?
+                """,
+                (
+                    target_client_id,
+                    target_client_name,
+                    timestamp,
+                    event_line_id,
+                    current_user.organizationId,
+                    expected_version,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("事件线已在其他设备更新，请刷新后重试")
+            conn.execute(
+                "UPDATE tasks SET client_id = ?, updated_at = ? WHERE organization_id = ? AND event_line_id = ? AND COALESCE(scope_mode, 'COLLAB_SHARED') != 'PERSONAL_ONLY'",
+                (target_client_id, timestamp, current_user.organizationId, event_line_id),
+            )
+            conn.execute(
+                """
+                UPDATE task_attachments SET client_id = ?
+                WHERE organization_id = ?
+                  AND (event_line_id = ? OR task_id IN (
+                    SELECT id FROM tasks WHERE organization_id = ? AND event_line_id = ?
+                  ))
+                """,
+                (target_client_id, current_user.organizationId, event_line_id, current_user.organizationId, event_line_id),
+            )
+            conn.execute(
+                "UPDATE consultation_answers SET client_id = ?, client_name = ?, updated_at = ? WHERE organization_id = ? AND event_line_id = ?",
+                (target_client_id, target_client_name, timestamp, current_user.organizationId, event_line_id),
+            )
+            conn.execute(
+                "DELETE FROM cloud_context_bundle_cache WHERE organization_id = ? AND event_line_id = ?",
+                (current_user.organizationId, event_line_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO event_line_activities(
+                    id, event_line_id, source_type, source_id, happened_at, actor_id,
+                    title, summary, metadata_json
+                ) VALUES(?, ?, 'manual_note', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("ela"),
+                    event_line_id,
+                    event_line_id,
+                    timestamp,
+                    current_user.id,
+                    "重新挂靠项目",
+                    f"事件线已重新挂靠到项目：{target_client_name}",
+                    to_json({
+                        "previousClientId": str(row["primary_client_id"] or ""),
+                        "targetClientId": target_client_id,
+                    }),
+                ),
+            )
+
+        try:
+            state.db.run_in_transaction(_apply)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _event_line_record(
+            state,
+            _event_line_row_or_404(state, event_line_id, current_user.organizationId),
+            current_user,
+        )
+
     @app.post("/api/v1/event-lines/{event_line_id}/close")
     def close_event_line(
         event_line_id: str,
+        payload: EventLineVersionMutationPayload | None = Body(default=None),
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> dict:
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
@@ -21132,70 +21769,54 @@ def create_app() -> FastAPI:
             _assert_event_line_visible_or_404(current_user, row)
             raise HTTPException(status_code=403, detail="只有事件线创建者、其上级主管或管理员可以结束事件线。")
         if str(row["status"]) in ("done", "archived"):
-            return {"status": str(row["status"])}
+            return {"status": str(row["status"]), "version": int(row["version"] or 1)}
+        expected_version = int((payload.expectedVersion if payload else None) or row["version"] or 1)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
         timestamp = now_iso()
-        state.db.execute(
-            "UPDATE event_lines SET status = 'archived', closed_at = ?, closed_by_user_id = ?, updated_at = ? WHERE id = ? AND organization_id = ?",
-            (timestamp, current_user.id, timestamp, event_line_id, current_user.organizationId),
-        )
+        def _apply(conn) -> None:
+            updated = conn.execute(
+                "UPDATE event_lines SET status = 'archived', closed_at = ?, closed_by_user_id = ?, updated_at = ?, version = version + 1 WHERE id = ? AND organization_id = ? AND version = ?",
+                (timestamp, current_user.id, timestamp, event_line_id, current_user.organizationId, expected_version),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("事件线已在其他设备更新，请刷新后重试")
+
+        try:
+            state.db.run_in_transaction(_apply)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         _record_event_line_activity(state, event_line_id, "manual_note", event_line_id, current_user.id, "结束事件线", "事件线已归档")
-        # Send notification to all participants
-        participant_ids = [
-            participant_id
-            for participant_id in _event_line_participant_ids(row)
-            if state.db.fetchone(
-                "SELECT 1 FROM employee_accounts WHERE id = ? AND organization_id = ?",
-                (participant_id, current_user.organizationId),
-            )
-        ]
-        notify_user_ids = [uid for uid in participant_ids if uid != current_user.id]
-        if notify_user_ids:
-            operator_row = state.db.fetchone(
-                "SELECT full_name FROM employee_accounts WHERE id = ? AND organization_id = ?",
-                (current_user.id, current_user.organizationId),
-            )
-            operator_name = str(operator_row["full_name"]) if operator_row else current_user.id
-            event_line_name = str(row["name"])
-            notify_title = f"事件线已结束：{event_line_name}"
-            notify_desc = f"{operator_name} 于 {timestamp[:10]} 结束了事件线「{event_line_name}」"
-            list_id = _default_list_id(state, current_user.organizationId)
-            if list_id:
-                notify_task_id = new_id("task")
-                state.db.execute(
-                    """
-                    INSERT INTO tasks(
-                        id, organization_id, title, description, creator_id, owner_id, priority, list_id,
-                        progress_status, source_type, source_id, scope_mode, event_line_id,
-                        tags_json, tag_ids_json, created_at, updated_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, 'normal', ?, 'inbox', 'event_line_notification', ?, 'COLLAB_SHARED', ?, '[]', '[]', ?, ?)
-                    """,
-                    (notify_task_id, current_user.organizationId, notify_title, notify_desc,
-                     current_user.id, current_user.id, list_id, event_line_id, event_line_id, timestamp, timestamp),
-                )
-                collab_rows = [(notify_task_id, uid, idx, 0, "pending", None, timestamp, timestamp)
-                               for idx, uid in enumerate(notify_user_ids)]
-                state.db.executemany(
-                    "INSERT INTO task_collaborators(task_id, user_id, order_index, is_owner, inbox_status, handled_at, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    collab_rows,
-                )
-        return {"status": "archived"}
+        return {"status": "archived", "version": expected_version + 1}
 
     @app.post("/api/v1/event-lines/{event_line_id}/reopen")
     def reopen_event_line(
         event_line_id: str,
+        payload: EventLineVersionMutationPayload | None = Body(default=None),
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> dict:
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
         if not _can_manage_event_line(current_user, row):
             _assert_event_line_visible_or_404(current_user, row)
             raise HTTPException(status_code=403, detail="只有事件线创建者、其上级主管或管理员可以重新打开事件线。")
+        expected_version = int((payload.expectedVersion if payload else None) or row["version"] or 1)
+        if int(row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="事件线已在其他设备更新，请刷新后重试")
         timestamp = now_iso()
-        state.db.execute(
-            "UPDATE event_lines SET status = 'active', closed_at = NULL, closed_by_user_id = NULL, updated_at = ? WHERE id = ? AND organization_id = ?",
-            (timestamp, event_line_id, current_user.organizationId),
-        )
+        def _apply(conn) -> None:
+            updated = conn.execute(
+                "UPDATE event_lines SET status = 'active', closed_at = NULL, closed_by_user_id = NULL, updated_at = ?, version = version + 1 WHERE id = ? AND organization_id = ? AND version = ?",
+                (timestamp, event_line_id, current_user.organizationId, expected_version),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("事件线已在其他设备更新，请刷新后重试")
+
+        try:
+            state.db.run_in_transaction(_apply)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         _record_event_line_activity(state, event_line_id, "manual_note", event_line_id, current_user.id, "重新打开事件线", "事件线已恢复为活跃")
-        return {"status": "active"}
+        return {"status": "active", "version": expected_version + 1}
 
     # 云端 merge endpoint：cloud-first 合并事件线。
     # 多端协作场景下，本地 merge 之后云端那条 source 还在，B 端 pull 时会反向覆盖回 A 端，
@@ -21230,6 +21851,9 @@ def create_app() -> FastAPI:
             _assert_event_line_visible_or_404(current_user, target_row)
             raise HTTPException(status_code=403, detail="只有事件线创建者、其上级或管理员可以预览事件线合并。")
         target_id = str(target_row["id"])
+        expected_version = int(payload.expectedVersion or target_row["version"] or 1)
+        if int(target_row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="目标事件线已在其他设备更新，请刷新后重试")
         target_client_id = str(target_row["primary_client_id"] or "").strip()
         source_ids: list[str] = []
         seen: set[str] = set()
@@ -21292,6 +21916,9 @@ def create_app() -> FastAPI:
             _assert_event_line_visible_or_404(current_user, target_row)
             raise HTTPException(status_code=403, detail="只有事件线创建者、其上级或管理员可以合并事件线。")
         target_id = str(target_row["id"])
+        expected_version = int(payload.expectedVersion or target_row["version"] or 1)
+        if int(target_row["version"] or 1) != expected_version:
+            raise HTTPException(status_code=409, detail="目标事件线已在其他设备更新，请刷新后重试")
         target_client_id = str(target_row["primary_client_id"] or "").strip()
         source_ids: list[str] = []
         seen: set[str] = set()
@@ -21305,7 +21932,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="至少需要 1 条与目标不同的源事件线")
         placeholders = ",".join(["?"] * len(source_ids))
         source_rows = state.db.fetchall(
-            f"SELECT id, name, status, primary_client_id, owner_id FROM event_lines WHERE id IN ({placeholders}) AND organization_id = ?",
+            f"SELECT * FROM event_lines WHERE id IN ({placeholders}) AND organization_id = ?",
             (*source_ids, current_user.organizationId),
         )
         found_ids = {str(r["id"]) for r in source_rows}
@@ -21348,14 +21975,25 @@ def create_app() -> FastAPI:
                 (target_id,),
             ).fetchone()
             new_evidence_count = int((count_row[0] if count_row else 0) or 0)
-            conn.execute(
-                "UPDATE event_lines SET evidence_count = ?, updated_at = ? WHERE id = ? AND organization_id = ?",
-                (new_evidence_count, timestamp, target_id, org_id),
+            updated = conn.execute(
+                """
+                UPDATE event_lines
+                SET evidence_count = ?, updated_at = ?, version = version + 1
+                WHERE id = ? AND organization_id = ? AND version = ?
+                """,
+                (new_evidence_count, timestamp, target_id, org_id, expected_version),
             )
-            # 4) 删源 event_lines 主行
+            if updated.rowcount != 1:
+                raise ValueError("目标事件线已在其他设备更新，请刷新后重试")
+            # 源事件线作为审计身份保留，只结束并归档，不物理删除。
             conn.execute(
-                f"DELETE FROM event_lines WHERE id IN ({placeholders}) AND organization_id = ?",
-                (*source_ids, org_id),
+                f"""
+                UPDATE event_lines
+                SET status = 'archived', closed_at = ?, closed_by_user_id = ?,
+                    updated_at = ?, version = version + 1
+                WHERE id IN ({placeholders}) AND organization_id = ?
+                """,
+                (timestamp, current_user.id, timestamp, *source_ids, org_id),
             )
             # 5) 审计 activity（用 'merge' source_type）
             conn.execute(
@@ -21380,6 +22018,8 @@ def create_app() -> FastAPI:
             state.db.run_in_transaction(_do_merge)
         except HTTPException:
             raise
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             # P1-9: 旧版 detail=f"合并失败：{exc}" 把 Python str(exc) 暴露到响应,
             # 可能含表名/路径/依赖版本. 记日志, 返回通用文案.
@@ -21388,13 +22028,20 @@ def create_app() -> FastAPI:
 
         # 返回 target 最新状态
         refreshed = _event_line_row_or_404(state, target_id, org_id)
-        return _event_line_record(state, refreshed)
+        return _event_line_record(state, refreshed, current_user)
 
     @app.delete("/api/v1/event-lines/{event_line_id}")
     def delete_event_line(
         event_line_id: str,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
     ) -> dict:
+        del event_line_id, current_user
+        raise HTTPException(
+            status_code=410,
+            detail="事件线不再支持永久删除，请使用“结束并归档”。",
+        )
+        # Legacy implementation retained below for one compatibility cycle;
+        # the unconditional 410 prevents it from being a second lifecycle path.
         row = _event_line_row_or_404(state, event_line_id, current_user.organizationId)
         _assert_event_line_visible_or_404(current_user, row)
         # Only admin can delete event lines
@@ -24374,9 +25021,10 @@ def create_app() -> FastAPI:
         requested_project_module_id = None if scope_mode == "PERSONAL_ONLY" else payload.projectModuleId
         requested_project_flow_id = None if scope_mode == "PERSONAL_ONLY" else payload.projectFlowId
         event_line_row = _event_line_row_or_404(state, requested_event_line_id, current_user.organizationId) if requested_event_line_id else None
-        event_line_client_id = _event_line_primary_client_id(event_line_row)
-        if event_line_client_id:
-            requested_client_id = event_line_client_id
+        requested_client_id = _validate_task_event_line_project(
+            requested_client_id,
+            event_line_row,
+        )
         if requested_client_id:
             _client_row_or_404(state, requested_client_id, current_user.organizationId)
         timestamp = now_iso()
@@ -24603,12 +25251,12 @@ def create_app() -> FastAPI:
             next_project_flow_id = payload.projectFlowId if "projectFlowId" in payload.model_fields_set else row["project_flow_id"]
         if next_event_line_id:
             event_line_row = _event_line_row_or_404(state, next_event_line_id, current_user.organizationId)
-            event_line_client_id = _event_line_primary_client_id(event_line_row)
-            if event_line_client_id:
-                next_client_id = event_line_client_id
         else:
             event_line_row = None
-        next_client_id = str(next_client_id or "").strip() or None
+        next_client_id = _validate_task_event_line_project(
+            str(next_client_id or "").strip() or None,
+            event_line_row,
+        )
         if next_client_id:
             _client_row_or_404(state, next_client_id, current_user.organizationId)
         resolved_tags: list[TaskTagRecord] = []
@@ -24926,9 +25574,10 @@ def create_app() -> FastAPI:
                 resolved_event_line_id,
                 current_user.organizationId,
             )
-            event_line_client_id = _event_line_primary_client_id(event_line_row)
-            if event_line_client_id:
-                resolved_client_id = event_line_client_id
+            resolved_client_id = _validate_task_event_line_project(
+                resolved_client_id,
+                event_line_row,
+            )
         if resolved_client_id:
             _client_row_or_404(state, resolved_client_id, current_user.organizationId)
 
@@ -25210,51 +25859,122 @@ def create_app() -> FastAPI:
             current_user.id,
         )
 
-    @app.post("/api/v1/tasks/{task_id}/collaborators/{user_id}/return", response_model=TaskRecord)
+    @app.post("/api/v1/tasks/{task_id}/collaborators/{user_id}/return", response_model=TaskReturnResult)
     def return_task(
         task_id: str,
         user_id: str,
         payload: TaskReturnPayload,
         current_user: SessionUser = Depends(lambda authorization=Header(default=None): _require_auth(app, authorization)),
-    ) -> TaskRecord:
-        _task_collaboration_for_actor_or_404(
+    ) -> TaskReturnResult:
+        if user_id != current_user.id:
+            _task_collaboration_for_actor_or_404(
+                state,
+                task_id=task_id,
+                user_id=current_user.id,
+                actor=current_user,
+            )
+            raise HTTPException(status_code=403, detail="只能处理自己的协作收件箱")
+        receipt_scope = f"{current_user.organizationId}:{task_id}"
+        receipt_id = f"task_return_notice_{hashlib.sha256(receipt_scope.encode('utf-8')).hexdigest()[:24]}"
+        existing_receipt = state.db.fetchone(
+            """
+            SELECT * FROM tasks
+            WHERE id = ? AND organization_id = ? AND source_type = 'task_return_notification'
+              AND source_id = ? AND creator_id = ?
+            """,
+            (receipt_id, current_user.organizationId, task_id, current_user.id),
+        )
+        if existing_receipt is not None:
+            return TaskReturnResult(
+                deletedTaskId=task_id,
+                receipt=_task_record(state, existing_receipt, str(existing_receipt["owner_id"] or "")),
+                feishuSyncStatus="queued",
+            )
+        task_row, collaboration_row = _task_collaboration_for_actor_or_404(
             state,
             task_id=task_id,
-            user_id=user_id,
+            user_id=current_user.id,
             actor=current_user,
         )
+        if not bool(int(collaboration_row["is_owner"] or 0)):
+            raise HTTPException(status_code=403, detail="只有任务负责人可以退回任务。")
+        if str(collaboration_row["inbox_status"] or "") != "pending":
+            raise HTTPException(status_code=409, detail="该任务已经处理，不能重复退回。")
+        creator_id = str(task_row["creator_id"] or "").strip()
+        if not creator_id or creator_id == current_user.id:
+            raise HTTPException(status_code=400, detail="发起人与负责人相同时无需退回任务。")
+        reason = payload.reason.strip()
+        if not reason:
+            raise HTTPException(status_code=422, detail="请填写退回理由。")
+        list_id = _default_list_id(state, current_user.organizationId)
+        if not list_id:
+            raise HTTPException(status_code=409, detail="组织云任务清单尚未初始化，请稍后重试。")
+        actor_row = state.db.fetchone(
+            "SELECT full_name FROM employee_accounts WHERE id = ? AND organization_id = ?",
+            (current_user.id, current_user.organizationId),
+        )
+        actor_name = (
+            str(actor_row["full_name"] or current_user.fullName or "负责人")
+            if actor_row
+            else (current_user.fullName or "负责人")
+        )
+        original_title = str(task_row["title"] or "未命名任务")
         timestamp = now_iso()
-        def _return_pending(conn) -> bool:
-            cursor = conn.execute(
+        feishu_sync_status: Literal["queued", "not_linked"] = "not_linked"
+
+        def _return_and_delete(conn) -> None:
+            nonlocal feishu_sync_status
+            feishu_sync_status = _queue_feishu_deletions_for_deleted_task(
+                state,
+                task_row=task_row,
+                current_user=current_user,
+                conn=conn,
+            )
+            conn.execute(
                 """
-                UPDATE task_collaborators
-                SET inbox_status = 'returned', return_reason = ?, handled_at = ?, updated_at = ?
-                WHERE task_id = ?
-                  AND user_id = ?
-                  AND inbox_status = 'pending'
-                  AND EXISTS (
-                        SELECT 1 FROM tasks t
-                        WHERE t.id = task_collaborators.task_id AND t.organization_id = ?
-                      )
+                INSERT INTO tasks(
+                    id, organization_id, title, description, creator_id, owner_id,
+                    priority, list_id, progress_status, source_type, source_id, scope_mode,
+                    tags_json, tag_ids_json, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, 'normal', ?, 'inbox', 'task_return_notification', ?, 'COLLAB_SHARED', '[]', '[]', ?, ?)
                 """,
                 (
-                    payload.reason.strip(),
-                    timestamp,
-                    timestamp,
-                    task_id,
-                    current_user.id,
+                    receipt_id,
                     current_user.organizationId,
+                    f"任务被退回：{original_title}",
+                    f"{actor_name}退回了任务「{original_title}」。\n退回理由：{reason}",
+                    current_user.id,
+                    current_user.id,
+                    list_id,
+                    task_id,
+                    timestamp,
+                    timestamp,
                 ),
             )
-            return cursor.rowcount == 1
+            conn.execute(
+                """
+                INSERT INTO task_collaborators(
+                    task_id, user_id, order_index, is_owner, inbox_status,
+                    return_reason, handled_at, created_at, updated_at
+                ) VALUES(?, ?, 0, 0, 'pending', ?, NULL, ?, ?)
+                """,
+                (receipt_id, creator_id, reason, timestamp, timestamp),
+            )
+            conn.execute(
+                "DELETE FROM event_line_activities WHERE source_type = 'task_activity' AND source_id = ?",
+                (task_id,),
+            )
+            conn.execute(
+                "DELETE FROM tasks WHERE id = ? AND organization_id = ?",
+                (task_id, current_user.organizationId),
+            )
 
-        if not state.db.run_in_transaction(_return_pending):
-            raise HTTPException(status_code=409, detail="任务邀请已被处理或不再有效")
-        _record_activity(state, task_id, current_user.id, "returned", {"userId": user_id, "reason": payload.reason.strip()})
-        return _task_record(
-            state,
-            _task_row_or_404(state, task_id, organization_id=current_user.organizationId),
-            current_user.id,
+        state.db.run_in_transaction(_return_and_delete)
+        receipt_row = _task_row_or_404(state, receipt_id, organization_id=current_user.organizationId)
+        return TaskReturnResult(
+            deletedTaskId=task_id,
+            receipt=_task_record(state, receipt_row, creator_id),
+            feishuSyncStatus=feishu_sync_status,
         )
 
     @app.post("/api/v1/tasks/{task_id}/complete-with-review", response_model=TaskRecord)

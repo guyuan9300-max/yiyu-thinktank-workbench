@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,6 +22,8 @@ from app.services.sandbox_registry import (  # noqa: E402
     DEFAULT_LOCAL_SANDBOX_ID,
     activate_sandbox,
     ensure_organization_sandbox_for_session,
+    get_active_sandbox_id,
+    get_sandbox_setting,
     set_active_sandbox_setting,
 )
 from tests.verified_workspace import bind_verified_organization_identity  # noqa: E402
@@ -117,6 +119,57 @@ def _seed_event_line(
             "2026-07-11T10:00:00",
         ),
     )
+
+
+def _seed_synced_event_line(
+    client: TestClient,
+    client_id: str,
+    *,
+    name: str,
+) -> str:
+    state = client.app.state.app_state
+    sandbox_id = get_active_sandbox_id(state.db)
+    sandbox = state.db.fetchone(
+        "SELECT organization_id FROM sandboxes WHERE id = ?",
+        (sandbox_id,),
+    )
+    assert sandbox is not None
+    session = json.loads(
+        get_sandbox_setting(
+            state.db,
+            sandbox_id,
+            "cloud_session_user_snapshot",
+            "{}",
+        )
+        or "{}"
+    )
+    actor_id = str(session.get("id") or "")
+    event_line_id = f"event_{uuid4().hex}"
+    now = "2026-07-11T10:00:00"
+    state.db.execute(
+        """
+        INSERT INTO event_lines(
+            id, sandbox_id, organization_id, cloud_id, name, kind, status,
+            primary_client_id, owner_id, created_by_user_id,
+            participant_ids_json, visibility_scope, version, sync_status,
+            created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, 'project_line', 'active', ?, ?, ?, '[]',
+                 'project_public', 1, 'synced', ?, ?)
+        """,
+        (
+            event_line_id,
+            sandbox_id,
+            str(sandbox["organization_id"] or ""),
+            event_line_id,
+            name,
+            client_id,
+            actor_id,
+            actor_id,
+            now,
+            now,
+        ),
+    )
+    return event_line_id
 
 
 def _seed_event_attachment(client: TestClient, attachment_id: str, event_line_id: str) -> None:
@@ -330,12 +383,20 @@ def test_attachment_cloud_proxies_without_token_make_no_request(tmp_path: Path, 
     assert calls == []
 
 
-def test_legacy_public_http_workspace_never_sends_scoped_credentials(tmp_path: Path, monkeypatch) -> None:
+def test_verified_ipv4_http_workspace_uses_its_frozen_scoped_credentials(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
     app = create_app(tmp_path / "data")
-    calls: list[str] = []
+    calls: list[tuple[str, str]] = []
 
     def forbidden_request(method: str, url: str, **kwargs):
-        calls.append(url)
+        calls.append(
+            (
+                url,
+                str((kwargs.get("headers") or {}).get("Authorization") or ""),
+            )
+        )
         return FakeResponse(payload={"eventLine": {}, "attachments": [], "tasks": [], "activities": []})
 
     monkeypatch.setattr(app_main.httpx, "request", forbidden_request)
@@ -348,8 +409,14 @@ def test_legacy_public_http_workspace_never_sends_scoped_credentials(tmp_path: P
         _seed_event_line(client, "event_line_legacy_public_http", sandbox_id)
         response = client.get("/api/v1/event-lines/event_line_legacy_public_http/report-snapshot")
 
-    assert response.status_code in {401, 503}
-    assert calls == []
+    assert response.status_code == 200, response.text
+    assert calls == [
+        (
+            "http://203.0.113.42/api/v1/event-lines/"
+            "event_line_legacy_public_http/report-snapshot",
+            "Bearer token_org_legacy_public_http",
+        )
+    ]
 
 
 def test_attachment_cache_and_all_public_routes_are_sandbox_scoped(tmp_path: Path, monkeypatch) -> None:
@@ -564,16 +631,11 @@ def test_report_snapshot_attachment_id_collision_cannot_leak_or_overwrite_foreig
     with TestClient(app) as client:
         sandbox_a = _create_workspace(client, "report-snapshot-a")
         client_a, _task_a = _create_client_and_task(client, "report snapshot A")
-        event_a_response = client.post(
-            "/api/v1/event-lines",
-            json={
-                "name": "A report event",
-                "kind": "project_line",
-                "primaryClientId": client_a,
-            },
+        event_a_id = _seed_synced_event_line(
+            client,
+            client_a,
+            name="A report event",
         )
-        assert event_a_response.status_code == 200, event_a_response.text
-        event_a_id = str(event_a_response.json()["id"])
 
         db = client.app.state.app_state.db
         timestamp = "2026-07-11T10:00:00"
@@ -620,16 +682,11 @@ def test_report_snapshot_attachment_id_collision_cannot_leak_or_overwrite_foreig
         sandbox_b = _create_workspace(client, "report-snapshot-b")
         assert sandbox_b != sandbox_a
         client_b, _task_b = _create_client_and_task(client, "report snapshot B")
-        event_b_response = client.post(
-            "/api/v1/event-lines",
-            json={
-                "name": "B report event",
-                "kind": "project_line",
-                "primaryClientId": client_b,
-            },
+        event_b_id = _seed_synced_event_line(
+            client,
+            client_b,
+            name="B report event",
         )
-        assert event_b_response.status_code == 200, event_b_response.text
-        event_b_id = str(event_b_response.json()["id"])
         _configure_cloud(client, CLOUD_TOKEN)
         snapshot_payload.update(
             {
@@ -666,7 +723,7 @@ def test_report_snapshot_attachment_id_collision_cannot_leak_or_overwrite_foreig
         assert "sandbox-a-report" not in response.text
         returned_attachment = response.json()["attachments"][0]
         assert returned_attachment.get("documentId") is None
-        assert returned_attachment.get("parseStatus") == "missing_document"
+        assert returned_attachment.get("parseStatus") == "uploaded"
         preserved = db.fetchone(
             """
             SELECT event_line_id, document_id
@@ -708,16 +765,11 @@ def test_report_snapshot_rejects_untrusted_attachment_download(
     with TestClient(app) as client:
         _create_workspace(client, "report-origin-guard")
         client_id, _task_id = _create_client_and_task(client, "report origin guard")
-        event_response = client.post(
-            "/api/v1/event-lines",
-            json={
-                "name": "Origin guard event",
-                "kind": "project_line",
-                "primaryClientId": client_id,
-            },
+        event_line_id = _seed_synced_event_line(
+            client,
+            client_id,
+            name="Origin guard event",
         )
-        assert event_response.status_code == 200, event_response.text
-        event_line_id = str(event_response.json()["id"])
         scoped_cloud_url = "https://report-origin-guard.example.test/desktop-cloud-api"
         client.app.state.app_state.cloud_api_url = scoped_cloud_url
         set_active_sandbox_setting(
@@ -755,13 +807,13 @@ def test_report_snapshot_rejects_untrusted_attachment_download(
 
         assert response.status_code == 200, response.text
         assert download_calls == []
-        assert response.json()["attachments"][0].get("parseStatus") == "missing_document"
+        assert response.json()["attachments"][0].get("parseStatus") == "uploaded"
         assert int(
             client.app.state.app_state.db.scalar("SELECT COUNT(*) FROM documents") or 0
         ) == before_documents
 
 
-def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
+def test_report_snapshot_same_origin_attachment_waits_for_explicit_parse(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -785,16 +837,11 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
     with TestClient(app) as client:
         sandbox_id = _create_workspace(client, "report-origin-success")
         client_id, _task_id = _create_client_and_task(client, "report origin success")
-        event_response = client.post(
-            "/api/v1/event-lines",
-            json={
-                "name": "Origin success event",
-                "kind": "project_line",
-                "primaryClientId": client_id,
-            },
+        event_line_id = _seed_synced_event_line(
+            client,
+            client_id,
+            name="Origin success event",
         )
-        assert event_response.status_code == 200, event_response.text
-        event_line_id = str(event_response.json()["id"])
         _configure_cloud(client, CLOUD_TOKEN)
         scoped_cloud_url = (
             "https://report-origin-success.example.test/desktop-cloud-api"
@@ -834,16 +881,10 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
         response = client.get(f"/api/v1/event-lines/{event_line_id}/report-snapshot")
 
         assert response.status_code == 200, response.text
-        assert len(download_calls) == 1
-        download_url, download_kwargs = download_calls[0]
-        assert download_url == (
-            "https://report-origin-success.example.test/desktop-cloud-api/api/public/"
-            "task-attachments/same_origin_report_attachment"
-        )
-        assert download_kwargs["headers"] == {"Authorization": f"Bearer {CLOUD_TOKEN}"}
-        assert download_kwargs["follow_redirects"] is False
+        assert download_calls == []
         attachment = response.json()["attachments"][0]
-        assert attachment.get("documentId")
+        assert attachment.get("documentId") is None
+        assert attachment.get("parseStatus") == "uploaded"
         stored = client.app.state.app_state.db.fetchone(
             """
             SELECT a.event_line_id, a.document_id, d.client_id, d.path
@@ -852,13 +893,7 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
             WHERE a.id = 'same_origin_report_attachment'
             """
         )
-        assert stored is not None
-        assert str(stored["event_line_id"]) == event_line_id
-        assert str(stored["client_id"]) == client_id
-        assert str(stored["document_id"]) == str(attachment["documentId"])
-        managed_path = Path(str(stored["path"]))
-        assert managed_path.is_file() and not managed_path.is_symlink()
-        assert managed_path.read_bytes() == b"same workspace cloud evidence"
+        assert stored is None
         sandbox_component = hashlib.sha256(sandbox_id.encode()).hexdigest()
         attachment_component = hashlib.sha256(b"same_origin_report_attachment").hexdigest()
         cached_path = (
@@ -869,8 +904,7 @@ def test_report_snapshot_same_origin_attachment_is_scoped_cached_and_ingested(
             / sandbox_component
             / attachment_component
         )
-        assert cached_path.is_file() and not cached_path.is_symlink()
-        assert cached_path.read_bytes() == b"same workspace cloud evidence"
+        assert not cached_path.exists()
 
 
 def test_smart_brief_uses_scoped_task_parents_not_payload_hints(tmp_path: Path) -> None:
@@ -878,21 +912,19 @@ def test_smart_brief_uses_scoped_task_parents_not_payload_hints(tmp_path: Path) 
     with TestClient(app) as client:
         sandbox_a = _create_workspace(client, "smart-brief-parent-a")
         client_a, _task_a = _create_client_and_task(client, "smart brief A")
-        event_a = client.post(
-            "/api/v1/event-lines",
-            json={"name": "A event", "kind": "project_line", "primaryClientId": client_a},
+        event_a_id = _seed_synced_event_line(
+            client,
+            client_a,
+            name="A event",
         )
-        assert event_a.status_code == 200, event_a.text
-        event_a_id = str(event_a.json()["id"])
 
         sandbox_b = _create_workspace(client, "smart-brief-parent-b")
         client_b, task_b = _create_client_and_task(client, "smart brief B")
-        event_b = client.post(
-            "/api/v1/event-lines",
-            json={"name": "B event", "kind": "project_line", "primaryClientId": client_b},
+        event_b_id = _seed_synced_event_line(
+            client,
+            client_b,
+            name="B event",
         )
-        assert event_b.status_code == 200, event_b.text
-        event_b_id = str(event_b.json()["id"])
 
         db = client.app.state.app_state.db
         db.execute(
@@ -972,12 +1004,11 @@ def test_cloud_only_upload_validates_parents_before_any_local_write(tmp_path: Pa
     with TestClient(app) as client:
         _create_workspace(client, "upload-parent-a")
         client_a, _task_a = _create_client_and_task(client, "upload A")
-        event_a = client.post(
-            "/api/v1/event-lines",
-            json={"name": "Upload A event", "kind": "project_line", "primaryClientId": client_a},
+        event_a_id = _seed_synced_event_line(
+            client,
+            client_a,
+            name="Upload A event",
         )
-        assert event_a.status_code == 200, event_a.text
-        event_a_id = str(event_a.json()["id"])
 
         _create_workspace(client, "upload-parent-b")
         client_b, _task_b = _create_client_and_task(client, "upload B")
@@ -1985,191 +2016,29 @@ def test_attachment_delete_retains_shared_document_until_last_reference(
         assert dict(revoked_document) == {"lifecycle_status": "revoked", "is_searchable": 0}
 
 
-def test_word_export_attachment_fetches_forward_bearer_header(tmp_path: Path, monkeypatch) -> None:
+def test_legacy_event_line_word_export_is_gone_without_side_effects(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
     app = create_app(tmp_path / "data")
-    calls: list[tuple[str, dict]] = []
+    cloud_reads: list[str] = []
 
-    def fake_get(url: str, **kwargs):
-        calls.append((url, kwargs))
-        if url.endswith("/text-content"):
-            return FakeResponse(payload={"text": "云端文档摘要"})
-        # Deliberately non-image bytes exercise the guarded image failure path
-        # after the authenticated request has already been verified.
-        return FakeResponse(content=b"not-an-image")
-
-    monkeypatch.setattr(app_main.httpx, "get", fake_get)
-    with TestClient(app) as client:
-        sandbox_id = _activate_organization_workspace(
-            client,
-            organization_id="org_word_export_auth",
-            cloud_api_url=CLOUD_API_URL,
-        )
-        _configure_cloud(client, CLOUD_TOKEN)
-        _seed_event_line(client, "event_line_word_auth", sandbox_id)
-        _seed_event_attachment(client, "attachment_image_auth", "event_line_word_auth")
-        _seed_event_attachment(client, "attachment_doc_auth", "event_line_word_auth")
-
-        draft = _word_export_draft()
-        draft["attachments"][0]["downloadUrl"] = (
-            "https://foreign-org.example.test/api/public/task-attachments/foreign"
-        )
-        response = client.post(
-            "/api/v1/event-lines/event_line_word_auth/export-word",
-            json=draft,
-        )
-
-    assert response.status_code == 200, response.text
-    assert len(calls) == 2
-    assert calls[0][0] == f"{CLOUD_API_URL}/api/public/task-attachments/attachment_image_auth"
-    assert calls[1][0] == f"{CLOUD_API_URL}/api/public/task-attachments/attachment_doc_auth/text-content"
-    for url, kwargs in calls:
-        assert kwargs["headers"] == {"Authorization": f"Bearer {CLOUD_TOKEN}"}
-        assert kwargs["follow_redirects"] is False
-        assert CLOUD_TOKEN not in url
-        assert "foreign-org.example.test" not in url
-
-
-def test_word_export_without_token_makes_no_attachment_request(tmp_path: Path, monkeypatch) -> None:
-    app = create_app(tmp_path / "data")
-    calls: list[str] = []
-
-    def forbidden_get(url: str, **kwargs):
-        calls.append(url)
-        raise AssertionError("anonymous cloud request must not be sent")
+    def forbidden_get(url: str, **_kwargs):
+        cloud_reads.append(url)
+        raise AssertionError("retired export must not read attachments")
 
     monkeypatch.setattr(app_main.httpx, "get", forbidden_get)
     with TestClient(app) as client:
-        _configure_cloud(client, "")
-        _seed_event_line(client, "event_line_word_no_token")
-        _seed_event_attachment(client, "attachment_image_auth", "event_line_word_no_token")
-        _seed_event_attachment(client, "attachment_doc_auth", "event_line_word_no_token")
-
-        response = client.post(
-            "/api/v1/event-lines/event_line_word_no_token/export-word",
-            json=_word_export_draft(),
-        )
-
-    assert response.status_code == 200, response.text
-    assert calls == []
-
-
-def test_word_export_writes_unique_scoped_receipts_and_authoritative_title(
-    tmp_path: Path,
-) -> None:
-    app = create_app(tmp_path / "data")
-    staging_paths: list[Path] = []
-    try:
-        with TestClient(app) as client:
-            _configure_cloud(client, "")
-            _seed_event_line(client, "event_line_word_receipt")
-            _seed_event_attachment(
-                client,
-                "attachment_image_auth",
-                "event_line_word_receipt",
-            )
-            _seed_event_attachment(
-                client,
-                "attachment_doc_auth",
-                "event_line_word_receipt",
-            )
-            draft = _word_export_draft()
-            draft["eventLineName"] = "伪造的事件线标题"
-
-            first = client.post(
-                "/api/v1/event-lines/event_line_word_receipt/export-word",
-                json=draft,
-            )
-            second = client.post(
-                "/api/v1/event-lines/event_line_word_receipt/export-word",
-                json=draft,
-            )
-
-            assert first.status_code == 200, first.text
-            assert second.status_code == 200, second.text
-            first_receipt = first.json()
-            second_receipt = second.json()
-            assert first_receipt["exportReceiptId"].startswith("elx_")
-            assert second_receipt["exportReceiptId"].startswith("elx_")
-            assert first_receipt["exportReceiptId"] != second_receipt["exportReceiptId"]
-            assert first_receipt["filePath"] != second_receipt["filePath"]
-            assert first_receipt["fileName"].startswith("附件鉴权导出测试_汇报")
-            assert "伪造" not in first_receipt["fileName"]
-            staging_paths.extend(
-                [Path(first_receipt["filePath"]), Path(second_receipt["filePath"])]
-            )
-            for receipt in (first_receipt, second_receipt):
-                staged_bytes = Path(receipt["filePath"]).read_bytes()
-                assert hashlib.sha256(staged_bytes).hexdigest() == receipt["outputSha256"]
-                assert receipt["eventLineId"] == "event_line_word_receipt"
-                assert receipt["eventLineVersion"] == "2026-07-11T10:00:00"
-                assert receipt["sandboxId"] == DEFAULT_LOCAL_SANDBOX_ID
-
-            rows = client.app.state.app_state.db.fetchall(
-                """
-                SELECT id, event_line_id, source_type, source_id, metadata_json
-                FROM event_line_activities
-                WHERE event_line_id = ? AND source_type = 'export'
-                ORDER BY created_at, id
-                """,
-                ("event_line_word_receipt",),
-            )
-            assert len(rows) == 2
-            assert {str(row["id"]) for row in rows} == {
-                first_receipt["exportReceiptId"],
-                second_receipt["exportReceiptId"],
-            }
-            for row in rows:
-                metadata = json.loads(str(row["metadata_json"]))
-                receipt = (
-                    first_receipt
-                    if metadata["exportReceiptId"] == first_receipt["exportReceiptId"]
-                    else second_receipt
-                )
-                assert metadata["contract"] == "yiyu.event-line-export-receipt.v1"
-                assert metadata["eventLineId"] == "event_line_word_receipt"
-                assert metadata["inputSha256"] == receipt["inputSha256"]
-                assert metadata["outputSha256"] == receipt["outputSha256"]
-                durable_path = client.app.state.app_state.data_dir / metadata["artifactPath"]
-                assert durable_path.is_file()
-                assert hashlib.sha256(durable_path.read_bytes()).hexdigest() == metadata["outputSha256"]
-    finally:
-        for staging_path in staging_paths:
-            shutil.rmtree(staging_path.parent, ignore_errors=True)
-
-
-def test_word_export_rejects_attachment_from_another_event_line_without_artifact(
-    tmp_path: Path,
-) -> None:
-    app = create_app(tmp_path / "data")
-    with TestClient(app) as client:
-        _configure_cloud(client, "")
-        _seed_event_line(client, "event_line_word_target")
-        _seed_event_line(client, "event_line_word_foreign")
+        _seed_event_line(client, "event_line_word_retired")
         _seed_event_attachment(
             client,
-            "attachment_foreign_event_line",
-            "event_line_word_foreign",
+            "attachment_word_retired",
+            "event_line_word_retired",
         )
-        draft = _word_export_draft()
-        draft["attachments"] = [
-            {
-                "id": "attachment_foreign_event_line",
-                "taskId": "task_auth",
-                "title": "foreign.docx",
-                "mimeType": (
-                    "application/vnd.openxmlformats-officedocument."
-                    "wordprocessingml.document"
-                ),
-                "sizeBytes": 32,
-                "downloadUrl": (
-                    "/api/public/task-attachments/attachment_foreign_event_line"
-                ),
-            }
-        ]
 
         response = client.post(
-            "/api/v1/event-lines/event_line_word_target/export-word",
-            json=draft,
+            "/api/v1/event-lines/event_line_word_retired/export-word",
+            json=_word_export_draft(),
         )
         export_count = client.app.state.app_state.db.scalar(
             """
@@ -2177,8 +2046,10 @@ def test_word_export_rejects_attachment_from_another_event_line_without_artifact
             FROM event_line_activities
             WHERE event_line_id = ? AND source_type = 'export'
             """,
-            ("event_line_word_target",),
+            ("event_line_word_retired",),
         )
 
-    assert response.status_code == 404, response.text
+    assert response.status_code == 410, response.text
+    assert "先" in response.text and "保存" in response.text
     assert int(export_count or 0) == 0
+    assert cloud_reads == []

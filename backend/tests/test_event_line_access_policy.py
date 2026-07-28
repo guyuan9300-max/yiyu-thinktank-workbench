@@ -18,10 +18,12 @@ def _row(
     participant_ids: object = ("participant",),
     sandbox_id: str = "sandbox-a",
     organization_id: str = "org-a",
+    department_id: str = "department-a",
 ) -> dict[str, object]:
     return {
         "sandbox_id": sandbox_id,
         "organization_id": organization_id,
+        "primary_department_id": department_id,
         "visibility_scope": visibility,
         "owner_id": owner_id,
         "participant_ids_json": (
@@ -36,7 +38,8 @@ def _policy(
     actor_id: str | None,
     *,
     is_admin: bool = False,
-    managed_owner_ids: tuple[str, ...] = (),
+    is_department_lead: bool = False,
+    department_ids: tuple[str, ...] = (),
     sandbox_id: str = "sandbox-a",
     organization_id: str = "org-a",
 ) -> EventLineAccessPolicy:
@@ -45,7 +48,8 @@ def _policy(
         organization_id=organization_id,
         actor_ids=frozenset({actor_id} if actor_id else set()),
         is_admin=is_admin,
-        managed_owner_ids=frozenset(managed_owner_ids),
+        is_department_lead=is_department_lead,
+        department_ids=frozenset(department_ids),
     )
 
 
@@ -98,10 +102,14 @@ def test_owner_participant_manager_and_admin_have_distinct_capabilities() -> Non
         participant.can_purge(row),
     ) == (True, True, True, False, False)
 
-    manager = _policy("manager", managed_owner_ids=("owner",))
+    manager = _policy(
+        "manager",
+        is_department_lead=True,
+        department_ids=("department-a",),
+    )
     assert (manager.can_read(row), manager.can_edit(row), manager.can_manage(row), manager.can_purge(row)) == (
         True,
-        False,
+        True,
         True,
         False,
     )
@@ -117,7 +125,11 @@ def test_owner_participant_manager_and_admin_have_distinct_capabilities() -> Non
 
 def test_private_manager_access_stays_fail_closed_until_product_contract_is_frozen() -> None:
     private_row = _row(visibility="private")
-    manager = _policy("manager", managed_owner_ids=("owner",))
+    manager = _policy(
+        "manager",
+        is_department_lead=True,
+        department_ids=("department-a",),
+    )
     assert manager.can_read(private_row) is False
     assert manager.can_manage(private_row) is False
 

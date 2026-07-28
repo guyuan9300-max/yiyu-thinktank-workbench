@@ -133,7 +133,7 @@ def _seed_org_workspace(
     return sandbox_id
 
 
-def test_startup_ignores_legacy_public_http_cloud_url_without_network(
+def test_verified_legacy_public_http_workspace_keeps_local_data_visible(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,16 +191,37 @@ def test_startup_ignores_legacy_public_http_cloud_url_without_network(
 
     network_calls: list[str] = []
 
-    def unexpected_cloud_probe(url: str, **_kwargs: Any) -> None:
-        network_calls.append(url)
-        raise AssertionError("legacy public HTTP cloud URL must not be requested")
-
-    def unexpected_cloud_request(method: str, url: str, **_kwargs: Any) -> None:
+    def matching_membership_request(method: str, url: str, **kwargs: Any) -> _PayloadResponse:
         network_calls.append(f"{method} {url}")
-        raise AssertionError("legacy public HTTP cloud URL must not be requested")
+        assert method == "GET"
+        assert kwargs.get("headers", {}).get("Authorization") == "Bearer token-legacy-http-org"
+        path = url.removeprefix(legacy_url)
+        if path == "/api/v1/me/org-membership":
+            return _PayloadResponse(
+                {
+                    "hasOrganization": True,
+                    "organizationId": "legacy-http-org",
+                    "organizationName": "legacy-http-org",
+                    "accountStatus": "approved",
+                    "membershipStatus": "approved",
+                }
+            )
+        if path == "/api/v1/auth/me":
+            return _PayloadResponse(
+                {
+                    "id": "user-legacy-http-org",
+                    "organizationId": "legacy-http-org",
+                    "accountStatus": "approved",
+                    "membershipStatus": "approved",
+                }
+            )
+        if path == "/api/v1/tasks":
+            return _PayloadResponse({"lists": [], "tags": [], "tasks": []})
+        if path == "/api/v1/employees/directory":
+            return _PayloadResponse({"employees": []})
+        raise AssertionError(f"unexpected legacy HTTP request: {path}")
 
-    monkeypatch.setattr(app_main.httpx, "get", unexpected_cloud_probe)
-    monkeypatch.setattr(app_main.httpx, "request", unexpected_cloud_request)
+    monkeypatch.setattr(app_main.httpx, "request", matching_membership_request)
 
     with TestClient(app) as client:
         health_response = client.get("/api/v1/system/health")
@@ -209,7 +230,8 @@ def test_startup_ignores_legacy_public_http_cloud_url_without_network(
     assert health_response.status_code == 200, health_response.text
     assert clients_response.status_code == 200, clients_response.text
     assert local_client_id in {item["id"] for item in clients_response.json()}
-    assert network_calls == []
+    assert f"GET {legacy_url}/api/v1/me/org-membership" in network_calls
+    assert all(call.startswith(f"GET {legacy_url}/api/v1/") for call in network_calls)
     assert "cloud-probe" not in _CapturedThread.targets
     assert get_sandbox_setting(state.db, sandbox_id, "cloud_api_url", "") == legacy_url
     assert get_sandbox_setting(state.db, sandbox_id, "cloud_access_token", "") == (
@@ -218,6 +240,86 @@ def test_startup_ignores_legacy_public_http_cloud_url_without_network(
     assert get_sandbox_setting(state.db, sandbox_id, "cloud_refresh_token", "") == (
         "refresh-legacy-http-org"
     )
+
+
+def test_cloud_task_pull_does_not_rebuild_data_center_projection_inline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _CapturedThread.targets = {}
+    monkeypatch.setattr(app_main, "Thread", _CapturedThread)
+    app = app_main.create_app(tmp_path / "data")
+    state = app.state.app_state
+    org_id = "projection-org"
+    cloud_url = "https://projection-cloud.example.test"
+    sandbox_id = _seed_org_workspace(state.db, org_id=org_id, cloud_url=cloud_url)
+    activate_sandbox(state.db, sandbox_id)
+
+    projection_calls: list[str] = []
+
+    def unexpected_projection_rebuild(_db: Any, _data_dir: Path, task_id: str) -> None:
+        projection_calls.append(task_id)
+        raise AssertionError("cloud task mirror pull must not rebuild projections inline")
+
+    def fake_http_request(method: str, url: str, **_kwargs: Any) -> _PayloadResponse:
+        assert method == "GET"
+        if url == f"{cloud_url}/api/v1/auth/me":
+            return _PayloadResponse(
+                {
+                    "id": f"user-{org_id}",
+                    "organizationId": org_id,
+                    "accountStatus": "approved",
+                    "membershipStatus": "approved",
+                }
+            )
+        assert url == f"{cloud_url}/api/v1/tasks"
+        return _PayloadResponse(
+            {
+                "lists": [],
+                "tags": [],
+                "tasks": [
+                    {
+                        "id": "cloud-task-without-inline-projection",
+                        "organizationId": org_id,
+                        "title": "Cloud authority task",
+                        "progressStatus": "todo",
+                        "listId": "list-0",
+                        "listName": "收集箱",
+                        "creatorId": f"user-{org_id}",
+                        "eventLineId": "event-line-authority-id",
+                        "eventLineName": "Authority event line",
+                        "updatedAt": "2026-07-28T00:00:00Z",
+                    }
+                ],
+            }
+        )
+
+    class _RunOnlyBlockingPullThread(_CapturedThread):
+        starts = 0
+
+        def start(self) -> None:
+            type(self).starts += 1
+            if type(self).starts == 2 and self.target is not None:
+                self.target()
+
+    monkeypatch.setattr(app_main, "ingest_task_by_id", unexpected_projection_rebuild)
+    monkeypatch.setattr(app_main.httpx, "request", fake_http_request)
+    monkeypatch.setattr(app_main, "Thread", _RunOnlyBlockingPullThread)
+
+    response = TestClient(app).get("/api/v1/tasks?syncMode=blocking&projection=summary")
+
+    assert response.status_code == 200, response.text
+    assert projection_calls == []
+    assert state.db.fetchone(
+        """
+        SELECT id
+        FROM tasks
+        WHERE cloud_id = ?
+          AND event_line_id = 'event-line-authority-id'
+          AND COALESCE(sandbox_id, '') = ?
+        """,
+        ("cloud-task-without-inline-projection", sandbox_id),
+    ) is not None
 
 
 def test_cloud_task_pull_discards_response_after_same_sandbox_cloud_rebind(

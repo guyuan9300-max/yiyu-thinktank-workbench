@@ -339,7 +339,7 @@ def test_context_brief_quality_gate_hides_field_restatement():
     assert "missing_next_step_reminder" in gated["qualityFlags"]
 
 
-def test_context_brief_batch_api_returns_cached_brief_without_proposal(tmp_path: Path):
+def test_context_brief_batch_api_is_cache_only_during_task_board_bootstrap(tmp_path: Path):
     app = create_app(tmp_path / "data")
     client = TestClient(app)
     client.__enter__()
@@ -348,14 +348,24 @@ def test_context_brief_batch_api_returns_cached_brief_without_proposal(tmp_path:
     fake_ai = FakeBriefAi()
     client.app.state.app_state.ai = fake_ai
 
-    response = client.post("/api/v1/tasks/context-briefs/batch", json={"taskIds": ["task_report"]})
+    missing = client.post("/api/v1/tasks/context-briefs/batch", json={"taskIds": ["task_report"]})
 
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["briefs"][0]["taskId"] == "task_report"
-    assert payload["briefs"][0]["shouldDisplay"] is True
-    assert "任务前情" not in payload["briefs"][0]["brief"]
-    assert len(fake_ai.material_packs) == 1
+    assert missing.status_code == 200, missing.text
+    assert missing.json()["briefs"][0]["taskId"] == "task_report"
+    assert missing.json()["briefs"][0]["shouldDisplay"] is False
+    assert missing.json()["briefs"][0]["qualityFlags"] == ["not_generated"]
+    assert fake_ai.material_packs == []
+    assert int(db.scalar("SELECT COUNT(1) FROM task_context_brief_snapshots")) == 0
+
+    expected = generate_task_context_brief_snapshot(db, fake_ai, "task_report")
+    fake_ai.material_packs.clear()
+    cached = client.post("/api/v1/tasks/context-briefs/batch", json={"taskIds": ["task_report"]})
+
+    assert cached.status_code == 200, cached.text
+    payload = cached.json()
+    assert payload["briefs"][0]["brief"] == expected["brief"]
+    assert payload["briefs"][0]["materialPackHash"] == expected["materialPackHash"]
+    assert fake_ai.material_packs == []
     assert int(db.scalar("SELECT COUNT(1) AS count FROM proposal_records")) == 0
     client.__exit__(None, None, None)
 

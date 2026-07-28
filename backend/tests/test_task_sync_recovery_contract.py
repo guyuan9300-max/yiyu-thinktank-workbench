@@ -111,6 +111,27 @@ def _seed_pending_task(
     )
 
 
+def _seed_local_client(
+    state: object,
+    sandbox_id: str,
+    *,
+    client_id: str,
+) -> None:
+    timestamp = now_iso()
+    state.db.execute(
+        """
+        INSERT INTO clients(
+            id, sandbox_id, name, alias, domain, type, intro, stage, color,
+            created_at, updated_at, sync_status, cloud_id, pending_sync_action
+        ) VALUES(
+            ?, ?, '本地项目', '', '项目', '项目', '', '待导入资料', '#5B7BFE',
+            ?, ?, 'pending', NULL, 'create'
+        )
+        """,
+        (client_id, sandbox_id, timestamp, timestamp),
+    )
+
+
 def _directory_response() -> httpx.Response:
     return httpx.Response(
         200,
@@ -139,6 +160,113 @@ def _task_response(task_id: str, *, progress: str = "todo") -> httpx.Response:
             "updatedAt": "2026-07-22T00:00:01",
         },
     )
+
+
+def test_pending_task_syncs_local_client_before_cloud_task(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    client = _make_client(tmp_path / "data")
+    state, sandbox_id = _seed_workspace(client)
+    task_id = "task-with-local-client"
+    client_id = "client-local-first"
+    _seed_local_client(state, sandbox_id, client_id=client_id)
+    _seed_pending_task(
+        state,
+        sandbox_id,
+        task_id=task_id,
+        action="create",
+        payload={
+            "id": task_id,
+            "title": "同步恢复任务",
+            "listId": "list-sync",
+            "ownerId": OPERATOR_ID,
+            "clientId": client_id,
+        },
+    )
+    writes: list[tuple[str, str, dict[str, object]]] = []
+
+    def fake_request(method: str, url: str, **kwargs):
+        if url.endswith("/api/v1/employees/directory"):
+            return _directory_response()
+        body = kwargs.get("json") or {}
+        writes.append((method, url, body))
+        if url.endswith("/api/v1/clients"):
+            return httpx.Response(200, json={"id": client_id})
+        return _task_response(task_id)
+
+    monkeypatch.setattr(app_main.httpx, "request", fake_request)
+    assert state.task_sync_recovery_once(force=True) == 1
+    assert [(method, url) for method, url, _body in writes] == [
+        ("POST", f"{BASE_URL}/api/v1/clients"),
+        ("POST", f"{BASE_URL}/api/v1/tasks"),
+    ]
+    assert writes[1][2]["clientId"] == client_id
+    client_row = state.db.fetchone(
+        "SELECT sync_status, cloud_id, pending_sync_action FROM clients WHERE id = ?",
+        (client_id,),
+    )
+    task_row = state.db.fetchone(
+        "SELECT sync_status, cloud_id, pending_sync_action FROM tasks WHERE id = ?",
+        (task_id,),
+    )
+    assert dict(client_row) == {
+        "sync_status": "synced",
+        "cloud_id": client_id,
+        "pending_sync_action": "",
+    }
+    assert dict(task_row) == {
+        "sync_status": "synced",
+        "cloud_id": task_id,
+        "pending_sync_action": "",
+    }
+    client.__exit__(None, None, None)
+
+
+def test_pending_task_waits_when_local_client_cloud_create_fails(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    client = _make_client(tmp_path / "data")
+    state, sandbox_id = _seed_workspace(client)
+    task_id = "task-waits-for-client"
+    client_id = "client-cloud-unavailable"
+    _seed_local_client(state, sandbox_id, client_id=client_id)
+    _seed_pending_task(
+        state,
+        sandbox_id,
+        task_id=task_id,
+        action="create",
+        payload={
+            "id": task_id,
+            "title": "同步恢复任务",
+            "listId": "list-sync",
+            "ownerId": OPERATOR_ID,
+            "clientId": client_id,
+        },
+    )
+    task_writes: list[str] = []
+
+    def fake_request(method: str, url: str, **_kwargs):
+        if url.endswith("/api/v1/employees/directory"):
+            return _directory_response()
+        if url.endswith("/api/v1/clients"):
+            return httpx.Response(503, json={"detail": "client service unavailable"})
+        task_writes.append(f"{method} {url}")
+        return _task_response(task_id)
+
+    monkeypatch.setattr(app_main.httpx, "request", fake_request)
+    assert state.task_sync_recovery_once(force=True) == 0
+    task_row = state.db.fetchone(
+        "SELECT sync_status, cloud_id, pending_sync_action, last_sync_error FROM tasks WHERE id = ?",
+        (task_id,),
+    )
+    assert task_row["sync_status"] == "pending"
+    assert task_row["cloud_id"] is None
+    assert task_row["pending_sync_action"] == "create"
+    assert str(task_row["last_sync_error"]).startswith("等待项目先同步到组织云")
+    assert task_writes == []
+    client.__exit__(None, None, None)
 
 
 def test_recovery_includes_pending_update_without_opening_task_page(tmp_path: Path, monkeypatch) -> None:

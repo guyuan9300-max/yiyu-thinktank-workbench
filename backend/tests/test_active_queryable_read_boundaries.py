@@ -89,6 +89,22 @@ def _actor_scope() -> dict[str, str]:
     }
 
 
+def test_explicit_empty_document_candidates_do_not_widen_to_full_authority_scan() -> None:
+    class QueryMustNotRun:
+        def fetchall(self, query: str, params: tuple = ()) -> list[object]:
+            raise AssertionError(f"explicit empty candidates unexpectedly queried: {query}")
+
+    allowed, receipts = active_queryable_document_allowlist(
+        QueryMustNotRun(),
+        client_id=CLIENT_ID,
+        context=_access_context(),
+        document_references=[],
+    )
+
+    assert allowed == []
+    assert receipts == {}
+
+
 def _seed_complete_document(db: Database, tmp_path: Path) -> str:
     managed_path = tmp_path / "managed" / "read-boundary.md"
     managed_path.parent.mkdir(parents=True, exist_ok=True)
